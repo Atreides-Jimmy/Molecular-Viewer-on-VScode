@@ -799,13 +799,20 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
         const payload: VmdPayload = {
             molecules: [],
             colorScaleMethod: scene.colorScaleMethod || 'RGB',
-            warnings: []
+            // Statements in the script itself (a trajectory appended with
+            // `mol addfile`, a molecule hidden with `mol off`, an unresolved Tcl
+            // variable in a path …) travel with the scene so the panel can name
+            // what was not drawn as written.
+            warnings: scene.warnings ? scene.warnings.slice() : []
         };
 
         let first: LoadedStructure | undefined;
 
-        // eggFile candidates are scored and picked once per (directory, structure)
-        // pair, so a multi-molecule script sharing one structure asks a single time.
+        // The egg metadata of each (directory, structure) pair is read once and
+        // reused, so a multi-molecule script sharing one structure does not
+        // re-read it per molecule. Which eggFile* is used is decided inside
+        // readEggMetadata by scoring it against this structure's surface
+        // patches; no prompt is shown.
         const eggMetaCache = new Map<string, Promise<EggMeta | undefined>>();
 
         for (let i = 0; i < scene.molecules.length; i++) {

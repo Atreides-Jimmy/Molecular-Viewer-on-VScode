@@ -1,4 +1,5 @@
 import { AtomGroup, VmdMolecule, VmdRep, VmdScene } from '../types';
+import { atomicMassOf } from '../tools/periodicTable';
 
 /**
  * Everything about the visualization files this toolchain produces: the VMD
@@ -232,6 +233,38 @@ const SURFACE_STYLES: { [style: string]: boolean } = {
 };
 
 /**
+ * The representation styles `resolveRep` implements. A style outside this list
+ * has arguments this viewer does not model (a cartoon thickness, a tube
+ * resolution, a point size …): it is drawn with the honest ball-and-stick
+ * fallback, and `resolveVmdScene` reports the substitution instead of presenting
+ * a protein script's NewCartoon as a faithful picture.
+ */
+const KNOWN_STYLES: { [style: string]: boolean } = {
+    '': true, cpk: true, 'ball-and-stick': true, ballandstick: true,
+    vdw: true, licorice: true, lines: true, bonds: true,
+    tube: true, newtube: true, dynamicbonds: true, points: true,
+    surf: true, surface: true, quicksurf: true, msms: true, isosurface: true
+};
+
+/** The colour modes `makeColorResolver` implements; anything else keeps element colours. */
+const KNOWN_COLOR_MODES: { [mode: string]: boolean } = {
+    '': true, colorid: true, name: true, element: true, beta: true, occupancy: true,
+    index: true, position: true, mass: true
+};
+
+/**
+ * Tcl commands whose braced arguments are scripts of their own. This reader
+ * does not interpret Tcl: executing such a body without evaluating the
+ * condition would draw the wrong branch, and dropping it in silence would hide
+ * a structure the script does name, so a block that carries display commands is
+ * reported instead.
+ */
+const CONTROL_BLOCKS: { [verb: string]: boolean } = {
+    if: true, elseif: true, else: true, for: true, foreach: true, while: true,
+    proc: true, switch: true, catch: true, eval: true
+};
+
+/**
  * The reference renderer's materials whose meaning is "you can see through it".
  * The viewer draws every material opaque, so a representation that asks for one
  * of these is reported; the rest of the named materials (Opaque, Glossy,
@@ -284,6 +317,29 @@ export function resolveRep(rep: VmdRep): VmdRepKind {
         // The argument of Lines/Bonds is a pixel width, not a radius.
         return { atomic: true, sphereScale: 0, bondRadius: 0.03, probe: null };
     }
+    if (style === 'tube' || style === 'newtube') {
+        // Tube's first argument is a radius in Å, which is exactly what the
+        // viewer's bond cylinders take: the tube is drawn as the bonds at that
+        // radius, with no spheres. Physical sizes are not rescaled (a 0.5 Å
+        // tube is a 0.5 Å cylinder here too).
+        return { atomic: true, sphereScale: 0, bondRadius: Math.max(0.02, arg(args, 0, 0.5)), probe: null };
+    }
+    if (style === 'dynamicbonds') {
+        // DynamicBonds draws distance-derived bonds at a radius stated relative
+        // to the renderer's own default (0.3), so it is rebased like CPK's bond
+        // radius. The bonds themselves are the ones the viewer already has.
+        return {
+            atomic: true,
+            sphereScale: 0,
+            bondRadius: rebaseBondRadius(arg(args, 0, REFERENCE_BOND_RADIUS)),
+            probe: null
+        };
+    }
+    if (style === 'points') {
+        // Points draws pixel-sized dots: a small sphere on each atom, with no
+        // bonds, is the analogue in a 3D ball-and-stick scene.
+        return { atomic: true, sphereScale: 0.2, bondRadius: null, probe: null };
+    }
     if (style === 'cpk' || style === 'ball-and-stick' || style === 'ballandstick' || style === '') {
         // CPK's two numbers are a sphere scale and a bond radius (the
         // reference renderer's uniform representation arguments).
@@ -295,9 +351,10 @@ export function resolveRep(rep: VmdRep): VmdRepKind {
         };
     }
     // Every other style has arguments with meanings this viewer does not
-    // implement: `Tube 0.3 20 1` is a tube radius and a resolution, not a
-    // sphere scale and a bond radius. Reading those slots as CPK's produced an
-    // 8 Å cylinder; a fixed default ball-and-stick is the honest fallback.
+    // implement: `NewCartoon 0.3 10 4.1` is a cartoon thickness and two
+    // resolutions, not a sphere scale and a bond radius. Reading those slots as
+    // CPK's produced a wrong cylinder; a fixed default ball-and-stick is the
+    // honest fallback (and `resolveVmdScene` reports the substitution).
     return { atomic: true, sphereScale: 1.0, bondRadius: VIEWER_BOND_RADIUS, probe: null };
 }
 
@@ -443,6 +500,9 @@ interface AtomLike {
     element: string;
     beta?: number;
     occupancy?: number;
+    x?: number;
+    y?: number;
+    z?: number;
 }
 
 interface BondLike {
@@ -450,7 +510,20 @@ interface BondLike {
     atom2: number;
 }
 
-type ColorResolver = (atom: AtomLike) => string | null;
+type ColorResolver = (atom: AtomLike, index: number) => string | null;
+
+/**
+ * The colour function of one representation, and — for a scalar mode — the
+ * value it is made from, so a surface patch can take the mean of the selection
+ * instead of one arbitrary atom's colour.
+ */
+interface ResolvedColorMode {
+    color: ColorResolver;
+    scalar?: {
+        valueOf: (atom: AtomLike, index: number) => number | undefined;
+        colorOf: (value: number) => string;
+    };
+}
 
 /**
  * Build the colour function of one representation.
@@ -463,53 +536,81 @@ type ColorResolver = (atom: AtomLike) => string | null;
  * column's own values only decide *what* the layout looks like when the script
  * leaves the range open, in which case the range comes from the data the
  * representation selects.
+ *
+ * The scalar modes are the ones whose per-atom value needs nothing beyond what
+ * the viewer keeps: `Beta` and `Occupancy` (PDB columns), `Index` (the atom
+ * number), `Position <axis>` (the coordinate on X, Y or Z) and `Mass` (the
+ * element's atomic weight). Colour modes that need residue, name or charge
+ * metadata keep element colours and are reported by `resolveVmdScene`.
  */
-function makeColorResolver(rep: VmdRep, indices: number[], atoms: AtomLike[], scene: VmdScene, hasExplicitRange: boolean): ColorResolver | null {
+function makeColorResolver(rep: VmdRep, indices: number[], atoms: AtomLike[], scene: VmdScene, hasExplicitRange: boolean): ResolvedColorMode | null {
     const mode = (rep.colorMode || '').trim().toLowerCase();
 
     if (mode === 'colorid') {
         const color = vmdColor(typeof rep.colorArg === 'number' ? rep.colorArg : 0, scene);
-        return function () { return color; };
+        return { color: function () { return color; } };
     }
     if (mode === 'name' || mode === 'element') {
-        return function (atom: AtomLike) { return vmdNameColor(atom.element); };
+        return { color: function (atom: AtomLike) { return vmdNameColor(atom.element); } };
     }
-    if (mode === 'beta' || mode === 'occupancy') {
-        const field: 'beta' | 'occupancy' = mode === 'beta' ? 'beta' : 'occupancy';
-        const writtenMin = typeof rep.scaleMin === 'number' ? rep.scaleMin : null;
-        const writtenMax = typeof rep.scaleMax === 'number' ? rep.scaleMax : null;
-        let min: number;
-        let max: number;
-        if (hasExplicitRange && writtenMin !== null && writtenMax !== null) {
-            // The script's own scale, used as written — including for a column
-            // whose values are all identical.
-            min = writtenMin;
-            max = writtenMax;
-        } else {
-            // No written range: the layout comes from what the selection holds.
-            let lo = Infinity, hi = -Infinity;
-            for (let k = 0; k < indices.length; k++) {
-                const v = atoms[indices[k]][field];
-                if (typeof v === 'number' && isFinite(v)) {
-                    if (v < lo) lo = v;
-                    if (v > hi) hi = v;
-                }
+
+    let valueOf: ((atom: AtomLike, index: number) => number | undefined) | null = null;
+    if (mode === 'beta') {
+        valueOf = function (atom: AtomLike) { return atom.beta; };
+    } else if (mode === 'occupancy') {
+        valueOf = function (atom: AtomLike) { return atom.occupancy; };
+    } else if (mode === 'index') {
+        valueOf = function (atom: AtomLike, index: number) { return index; };
+    } else if (mode === 'position') {
+        // `mol color Position <axis>`: 0 = X, 1 = Y, 2 = Z. Anything else (or
+        // no argument) follows the reference renderer's own default of X.
+        const axis = typeof rep.colorArg === 'number' && rep.colorArg >= 0 && rep.colorArg <= 2
+            ? Math.floor(rep.colorArg) : 0;
+        valueOf = function (atom: AtomLike) { return axis === 0 ? atom.x : axis === 1 ? atom.y : atom.z; };
+    } else if (mode === 'mass') {
+        valueOf = function (atom: AtomLike) { return atomicMassOf(atom.element); };
+    }
+    if (!valueOf) return null;
+    const readValue = valueOf;
+
+    const writtenMin = typeof rep.scaleMin === 'number' ? rep.scaleMin : null;
+    const writtenMax = typeof rep.scaleMax === 'number' ? rep.scaleMax : null;
+    let min: number;
+    let max: number;
+    if (hasExplicitRange && writtenMin !== null && writtenMax !== null) {
+        // The script's own scale, used as written — including for a column
+        // whose values are all identical.
+        min = writtenMin;
+        max = writtenMax;
+    } else {
+        // No written range: the layout comes from what the selection holds.
+        let lo = Infinity, hi = -Infinity;
+        for (let k = 0; k < indices.length; k++) {
+            const v = readValue(atoms[indices[k]], indices[k]);
+            if (typeof v === 'number' && isFinite(v)) {
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
             }
-            if (lo === Infinity) return null;
-            min = writtenMin === null ? lo : writtenMin;
-            max = writtenMax === null ? hi : writtenMax;
         }
-        return function (atom: AtomLike) {
-            const v = atom[field];
+        if (lo === Infinity) return null;
+        min = writtenMin === null ? lo : writtenMin;
+        max = writtenMax === null ? hi : writtenMax;
+    }
+    const colorOf = function (value: number): string {
+        return scalarColor(value, min, max, scene.colorScaleMethod);
+    };
+    return {
+        color: function (atom: AtomLike, index: number) {
+            const v = readValue(atom, index);
             if (typeof v !== 'number' || !isFinite(v)) return null;
             // Always (value - min) / (max - min) against the range in use: a
             // column that happens to be constant still sits at its own place on
             // a written scale (a written min === max is the only collapsed case,
             // and scalarColor then paints the low end).
-            return scalarColor(v, min, max, scene.colorScaleMethod);
-        };
-    }
-    return null;
+            return colorOf(v);
+        },
+        scalar: { valueOf: readValue, colorOf: colorOf }
+    };
 }
 
 /**
@@ -539,12 +640,32 @@ export function resolveVmdScene(
     // colours four reps by Beta does not have four problems.
     let reportedScaleMethod = false;
     const reportedMaterials: { [name: string]: boolean } = {};
+    const reportedStyles: { [style: string]: boolean } = {};
+    const reportedColorModes: { [mode: string]: boolean } = {};
 
     const wholeMolecule: number[] = [];
     for (let i = 0; i < n; i++) wholeMolecule.push(i);
 
     for (let ri = 0; ri < molecule.reps.length; ri++) {
         const rep = molecule.reps[ri];
+        // `mol showrep <molid> <repid> off` removes a rep from the picture: it
+        // contributes nothing (size, colour, surface), exactly as it would there.
+        if (rep.hidden) continue;
+        // A style or colour mode the viewer does not implement is replaced by a
+        // fallback; that replacement is a difference the user has to be able to
+        // see, so it is reported once per name rather than silently drawn.
+        const styleKey = (rep.style || '').trim().toLowerCase();
+        if (!KNOWN_STYLES[styleKey] && !reportedStyles[styleKey]) {
+            reportedStyles[styleKey] = true;
+            warnings.push('representation style "' + rep.style +
+                '" is not implemented: it is drawn as ball-and-stick');
+        }
+        const colorKey = (rep.colorMode || '').trim().toLowerCase();
+        if (!KNOWN_COLOR_MODES[colorKey] && !reportedColorModes[colorKey]) {
+            reportedColorModes[colorKey] = true;
+            warnings.push('colour mode "' + rep.colorMode +
+                '" is not implemented: atoms keep their element colours');
+        }
         const kind = resolveRep(rep);
         const selection = resolveSelection(rep.selection, atoms);
         if (selection.warning) warnings.push('rep ' + ri + ': ' + selection.warning);
@@ -561,12 +682,6 @@ export function resolveVmdScene(
             warnings.push('rep ' + ri + ' asks for material "' + material +
                 '": every material is drawn opaque by this viewer');
         }
-        if (!reportedScaleMethod && /^(beta|occupancy)$/.test((rep.colorMode || '').trim().toLowerCase()) &&
-            scaleMethodOf(scene.colorScaleMethod) === 'OTHER') {
-            reportedScaleMethod = true;
-            warnings.push('color scale method ' + scene.colorScaleMethod.trim() +
-                ' is not implemented: the scalar colours use the RGB ramp');
-        }
         // A script that writes an explicit colour-scale range is stating that
         // the file's temperature-factor column is a scalar channel, even when
         // the values happen to be constant — the reference renderer then paints
@@ -577,7 +692,14 @@ export function resolveVmdScene(
             typeof rep.scaleMin === 'number' && typeof rep.scaleMax === 'number';
         // Built for every representation, surfaces included: a surface patch
         // takes its colour from the representation that asks for it.
-        const resolver = makeColorResolver(rep, indices, atoms, scene, hasExplicitRange);
+        const built = makeColorResolver(rep, indices, atoms, scene, hasExplicitRange);
+        const resolver = built ? built.color : null;
+        if (built && built.scalar && !reportedScaleMethod &&
+            scaleMethodOf(scene.colorScaleMethod) === 'OTHER') {
+            reportedScaleMethod = true;
+            warnings.push('color scale method ' + (scene.colorScaleMethod || '').trim() +
+                ' is not implemented: the scalar colours use the RGB ramp');
+        }
 
         if (kind.atomic && kind.sphereScale !== null && kind.sphereScale > 0) {
             for (let k = 0; k < indices.length; k++) {
@@ -587,7 +709,7 @@ export function resolveVmdScene(
                 if (scale >= dominantScale[idx]) {
                     dominantScale[idx] = scale;
                     atomScales[idx] = scale;
-                    if (resolver) atomColors[idx] = resolver(atoms[idx]);
+                    if (resolver) atomColors[idx] = resolver(atoms[idx], idx);
                 }
             }
         } else if (kind.atomic && kind.sphereScale !== null) {
@@ -599,7 +721,7 @@ export function resolveVmdScene(
                 if (dominantScale[idx] <= 0) {
                     dominantScale[idx] = 0;
                     atomScales[idx] = 0;
-                    if (resolver) atomColors[idx] = resolver(atoms[idx]);
+                    if (resolver) atomColors[idx] = resolver(atoms[idx], idx);
                 }
             }
         }
@@ -615,22 +737,23 @@ export function resolveVmdScene(
 
         if (kind.probe !== null) {
             let color = VMD_FALLBACK_COLOR;
-            if (resolver && indices.length > 0) {
-                // One colour has to stand for the whole patch. For a
-                // scalar-driven colour mode that is the colour of the patch's
-                // mean scalar; for every other mode the colour is constant.
-                const clone: AtomLike = { element: atoms[indices[0]].element };
-                let betaSum = 0, betaCount = 0, occSum = 0, occCount = 0;
-                for (let k = 0; k < indices.length; k++) {
-                    const a = atoms[indices[k]];
-                    if (typeof a.beta === 'number' && isFinite(a.beta)) { betaSum += a.beta; betaCount++; }
-                    if (typeof a.occupancy === 'number' && isFinite(a.occupancy)) { occSum += a.occupancy; occCount++; }
+            if (built && indices.length > 0) {
+                // One colour has to stand for the whole patch. A scalar mode
+                // contributes the colour of the patch's mean value; every other
+                // mode is constant over the patch, so its first atom's colour is
+                // the patch's colour.
+                if (built.scalar) {
+                    let sum = 0, count = 0;
+                    for (let k = 0; k < indices.length; k++) {
+                        const v = built.scalar.valueOf(atoms[indices[k]], indices[k]);
+                        if (typeof v === 'number' && isFinite(v)) { sum += v; count++; }
+                    }
+                    if (count > 0) color = built.scalar.colorOf(sum / count);
+                } else {
+                    color = built.color(atoms[indices[0]], indices[0]) || color;
                 }
-                if (betaCount > 0) clone.beta = betaSum / betaCount;
-                if (occCount > 0) clone.occupancy = occSum / occCount;
-                color = resolver(clone) || resolver(atoms[indices[0]]) || color;
-            } else if (resolver) {
-                color = resolver(atoms[0]) || color;
+            } else if (built && n > 0) {
+                color = built.color(atoms[0], 0) || color;
             }
             segments.push({ color: color, indices: indices, probe: kind.probe, label: rep.style + ' ' + (ri + 1) });
         }
@@ -713,7 +836,69 @@ export function getVmdColor(colorId: number): string {
 const QUOTE_ESCAPES = '"\\$[]{};';
 
 /**
- * Split a script line into words, honouring `{…}` and `"…"` grouping.
+ * Split a script into Tcl commands.
+ *
+ * A newline and a `;` end a command, but only outside `{…}` and `"…"`: a brace
+ * group may span lines (a long `mol selection`), and a path or a selection may
+ * contain the other separator. Tcl's backslash-newline is a line continuation
+ * and stands for one space, which is what lets a hand-written script break a
+ * command over several lines; a command whose first non-blank character is `#`
+ * is a comment, including the `;#` form that follows a command on the same
+ * line. Reading the script line by line (the previous model) turned
+ * `mol new a.pdb; mol delrep 0 top` into a file named `a.pdb;` and dropped the
+ * second half of a continued command.
+ */
+export function splitTclCommands(content: string): string[] {
+    const out: string[] = [];
+    const text = content.replace(/^\uFEFF/, '');
+    let buf = '';
+    let depth = 0;
+    let quote = false;
+    let i = 0;
+    const flush = function (): void {
+        const command = buf.trim();
+        buf = '';
+        if (command === '' || command.charAt(0) === '#') return;
+        out.push(command);
+    };
+    while (i < text.length) {
+        const ch = text[i];
+        // Backslash-newline is one space, outside or inside a braced word.
+        if (ch === '\\' && (text[i + 1] === '\n' || (text[i + 1] === '\r' && text[i + 2] === '\n'))) {
+            buf += ' ';
+            i += text[i + 1] === '\r' ? 3 : 2;
+            continue;
+        }
+        if (quote) {
+            buf += ch;
+            if (ch === '\\' && i + 1 < text.length) { buf += text[i + 1]; i += 2; continue; }
+            if (ch === '"') quote = false;
+            i++;
+            continue;
+        }
+        if (depth > 0) {
+            buf += ch;
+            if (ch === '{') depth++;
+            else if (ch === '}') depth--;
+            i++;
+            continue;
+        }
+        if (ch === '{') { depth = 1; buf += ch; i++; continue; }
+        if (ch === '"') { quote = true; buf += ch; i++; continue; }
+        // A backslash outside braces and quotes escapes the next character, so
+        // `\;` is a literal semicolon rather than a command separator.
+        if (ch === '\\' && i + 1 < text.length) { buf += ch + text[i + 1]; i += 2; continue; }
+        if (ch === ';' || ch === '\n') { flush(); i++; continue; }
+        if (ch === '\r') { i++; continue; }
+        buf += ch;
+        i++;
+    }
+    flush();
+    return out;
+}
+
+/**
+ * Split a command into words, honouring `{…}` and `"…"` grouping.
  *
  * Braces and quotes are not the same thing in Tcl, and the difference is what
  * a Windows path depends on: inside braces nothing is substituted, so a
@@ -723,9 +908,31 @@ const QUOTE_ESCAPES = '"\\$[]{};';
  * are deliberately *not*, because the words this parser reads are file paths
  * and selection expressions, and `\t` in `"C:\temp\x.pdb"` must not become a
  * tab. A backslash before anything else stays as written.
+ *
+ * `vars` holds the scalar values the script's own `set` commands stated. Tcl
+ * substitutes `$name` / `${name}` in unquoted and quoted words and not in
+ * braced ones, which is exactly where this is applied; an undefined variable
+ * is kept as written so the warning about the unresolved path can name it.
  */
-function tokenize(line: string): string[] {
+function tokenize(line: string, vars?: { [name: string]: string }): string[] {
     const out: string[] = [];
+    const lookup = vars || {};
+    const variableAt = function (at: number): { value: string; next: number } | null {
+        if (line[at] !== '$') return null;
+        let j = at + 1;
+        let name = '';
+        if (line[j] === '{') {
+            const close = line.indexOf('}', j + 1);
+            if (close < 0) return null;
+            name = line.substring(j + 1, close);
+            j = close + 1;
+        } else {
+            while (j < line.length && /[A-Za-z0-9_]/.test(line[j])) { name += line[j]; j++; }
+        }
+        if (!name) return null;
+        if (!Object.prototype.hasOwnProperty.call(lookup, name)) return null;
+        return { value: lookup[name], next: j };
+    };
     let i = 0;
     while (i < line.length) {
         const ch = line[i];
@@ -759,6 +966,14 @@ function tokenize(line: string): string[] {
                         continue;
                     }
                 }
+                if (d === '$') {
+                    const ref = variableAt(j);
+                    if (ref) {
+                        buf += ref.value;
+                        j = ref.next;
+                        continue;
+                    }
+                }
                 buf += d;
                 j++;
             }
@@ -769,10 +984,25 @@ function tokenize(line: string): string[] {
         let j = i;
         let buf = '';
         while (j < line.length && !/\s/.test(line[j])) {
-            if (line[j] === '\\' && j + 1 < line.length && /\s/.test(line[j + 1])) {
-                buf += line[j + 1];
-                j += 2;
-                continue;
+            if (line[j] === '\\' && j + 1 < line.length) {
+                const n = line[j + 1];
+                // Tcl's own escapes: an escaped whitespace, separator or
+                // metacharacter is the character itself. Every other backslash
+                // is kept as written, because the words read here are Windows
+                // paths and `C:\data` must not lose its separator.
+                if (/\s/.test(n) || ';{}"[]$\\'.indexOf(n) >= 0) {
+                    buf += n;
+                    j += 2;
+                    continue;
+                }
+            }
+            if (line[j] === '$') {
+                const ref = variableAt(j);
+                if (ref) {
+                    buf += ref.value;
+                    j = ref.next;
+                    continue;
+                }
             }
             buf += line[j];
             j++;
@@ -792,8 +1022,29 @@ function toHexByte(v: number): string {
     return s.length < 2 ? '0' + s : s;
 }
 
+/**
+ * A representation with the reference renderer's own defaults — the state
+ * `mol new` gives its representation 0 and `mol addrep` copies when the script
+ * names no style. Lines/Name is what VMD draws a freshly loaded molecule with;
+ * it is deliberately *not* CPK, because a script that never states a style is
+ * asking for the reference renderer's default rather than for ball-and-stick.
+ */
 function newRep(): VmdRep {
-    return { style: 'CPK', styleArgs: [], colorMode: 'Name', selection: 'all', material: 'Opaque' };
+    return { style: 'Lines', styleArgs: [], colorMode: 'Name', selection: 'all', material: 'Opaque' };
+}
+
+function copyRep(rep: VmdRep): VmdRep {
+    const copy: VmdRep = {
+        style: rep.style,
+        styleArgs: rep.styleArgs.slice(),
+        colorMode: rep.colorMode,
+        selection: rep.selection,
+        material: rep.material
+    };
+    if (typeof rep.colorArg === 'number') copy.colorArg = rep.colorArg;
+    if (typeof rep.scaleMin === 'number') copy.scaleMin = rep.scaleMin;
+    if (typeof rep.scaleMax === 'number') copy.scaleMax = rep.scaleMax;
+    return copy;
 }
 
 function parseRep(rep: VmdRep, tokens: string[], from: number): void {
@@ -807,15 +1058,22 @@ function parseRep(rep: VmdRep, tokens: string[], from: number): void {
 }
 
 export function parseTcl(content: string): TclParseResult {
-    // A byte-order mark rides in front of the first command in files saved by
-    // some editors and would turn "mol new …" into an unrecognisable word.
-    const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
+    // The script is split into commands, not lines: a `;` separates two commands
+    // on one line, a backslash continues one on the next, and `{…}` may span
+    // lines. A byte-order mark in front of the first command is dropped.
+    const commands = splitTclCommands(content);
     const scene: VmdScene = { molecules: [], colorScaleMethod: 'RGB' };
     const groups: AtomGroup[] = [];
+    const scriptWarnings: string[] = [];
 
     let sourceFile = '';
     let sourceType = '';
     let currentIndex = -1;
+    // The drawing settings `mol representation/color/selection/material` (and
+    // `mol default`) state. The reference renderer's own help defines them as
+    // the settings *for new reps*: `mol addrep` copies them into one
+    // representation and they never modify a representation that already
+    // exists.
     let pending: VmdRep | null = null;
     // A background named from the palette is resolved once the whole script has
     // been read: `color change rgb` may come after it, and the reference
@@ -823,33 +1081,94 @@ export function parseTcl(content: string): TclParseResult {
     // when the command ran.
     let backgroundId = -1;
     let backgroundHex = '';
+    // The scalar variables the script's own `set` commands state, so that
+    // `set f run.pdb` + `mol new $f` reaches the file it names.
+    const variables: { [name: string]: string } = {};
     // `mol new` also creates one default representation, which scripts almost
-    // always delete again with `mol delrep 0 top`. Keeping track of it is what
-    // makes representation indices address the same representation as in the
-    // reference renderer: with the default still present the first `addrep`
-    // is number 1, without it it is number 0. The flag is per molecule — a
-    // script that opens several structures creates (and may delete) a default
-    // rep for each of them, and one global flag shifted every later molecule's
-    // representation indices.
-    const hasDefaultRep: boolean[] = [];
+    // always delete again with `mol delrep 0 top`. It is modelled explicitly —
+    // a `mol modstyle 0 top …` edits it, `mol delrep 0 top` removes it, and if
+    // the script leaves it in place the reference renderer draws it beside the
+    // added reps. Representation indices follow the same bookkeeping: with the
+    // default still present the first `addrep` is number 1, without it it is
+    // number 0. The list is per molecule, because each `mol new` creates (and
+    // may delete) its own default rep.
+    const defaultReps: (VmdRep | null)[] = [];
+    // The reference renderer numbers molecules with stable IDs, not with their
+    // position in the list: deleting molecule 0 must not turn molecule 1 into
+    // "0" for a later `mol modstyle 0 1 …`. The IDs stay aligned with
+    // `scene.molecules` only while nothing is deleted.
+    const moleculeIds: number[] = [];
+    let nextMoleculeId = 0;
+    // Whether the default rep is part of the picture: it was edited, or reps
+    // were added beside it. A script that only names a structure still gets the
+    // viewer's own default drawing rather than the renderer's bare Lines.
+    const defaultTouched: boolean[] = [];
+    // Whether any representation was ever added to the molecule. Deleting it
+    // again must not make the script look like one that only names a structure:
+    // the default rep the reference renderer keeps drawing is still there.
+    const repsAdded: boolean[] = [];
+    const reportedOps: { [note: string]: boolean } = {};
+    const reportedBlocks: { [verb: string]: boolean } = {};
     const repIndex = function (molIndex: number, vmdIndex: number): number {
-        return hasDefaultRep[molIndex] ? vmdIndex - 1 : vmdIndex;
+        return defaultReps[molIndex] ? vmdIndex - 1 : vmdIndex;
     };
     /** The molecule a `mol … <rep> <mol>` command addresses. */
     const targetMolecule = function (token: string | undefined): number {
-        if (token && !/^top$/i.test(token)) {
-            const id = parseInt(token, 10);
-            if (!isNaN(id) && id >= 0 && id < scene.molecules.length) return id;
-        }
+        if (token === undefined || /^top$/i.test(token)) return currentIndex;
+        const id = parseInt(token, 10);
+        if (!isNaN(id)) return moleculeIds.indexOf(id);
         return currentIndex;
     };
+    /**
+     * The representation a written rep number addresses inside one molecule:
+     * number 0 is the default representation `mol new` created while it still
+     * exists, the added reps follow it. `null` when the number names no rep.
+     */
+    const addressedRep = function (molIndex: number, written: number): VmdRep | null {
+        if (molIndex < 0 || !isFinite(written)) return null;
+        if (written === 0 && defaultReps[molIndex]) return defaultReps[molIndex];
+        const idx = repIndex(molIndex, written);
+        const target = scene.molecules[molIndex];
+        if (idx >= 0 && idx < target.reps.length) return target.reps[idx];
+        return null;
+    };
+    /** Mark the default rep as part of the picture when an edit reaches it. */
+    const touchDefault = function (molIndex: number, written: number): void {
+        if (written === 0 && defaultReps[molIndex]) defaultTouched[molIndex] = true;
+    };
+    /** Operations whose effect on the picture this viewer does not implement. */
+    const UNSUPPORTED_OPS: { [op: string]: string } = {
+        addfile: 'mol addfile is not supported: only the structure mol new names is shown',
+        on: 'mol on/off is not supported: every loaded molecule stays visible in the selector',
+        off: 'mol on/off is not supported: every loaded molecule stays visible in the selector',
+        drawframes: 'mol drawframes is not supported: every representation uses the loaded frame',
+        smoothrep: 'mol smoothrep is not supported: representations are not smoothed',
+        showperiodic: 'mol showperiodic is not supported: periodic images are not drawn'
+    };
 
-    for (let li = 0; li < lines.length; li++) {
-        const trimmed = lines[li].replace(/^\s+/, '');
-        if (trimmed === '' || trimmed.charAt(0) === '#') continue;
-        const tokens = tokenize(trimmed);
+    for (let ci = 0; ci < commands.length; ci++) {
+        const tokens = tokenize(commands[ci], variables);
         if (tokens.length === 0) continue;
         const verb = tokens[0].toLowerCase();
+
+        // `set name value` is the one Tcl command a display recipe needs: the
+        // file it loads and the selection it draws are commonly written once
+        // and referenced by `$name`. Only a literal scalar value is remembered;
+        // command substitution (`set x [atomselect …]`) is not evaluated.
+        if (verb === 'set') {
+            if (tokens.length >= 3 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tokens[1])) {
+                variables[tokens[1]] = tokens.slice(2).join(' ');
+            }
+            continue;
+        }
+
+        // A control block is not a display command; if its body states one, say
+        // that the body was not read rather than drawing nothing in silence.
+        if (CONTROL_BLOCKS[verb] && /\b(?:mol|color)\s+/i.test(commands[ci]) && !reportedBlocks[verb]) {
+            reportedBlocks[verb] = true;
+            scriptWarnings.push('a "' + verb + '" block contains mol/color commands that were not read: ' +
+                'Tcl control flow is not interpreted');
+        }
 
         if (verb === 'color') {
             const sub = (tokens[1] || '').toLowerCase();
@@ -891,16 +1210,31 @@ export function parseTcl(content: string): TclParseResult {
         const op = (tokens[1] || '').toLowerCase();
 
         if (op === 'new') {
-            const file = tokens[2] || '';
+            // `mol new atoms <n>` creates an empty molecule: it names no file,
+            // and reading "atoms" as one would send the loader after a
+            // structure that does not exist.
+            const writtenFile = tokens[2] || '';
+            const file = /^atoms$/i.test(writtenFile) ? '' : writtenFile;
             let type = '';
             for (let i = 3; i < tokens.length - 1; i++) {
                 if (tokens[i].toLowerCase() === 'type') { type = tokens[i + 1]; break; }
             }
+            if (file && (file.indexOf('$') >= 0 || file.indexOf('[') >= 0)) {
+                // An undefined variable or a command substitution is kept as
+                // written, and the path it stands for cannot be opened; say so
+                // instead of reporting that a file with that odd name is
+                // missing.
+                scriptWarnings.push('mol new names "' + file + '", which still contains a Tcl variable ' +
+                    'or command substitution: only a literal path is read');
+            }
             const molecule: VmdMolecule = { sourceFile: file, sourceType: type, label: file, reps: [] };
             scene.molecules.push(molecule);
+            moleculeIds.push(nextMoleculeId++);
             currentIndex = scene.molecules.length - 1;
-            hasDefaultRep.push(true);
-            if (!sourceFile) {
+            defaultReps.push(newRep());
+            defaultTouched.push(false);
+            repsAdded.push(false);
+            if (!sourceFile && file) {
                 sourceFile = file;
                 sourceType = type;
             }
@@ -910,10 +1244,25 @@ export function parseTcl(content: string): TclParseResult {
 
         if (op === 'addrep') {
             // `mol addrep [<molecule>]` adds to the molecule it names, not to
-            // whichever one the last `mol new` opened.
+            // whichever one the last `mol new` opened, and it copies the
+            // settings `mol representation/color/selection/material` stated —
+            // VMD's own help defines those as the settings "for new reps".
             const molIndex = targetMolecule(tokens[2]);
-            if (molIndex >= 0) scene.molecules[molIndex].reps.push(pending || newRep());
+            if (molIndex >= 0) {
+                scene.molecules[molIndex].reps.push(pending ? copyRep(pending) : newRep());
+                repsAdded[molIndex] = true;
+            }
             pending = null;
+            continue;
+        }
+
+        if (op === 'top') {
+            // `mol top <molecule>` decides which molecule `top` names from here
+            // on: `mol addrep top`, `mol modstyle 0 top …` and `mol scaleminmax
+            // … top` all address it (the drawing settings `mol representation`
+            // and friends state keep their one pending list, as before).
+            const id = parseInt(tokens[2], 10);
+            if (!isNaN(id) && id >= 0 && id < scene.molecules.length) currentIndex = id;
             continue;
         }
 
@@ -922,8 +1271,8 @@ export function parseTcl(content: string): TclParseResult {
             const molIndex = targetMolecule(tokens[3]);
             if (molIndex >= 0 && !isNaN(idx) && idx >= 0) {
                 const target = scene.molecules[molIndex];
-                if (hasDefaultRep[molIndex]) {
-                    if (idx === 0) hasDefaultRep[molIndex] = false;
+                if (defaultReps[molIndex]) {
+                    if (idx === 0) defaultReps[molIndex] = null;
                     else if (idx - 1 < target.reps.length) target.reps.splice(idx - 1, 1);
                 } else if (idx < target.reps.length) {
                     target.reps.splice(idx, 1);
@@ -932,10 +1281,100 @@ export function parseTcl(content: string): TclParseResult {
             continue;
         }
 
-        if (op === 'representation') {
+        if (op === 'delete') {
+            // `mol delete <molecule|top|all>`: the molecules are removed from
+            // the scene, and the stable IDs of the rest stay what they were.
+            const token = (tokens[2] || '').toLowerCase();
+            const targets: number[] = [];
+            if (token === 'all') {
+                for (let i = 0; i < scene.molecules.length; i++) targets.push(i);
+            } else if (token === 'top') {
+                if (currentIndex >= 0) targets.push(currentIndex);
+            } else {
+                const id = parseInt(token, 10);
+                const idx = isNaN(id) ? -1 : moleculeIds.indexOf(id);
+                if (idx >= 0) targets.push(idx);
+            }
+            // Highest index first, so the remaining ones do not move underneath
+            // the loop.
+            targets.sort(function (a, b) { return b - a; });
+            for (let t = 0; t < targets.length; t++) {
+                const idx = targets[t];
+                scene.molecules.splice(idx, 1);
+                moleculeIds.splice(idx, 1);
+                defaultReps.splice(idx, 1);
+                defaultTouched.splice(idx, 1);
+                repsAdded.splice(idx, 1);
+                if (currentIndex === idx) {
+                    currentIndex = idx < scene.molecules.length ? idx : scene.molecules.length - 1;
+                } else if (currentIndex > idx) {
+                    currentIndex--;
+                }
+            }
+            // The legacy first-file fields describe the first molecule still
+            // present, which is what the document title is taken from.
+            sourceFile = '';
+            sourceType = '';
+            for (let m = 0; m < scene.molecules.length; m++) {
+                if (scene.molecules[m].sourceFile) {
+                    sourceFile = scene.molecules[m].sourceFile;
+                    sourceType = scene.molecules[m].sourceType;
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if (op === 'showrep') {
+            // `mol showrep <molecule> <rep> on|off`: a rep turned off stays in
+            // the recipe (and keeps its number) but contributes nothing to the
+            // picture, which is what the reference renderer does.
+            const molIndex = targetMolecule(tokens[2]);
+            const written = parseInt(tokens[3], 10);
+            const state = (tokens[4] || '').toLowerCase();
+            if (molIndex >= 0 && !isNaN(written) && (state === 'on' || state === 'off')) {
+                const rep = addressedRep(molIndex, written);
+                if (rep) {
+                    rep.hidden = state === 'off';
+                    touchDefault(molIndex, written);
+                }
+            }
+            continue;
+        }
+
+        if (op === 'rename') {
+            // `mol rename <molecule> <name>`: the name the molecule selector and
+            // the structure panel show.
+            const molIndex = targetMolecule(tokens[2]);
+            if (molIndex >= 0 && tokens.length >= 4) {
+                scene.molecules[molIndex].label = tokens.slice(3).join(' ');
+            }
+            continue;
+        }
+
+        if (op === 'representation' || op === 'rep') {
             if (tokens.length < 3) continue;
             if (!pending) pending = newRep();
             parseRep(pending, tokens, 2);
+            continue;
+        }
+
+        if (op === 'default') {
+            // `mol default <style|color|selection|material> <value>` states the
+            // same settings as the four commands below, for the next addrep.
+            if (!pending) pending = newRep();
+            const what = (tokens[2] || '').toLowerCase();
+            if (what === 'style' && tokens.length >= 4) {
+                parseRep(pending, tokens, 3);
+            } else if (what === 'color' && tokens.length >= 4) {
+                pending.colorMode = tokens[3];
+                const v = parseInt(tokens[4], 10);
+                if (!isNaN(v)) pending.colorArg = v;
+            } else if (what === 'selection' && tokens.length >= 4) {
+                pending.selection = tokens.slice(3).join(' ').trim() || 'all';
+            } else if (what === 'material' && tokens.length >= 4) {
+                pending.material = tokens[3];
+            }
             continue;
         }
 
@@ -962,23 +1401,40 @@ export function parseTcl(content: string): TclParseResult {
         }
 
         if (op === 'scaleminmax') {
-            // `mol scaleminmax <molecule> <rep> <min> <max>`: the molecule is
-            // the third word, so the range lands on that molecule's rep — the
-            // old code always used the last `mol new`, whatever was written.
+            // `mol scaleminmax <molecule> <rep> [<min> <max>|auto]`: the
+            // molecule is the third word, so the range lands on that molecule's
+            // rep. Rep 0 is the default representation `mol new` created when
+            // the script has not deleted it, and the range must reach it too.
             const tail = tokens.slice(3);
             const molIndex = targetMolecule(tokens[2]);
+            if (molIndex >= 0 && tail.length >= 2 && /^auto$/i.test(tail[tail.length - 1])) {
+                // `auto` puts the rep back on the data's own range.
+                const written = parseInt(tail[0], 10);
+                const rep = addressedRep(molIndex, written);
+                if (rep) {
+                    delete rep.scaleMin;
+                    delete rep.scaleMax;
+                    touchDefault(molIndex, written);
+                }
+                continue;
+            }
             if (molIndex >= 0 && tail.length >= 2) {
                 const target = scene.molecules[molIndex];
                 const min = parseFloat(tail[tail.length - 2]);
                 const max = parseFloat(tail[tail.length - 1]);
-                let rep = target.reps.length - 1;
-                if (tail.length >= 3) {
-                    const written = parseInt(tail[tail.length - 3], 10);
-                    if (!isNaN(written)) rep = repIndex(molIndex, written);
+                let rep: VmdRep | null = null;
+                let written = NaN;
+                if (tail.length >= 3) written = parseInt(tail[tail.length - 3], 10);
+                if (isNaN(written)) {
+                    const index = target.reps.length - 1;
+                    if (index >= 0 && index < target.reps.length) rep = target.reps[index];
+                } else {
+                    rep = addressedRep(molIndex, written);
+                    touchDefault(molIndex, written);
                 }
-                if (!isNaN(min) && !isNaN(max) && rep >= 0 && rep < target.reps.length) {
-                    target.reps[rep].scaleMin = min;
-                    target.reps[rep].scaleMax = max;
+                if (rep && !isNaN(min) && !isNaN(max)) {
+                    rep.scaleMin = min;
+                    rep.scaleMax = max;
                 }
             }
             continue;
@@ -994,10 +1450,13 @@ export function parseTcl(content: string): TclParseResult {
             const written = parseInt(tokens[2], 10);
             const molIndex = targetMolecule(tokens[3]);
             if (isNaN(written) || molIndex < 0) continue;
-            const target = scene.molecules[molIndex];
-            const idx = repIndex(molIndex, written);
-            if (idx < 0 || idx >= target.reps.length) continue;
-            const rep = target.reps[idx];
+            // Rep 0 is the default representation `mol new` created, until
+            // `mol delrep 0` removes it. A hand-written script edits it far more
+            // often than it adds a rep, and the edit is what makes it part of
+            // the picture.
+            const rep = addressedRep(molIndex, written);
+            if (!rep) continue;
+            touchDefault(molIndex, written);
             if (op === 'modstyle' && tokens.length >= 5) {
                 parseRep(rep, tokens, 4);
             } else if (op === 'modcolor') {
@@ -1013,7 +1472,27 @@ export function parseTcl(content: string): TclParseResult {
             }
             continue;
         }
+
+        // A molecule command the picture would change and this viewer does not
+        // implement is reported once, instead of being dropped in silence.
+        const unsupported = UNSUPPORTED_OPS[op];
+        if (unsupported && !reportedOps[unsupported]) {
+            reportedOps[unsupported] = true;
+            scriptWarnings.push(unsupported);
+        }
     }
+
+    // The default representation is drawn when the script made it part of the
+    // picture: it edited it, or it added representations beside it (the
+    // reference renderer draws both). A script that only names a structure
+    // keeps the viewer's own default drawing.
+    for (let mi = 0; mi < scene.molecules.length; mi++) {
+        const def = defaultReps[mi];
+        if (def && (defaultTouched[mi] || repsAdded[mi] || scene.molecules[mi].reps.length > 0)) {
+            scene.molecules[mi].reps.unshift(def);
+        }
+    }
+    if (scriptWarnings.length > 0) scene.warnings = scriptWarnings;
 
     // The background is resolved now that every `color change rgb` has been
     // read: a name is a palette slot, so an override written anywhere in the
@@ -1028,6 +1507,7 @@ export function parseTcl(content: string): TclParseResult {
         const molecule = scene.molecules[mi];
         for (let ri = 0; ri < molecule.reps.length; ri++) {
             const rep = molecule.reps[ri];
+            if (rep.hidden) continue;
             if ((rep.colorMode || '').toLowerCase() !== 'colorid') continue;
             const indices = parseRawIndexList(rep.selection);
             if (indices === null || indices.length === 0) continue;

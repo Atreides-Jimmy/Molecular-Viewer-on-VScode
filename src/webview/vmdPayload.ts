@@ -15,7 +15,7 @@ import { decodeText } from './loading';
 /** Egg metadata read from the directory next to a structure file. */
 export interface EggMeta { eggFile?: string; unitFile?: string }
 
-/** What the eggFile chooser needs to score each candidate against the structure. */
+/** What the automatic eggFile choice scores each candidate against. */
 export interface EggMatchContext {
     atoms: MolecularData['atoms'];
     bonds: MolecularData['bonds'];
@@ -28,12 +28,15 @@ export interface EggMatchContext {
  * `unitfile` (every unit's atoms) and an `eggFile*` (the eggs and the unit
  * numbers they wrap). Either file is optional; anything unreadable or absent
  * yields undefined, which just leaves the surface patches unlabelled.
+ *
  * When several eggFile* candidates sit next to the structure, usually only one
- * of them describes it, so the user is asked which one to use — each candidate
- * is scored against the structure's surface segments first and the match count
- * is shown as the hint. Cancelling just leaves the patches unlabelled. The
- * (directory, structure) pair is cached by the caller so a multi-molecule
- * script asks once instead of once per molecule.
+ * of them describes it. Each candidate is scored against the structure's own
+ * surface segments and the best match is used; a tie keeps the first name in
+ * sorted order, so the choice is deterministic and the user is never asked. If
+ * there is no unitfile or no surface patch to score against, the first sorted
+ * name is used — the same fallback a cancelled choice used to leave behind.
+ * The (directory, structure) pair is cached by the caller so a multi-molecule
+ * script reads the metadata once instead of once per molecule.
  */
 export async function readEggMetadata(
     sourceUri: vscode.Uri | undefined,
@@ -78,31 +81,29 @@ export async function readEggMetadataFromDir(dirPath: string, matchContext?: Egg
             eggName = eggNames[0];
         } else if (eggNames.length > 1) {
             eggNames.sort();
-            const unitText = unitName ? await readText(unitName) : undefined;
-            const units = unitText !== undefined ? parseUnitFile(unitText) : null;
-            const segments = matchContext
-                ? resolveVmdScene(matchContext.atoms, matchContext.bonds, matchContext.molecule, matchContext.scene).segments
-                : null;
-            const items: vscode.QuickPickItem[] = [];
-            for (const name of eggNames) {
-                let description = '';
-                if (segments) {
-                    const text = await readText(name);
-                    const eggs = text !== undefined ? parseEggFile(text) : null;
-                    const matched = eggs && units
-                        ? matchEggsToSegments(segments, eggs, units).filter(function (e) { return e; }).length
-                        : 0;
-                    description = (units ? '' : 'no unitfile, ')
-                        + matched + '/' + segments.length + ' patches match';
+            // Best-scoring candidate wins; `>` keeps the first sorted name on a
+            // tie, so the same directory always yields the same choice.
+            eggName = eggNames[0];
+            if (matchContext) {
+                const unitText = unitName ? await readText(unitName) : undefined;
+                const units = unitText !== undefined ? parseUnitFile(unitText) : null;
+                const segments = resolveVmdScene(matchContext.atoms, matchContext.bonds,
+                    matchContext.molecule, matchContext.scene).segments;
+                if (units && segments.length > 0) {
+                    let best = -1;
+                    for (const name of eggNames) {
+                        const text = await readText(name);
+                        const eggs = text !== undefined ? parseEggFile(text) : null;
+                        const matched = eggs
+                            ? matchEggsToSegments(segments, eggs, units).filter(function (e) { return e; }).length
+                            : 0;
+                        if (matched > best) {
+                            best = matched;
+                            eggName = name;
+                        }
+                    }
                 }
-                items.push({ label: name, description: description });
             }
-            const picked = await vscode.window.showQuickPick(items, {
-                placeHolder: 'Several eggFile* files sit next to ' + path.basename(dirPath)
-                    + ' - pick the one describing this structure',
-                canPickMany: false
-            });
-            eggName = picked ? picked.label : undefined;
         }
         const meta: EggMeta = {};
         if (eggName) meta.eggFile = await readText(eggName);
@@ -186,6 +187,7 @@ export function buildVmdMoleculePayload(
         if (typeof rep.colorArg === 'number') item.colorArg = rep.colorArg;
         if (typeof rep.scaleMin === 'number') item.scaleMin = rep.scaleMin;
         if (typeof rep.scaleMax === 'number') item.scaleMax = rep.scaleMax;
+        if (rep.hidden === true) item.hidden = true;
         return item;
     });
 

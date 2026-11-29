@@ -102,6 +102,8 @@ export interface VmdRepPayload {
     selection: string;
     /** Number of atoms this representation selects. */
     atoms: number;
+    /** `mol showrep … off`: kept in the recipe, not drawn. */
+    hidden?: boolean;
 }
 
 export interface VmdMoleculePayload {

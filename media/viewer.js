@@ -578,8 +578,10 @@ function updateMolInfo(){
         var vm=VMD.molecules[vmdMolIdx];
         var styles={};
         vm.reps.forEach(function(r){styles[r.style]=(styles[r.style]||0)+1});
+        var hiddenReps=0;
+        vm.reps.forEach(function(r){if(r.hidden)hiddenReps++});
         var styleText=Object.keys(styles).map(function(k){return k+'×'+styles[k]}).join(', ');
-        html+='<br>VMD script: '+vm.reps.length+' rep'+(vm.reps.length===1?'':'s')+(styleText?' ('+styleText+')':'');
+        html+='<br>VMD script: '+vm.reps.length+' rep'+(vm.reps.length===1?'':'s')+(styleText?' ('+styleText+')':'')+(hiddenReps?' ('+hiddenReps+' hidden)':'');
         html+='<br>Colour: '+VMD.colorScaleMethod;
         // The material a representation names is part of the recipe the script
         // states. Nothing is drawn differently for it (every material is opaque
@@ -591,7 +593,9 @@ function updateMolInfo(){
         if(matText)html+='<br>Material: '+escapeHtml(matText);
         if(vm.segments.length)html+='<br>Surfaces: '+vm.segments.length;
         var warns=(VMD.warnings||[]).concat(vm.warnings||[]);
-        if(warns.length)html+='<br><span style="color:#e8a33d">⚠ '+warns.length+' script warning'+(warns.length===1?'':'s')+'</span>';
+        // The count alone says something was not drawn as written; the list is
+        // what says what, so it rides in the tooltip of the same line.
+        if(warns.length)html+='<br><span style="color:#e8a33d" title="'+escapeHtml(warns.join('\n'))+'">⚠ '+warns.length+' script warning'+(warns.length===1?'':'s')+'</span>';
     }
     // What the parser had to work around ("read as P1", "unit cell incomplete"),
     // one line: the first warning verbatim plus how many others there are. It

@@ -273,6 +273,8 @@ export interface VmdRep {
     /** `mol scaleminmax <mol> <rep> <min> <max>` colour-scale range, if written. */
     scaleMin?: number;
     scaleMax?: number;
+    /** `mol showrep <mol> <rep> off` — kept in the recipe, not drawn. */
+    hidden?: boolean;
 }
 
 /** One `mol new` molecule of a VMD visualization script. */
@@ -295,6 +297,13 @@ export interface VmdScene {
     colorScaleMethod: string;
     /** `color change rgb <id> <r> <g> <b>` overrides, keyed by colour id. */
     colorOverrides?: { [id: number]: string };
+    /**
+     * Statements in the script this viewer cannot honour (a trajectory appended
+     * with `mol addfile`, a molecule hidden with `mol off`, an unresolved Tcl
+     * variable in a path …). Reported in the panel and the status bar instead
+     * of being dropped in silence.
+     */
+    warnings?: string[];
 }
 
 export interface OptStep {
