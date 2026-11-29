@@ -124,6 +124,15 @@ export interface VmdMoleculePayload {
     gjfMeta?: MolecularData['gjfMeta'];
     /** Parser warnings of the molecule's file (distinct from `warnings`). */
     parseWarnings?: string[];
+    /**
+     * Frames the script appended with `mol addfile` (and, when the structure
+     * file itself is a multi-frame output, its frames), xyz-only and read
+     * against this molecule's atoms — the same table a trajectory document
+     * carries, so the page's frame navigation and the script's recipe coexist.
+     */
+    frames?: TrajectoryFramePayload[];
+    /** The files the frames came from, for the panel. */
+    frameSource?: string;
 }
 
 export interface VmdPayload {
@@ -167,6 +176,13 @@ export interface TrajectoryFramePayload {
     cell?: number[][];
     time?: number;
     step?: number;
+    /** Single-point energy of a frame that came from a program output, for the
+     *  convergence charts; absent for a binary trajectory's frames. */
+    energy?: number;
+    /** The optimizer step an output frame belongs to (1-based), when it states one. */
+    optStep?: number;
+    /** The scan point a frame belongs to, when the output is a relaxed scan. */
+    scanPoint?: number;
 }
 
 /** A trajectory and the template structure its frames are drawn with. */

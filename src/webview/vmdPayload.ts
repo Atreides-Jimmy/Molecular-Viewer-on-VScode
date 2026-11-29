@@ -2,13 +2,16 @@
 // molecule.
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { MolecularData, VmdMolecule, VmdScene } from '../types';
+import { MolecularData, VmdFrameFile, VmdMolecule, VmdScene } from '../types';
 import {
     VmdEgg, parseUnitFile, parseEggFile, matchEggsToSegments, resolveVmdScene,
-    resolveSelection, vdwRadius
+    resolveSelection, vdwRadius, detectBinaryTrajectory, readBinaryTrajectory,
+    looksLikeBinaryTrajectory, parseFile, parseLogFile, parseXyzTrajectory,
+    isExtXyz, isLammpsDump, parseLammpsDumpTrajectory
 } from '../parsers/index';
 import {
-    VmdAtomPayload, VmdBondPayload, VmdSegmentPayload, VmdRepPayload, VmdMoleculePayload
+    VmdAtomPayload, VmdBondPayload, VmdSegmentPayload, VmdRepPayload, VmdMoleculePayload,
+    TrajectoryFramePayload
 } from './payloads';
 import { decodeText } from './loading';
 
@@ -124,13 +127,201 @@ export function resolveVmdSource(scriptUri: vscode.Uri, sourceFile: string): vsc
     return vscode.Uri.file(path.resolve(path.dirname(scriptUri.fsPath), sourceFile));
 }
 
+/** Frames one `mol addfile` source contributes, in file order. */
+export interface VmdFramesResult {
+    frames: TrajectoryFramePayload[];
+    warnings: string[];
+}
+
+function atomsToXyz(atoms: { x: number; y: number; z: number }[]): number[] {
+    const xyz: number[] = new Array(atoms.length * 3);
+    for (let i = 0; i < atoms.length; i++) {
+        xyz[i * 3] = atoms[i].x;
+        xyz[i * 3 + 1] = atoms[i].y;
+        xyz[i * 3 + 2] = atoms[i].z;
+    }
+    return xyz;
+}
+
+/** A frame file whose atom count is not the structure's cannot be paired with it. */
+function atomCountWarning(file: string, got: number, want: number): string {
+    return file + ' holds ' + got + ' atoms but the structure has ' + want +
+        ': its frames were skipped';
+}
+
+/**
+ * Read a text trajectory source into the xyz-only frame table. The formats a
+ * VMD script appends beside its topology are the ones the direct-open path
+ * already reads: an XYZ sequence (ORCA/xTB), a LAMMPS dump, a program output
+ * with several geometries, or a file whose reader states `steps`. A single
+ * geometry appended with `addfile` is one frame.
+ */
+function readTextVmdFrames(
+    text: string, fileName: string, ext: string, natoms: number, warnings: string[]
+): TrajectoryFramePayload[] {
+    if (isLammpsDump(text)) {
+        const trajectory = parseLammpsDumpTrajectory(text);
+        warnings.push(...trajectory.warnings);
+        if (trajectory.sampled) {
+            warnings.push(fileName + ': ' + trajectory.frameCount + ' frames in the dump: showing ' +
+                trajectory.frames.length + ' sampled evenly');
+        }
+        if (trajectory.natoms !== natoms) {
+            warnings.push(atomCountWarning(fileName, trajectory.natoms, natoms));
+            return [];
+        }
+        return trajectory.frames.map(function (frame, k) {
+            const xyz: number[] = [];
+            for (let i = 0; i < frame.sites.length; i++) {
+                const cart = frame.sites[i].cart;
+                if (!cart || cart.length < 3) continue;
+                xyz.push(cart[0], cart[1], cart[2]);
+            }
+            return {
+                stepLabel: frame.timestep ? 'Step ' + frame.timestep : 'Frame ' + (k + 1),
+                xyz: xyz,
+                cell: frame.lattice
+            };
+        });
+    }
+    if ((ext === 'xyz' || ext === 'trj') && !isExtXyz(text)) {
+        const trajectory = parseXyzTrajectory(text);
+        if (trajectory.frames.length === 0) return [];
+        if (trajectory.frames[0].atoms.length !== natoms) {
+            warnings.push(atomCountWarning(fileName, trajectory.frames[0].atoms.length, natoms));
+            return [];
+        }
+        return trajectory.frames.map(function (frame, k) {
+            return { stepLabel: 'Frame ' + (k + 1), xyz: atomsToXyz(frame.atoms) };
+        });
+    }
+    if (ext === 'log' || ext === 'out') {
+        const log = parseLogFile(text, fileName);
+        if (log.frames.length === 0) return [];
+        if (log.frames[0].atoms.length !== natoms) {
+            warnings.push(atomCountWarning(fileName, log.frames[0].atoms.length, natoms));
+            return [];
+        }
+        return log.frames.map(function (frame, k) {
+            const timed = frame as { cell?: number[][]; time?: number; step?: number };
+            const item: TrajectoryFramePayload = {
+                stepLabel: frame.stepLabel || ('Frame ' + (k + 1)),
+                xyz: atomsToXyz(frame.atoms)
+            };
+            if (timed.cell) item.cell = timed.cell;
+            if (typeof timed.time === 'number') item.time = timed.time;
+            if (typeof timed.step === 'number') item.step = timed.step;
+            return item;
+        });
+    }
+    let data: MolecularData;
+    try {
+        data = parseFile(text, fileName);
+    } catch (e) {
+        warnings.push(fileName + ' could not be read: ' + (e instanceof Error ? e.message : String(e)));
+        return [];
+    }
+    if (data.steps && data.steps.length > 0) {
+        return data.steps.map(function (step, k) {
+            return { stepLabel: step.label || ('Frame ' + (k + 1)), xyz: step.xyz, cell: step.lattice };
+        });
+    }
+    if (data.atoms.length === natoms && natoms > 0) {
+        return [{ stepLabel: 'Frame 1', xyz: atomsToXyz(data.atoms) }];
+    }
+    if (data.atoms.length > 0) warnings.push(atomCountWarning(fileName, data.atoms.length, natoms));
+    return [];
+}
+
+/**
+ * Read one `mol addfile` source into the frames the viewer navigates.
+ *
+ * The structure `mol new` loaded supplies the elements and bonds, so only the
+ * positions (and a cell, when the file states one) are read here — the same
+ * xyz-only table a trajectory document carries. `first`, `last` and `step` are
+ * the frame numbers the script wrote, and a file whose atom count differs from
+ * the structure's is dropped with a warning rather than paired with the wrong
+ * atoms.
+ */
+export async function loadVmdFrames(
+    scriptUri: vscode.Uri,
+    spec: VmdFrameFile,
+    natoms: number
+): Promise<VmdFramesResult> {
+    const result: VmdFramesResult = { frames: [], warnings: [] };
+    const sourceUri = resolveVmdSource(scriptUri, spec.file);
+    if (!sourceUri) return result;
+    let bytes: Uint8Array;
+    try {
+        bytes = await vscode.workspace.fs.readFile(sourceUri);
+    } catch (e) {
+        result.warnings.push('could not read trajectory ' + spec.file + ': ' +
+            (e instanceof Error ? e.message : String(e)));
+        return result;
+    }
+    const fileName = path.basename(sourceUri.fsPath);
+    const ext = (fileName.split('.').pop() || '').toLowerCase();
+    let raw: TrajectoryFramePayload[] = [];
+    try {
+        const format = detectBinaryTrajectory(bytes);
+        if (format) {
+            const trajectory = readBinaryTrajectory(bytes);
+            result.warnings.push(...trajectory.warnings);
+            if (trajectory.sampled) {
+                result.warnings.push(spec.file + ': ' + trajectory.frameCount +
+                    ' frames in the file: showing ' + trajectory.frames.length + ' sampled evenly');
+            }
+            if (trajectory.natoms !== natoms) {
+                result.warnings.push(atomCountWarning(spec.file, trajectory.natoms, natoms));
+                return result;
+            }
+            raw = trajectory.frames.map(function (frame, k) {
+                return {
+                    stepLabel: 'Frame ' + (k + 1),
+                    xyz: Array.from(frame.positions),
+                    cell: frame.cell,
+                    time: frame.time,
+                    step: frame.step
+                };
+            });
+        } else if (looksLikeBinaryTrajectory(bytes)) {
+            result.warnings.push(spec.file +
+                ' is binary but is not an XTC, TRR or DCD file: its frames were skipped');
+            return result;
+        } else {
+            raw = readTextVmdFrames(decodeText(bytes), fileName, ext, natoms, result.warnings);
+        }
+    } catch (e) {
+        result.warnings.push('could not read trajectory ' + spec.file + ': ' +
+            (e instanceof Error ? e.message : String(e)));
+        return result;
+    }
+    if (raw.length === 0) return result;
+    // `first`, `last` and `step` name frames of this file, as in VMD.
+    const first = spec.first !== undefined && spec.first >= 0 ? spec.first : 0;
+    let last = spec.last !== undefined && spec.last >= 0 ? spec.last : raw.length - 1;
+    if (last >= raw.length) last = raw.length - 1;
+    const stride = spec.step !== undefined && spec.step > 0 ? spec.step : 1;
+    for (let i = first; i <= last; i += stride) {
+        const frame = raw[i];
+        if (!frame || frame.xyz.length !== natoms * 3) continue;
+        result.frames.push(frame);
+    }
+    if (result.frames.length === 0) {
+        result.warnings.push(spec.file + ' holds no frame in the requested range');
+    }
+    return result;
+}
+
 /** Build the webview payload for one already-loaded VMD molecule. */
 export function buildVmdMoleculePayload(
     molecule: VmdMolecule,
     data: MolecularData,
     scene: VmdScene,
     colorOf: (element: string) => string,
-    eggMeta?: { eggFile?: string; unitFile?: string }
+    eggMeta?: { eggFile?: string; unitFile?: string },
+    frames?: TrajectoryFramePayload[],
+    frameSource?: string
 ): VmdMoleculePayload {
     const resolved = resolveVmdScene(data.atoms, data.bonds, molecule, scene);
 
@@ -157,6 +348,17 @@ export function buildVmdMoleculePayload(
         if (typeof resolved.atomScales[i] === 'number') item.vmdScale = resolved.atomScales[i] as number;
         return item;
     });
+
+    // The first frame of an appended trajectory is the geometry the molecule
+    // shows, exactly as it replaces the coordinates `mol new` read.
+    if (frames && frames.length > 0) {
+        const xyz = frames[0].xyz;
+        for (let i = 0; i < atoms.length && i * 3 + 2 < xyz.length; i++) {
+            atoms[i].x = xyz[i * 3];
+            atoms[i].y = xyz[i * 3 + 1];
+            atoms[i].z = xyz[i * 3 + 2];
+        }
+    }
 
     const bonds: VmdBondPayload[] = data.bonds.map(function (b, i) {
         const item: VmdBondPayload = { atom1: b.atom1, atom2: b.atom2, order: b.order };
@@ -191,7 +393,7 @@ export function buildVmdMoleculePayload(
         return item;
     });
 
-    return {
+    const payload: VmdMoleculePayload = {
         label: molecule.label || molecule.sourceFile,
         sourceFile: data.filePath || molecule.sourceFile,
         atoms: atoms,
@@ -208,4 +410,9 @@ export function buildVmdMoleculePayload(
         gjfMeta: data.gjfMeta,
         parseWarnings: data.warnings && data.warnings.length > 0 ? data.warnings.slice() : undefined
     };
+    if (frames && frames.length > 0) {
+        payload.frames = frames;
+        if (frameSource) payload.frameSource = frameSource;
+    }
+    return payload;
 }

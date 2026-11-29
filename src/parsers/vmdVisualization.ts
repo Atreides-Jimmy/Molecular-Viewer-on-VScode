@@ -1,4 +1,4 @@
-import { AtomGroup, VmdMolecule, VmdRep, VmdScene } from '../types';
+import { AtomGroup, VmdFrameFile, VmdMolecule, VmdRep, VmdScene } from '../types';
 import { atomicMassOf } from '../tools/periodicTable';
 
 /**
@@ -1138,7 +1138,6 @@ export function parseTcl(content: string): TclParseResult {
     };
     /** Operations whose effect on the picture this viewer does not implement. */
     const UNSUPPORTED_OPS: { [op: string]: string } = {
-        addfile: 'mol addfile is not supported: only the structure mol new names is shown',
         on: 'mol on/off is not supported: every loaded molecule stays visible in the selector',
         off: 'mol on/off is not supported: every loaded molecule stays visible in the selector',
         drawframes: 'mol drawframes is not supported: every representation uses the loaded frame',
@@ -1239,6 +1238,63 @@ export function parseTcl(content: string): TclParseResult {
                 sourceType = type;
             }
             pending = null;
+            continue;
+        }
+
+        if (op === 'addfile') {
+            // `mol addfile <file> [type t] [first n] [last n] [step n] [molid]`:
+            // the frames are appended to the molecule the script names (the top
+            // one when it names none). The host loads them against that
+            // molecule's own atoms, so the script's recipe applies to every
+            // frame exactly as it does to the structure.
+            const file = tokens[2] || '';
+            if (!file) continue;
+            let type = '';
+            let first = -1;
+            let last = -1;
+            let stride = 1;
+            let target: string | undefined;
+            let i = 3;
+            while (i < tokens.length) {
+                const key = tokens[i].toLowerCase();
+                if (key === 'type' && i + 1 < tokens.length) {
+                    type = tokens[i + 1];
+                    i += 2;
+                    continue;
+                }
+                if ((key === 'first' || key === 'last' || key === 'step') && i + 1 < tokens.length) {
+                    const value = parseInt(tokens[i + 1], 10);
+                    if (!isNaN(value)) {
+                        if (key === 'first') first = value;
+                        else if (key === 'last') last = value;
+                        else stride = value;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if ((key === 'waitfor' || key === 'filebonds' || key === 'autobonds' ||
+                    key === 'volsets') && i + 1 < tokens.length) {
+                    i += 2;
+                    continue;
+                }
+                if (key === 'molid' && i + 1 < tokens.length) {
+                    target = tokens[i + 1];
+                    i += 2;
+                    continue;
+                }
+                // A lone token after the options is the molecule, as in VMD.
+                target = tokens[i];
+                i++;
+            }
+            const molIndex = targetMolecule(target);
+            if (molIndex < 0) continue;
+            const molecule = scene.molecules[molIndex];
+            if (!molecule.frameFiles) molecule.frameFiles = [];
+            const spec: VmdFrameFile = { file: file, type: type };
+            if (first >= 0) spec.first = first;
+            if (last >= 0) spec.last = last;
+            if (stride > 0) spec.step = stride;
+            molecule.frameFiles.push(spec);
             continue;
         }
 

@@ -30,7 +30,7 @@ import {
     parseTextTrajectoryFrames, pickTextTrajectoryFrame, latticeCellParameters, PickedTextFrame
 } from './trajectoryDocuments';
 import { loadStructureFile, loadFchkStructure } from './structureLoader';
-import { buildVmdMoleculePayload, resolveVmdSource, readEggMetadata, EggMeta } from './vmdPayload';
+import { buildVmdMoleculePayload, resolveVmdSource, readEggMetadata, loadVmdFrames, EggMeta } from './vmdPayload';
 import { askImportChoice, postImportCopies } from './importHelpers';
 import { renderViewerPage } from './page';
 
@@ -840,6 +840,45 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                 continue;
             }
             if (!first) first = loaded;
+            // The frames the molecule can navigate: the geometry of a structure
+            // file that itself states several (a log opened through a script),
+            // then every `mol addfile` source in the order the script wrote it.
+            // They are xyz-only and read against this structure's atoms, so the
+            // script's colours, sizes and surfaces apply to every frame.
+            const frames: TrajectoryFramePayload[] = [];
+            const frameSources: string[] = [];
+            if (loaded.frames.length > 1) {
+                for (const frame of loaded.frames) {
+                    if (frame.atoms.length !== loaded.data.atoms.length) {
+                        payload.warnings.push(molecule.sourceFile + ' has a frame with ' +
+                            frame.atoms.length + ' atoms where the structure has ' +
+                            loaded.data.atoms.length + ': that frame was skipped');
+                        continue;
+                    }
+                    const xyz: number[] = [];
+                    for (const atom of frame.atoms) xyz.push(atom.x, atom.y, atom.z);
+                    const item: TrajectoryFramePayload = {
+                        stepLabel: frame.stepLabel || ('Frame ' + (frames.length + 1)),
+                        xyz: xyz
+                    };
+                    const meta = frame as {
+                        cell?: number[][]; energy?: number; optStep?: number; scanPoint?: number;
+                    };
+                    if (meta.cell) item.cell = meta.cell;
+                    if (typeof meta.energy === 'number') item.energy = meta.energy;
+                    if (typeof meta.optStep === 'number') item.optStep = meta.optStep;
+                    if (typeof meta.scanPoint === 'number') item.scanPoint = meta.scanPoint;
+                    frames.push(item);
+                }
+                if (frames.length > 0) frameSources.push(molecule.sourceFile);
+            }
+            for (const spec of molecule.frameFiles || []) {
+                const result = await loadVmdFrames(scriptUri, spec, loaded.data.atoms.length);
+                payload.warnings.push(...result.warnings);
+                if (result.frames.length === 0) continue;
+                frames.push(...result.frames);
+                frameSources.push(spec.file);
+            }
             // 只有画 egg 的脚本才需要去找 eggFile/unitfile。
             const wantsEggs = molecule.reps.some(function (r) { return /^surf/i.test(r.style); });
             const eggMeta = wantsEggs ? await readEggMetadata(sourceUri, eggMetaCache, {
@@ -850,7 +889,7 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             }) : undefined;
             payload.molecules.push(buildVmdMoleculePayload(molecule, loaded.data, scene, function (element) {
                 return ATOM_COLORS[element] || '#FF1493';
-            }, eggMeta));
+            }, eggMeta, frames.length > 0 ? frames : undefined, frameSources.join(', ')));
         }
 
         if (!first) {
@@ -932,6 +971,13 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             for (const frame of document.frames) viewAtoms += frame.atoms.length;
             if (document.trajectoryFrames) {
                 for (const frame of document.trajectoryFrames) viewAtoms += Math.floor(frame.xyz.length / 3);
+            }
+            // A VMD scene's own trajectories travel inside its payload, and a
+            // long `mol addfile` is just as much work to serialise.
+            if (document.vmdPayload) {
+                for (const molecule of document.vmdPayload.molecules) {
+                    for (const frame of molecule.frames || []) viewAtoms += Math.floor(frame.xyz.length / 3);
+                }
             }
             return viewAtoms >= VIEW_PROGRESS_MIN_ATOMS
                 ? await vscode.window.withProgress({

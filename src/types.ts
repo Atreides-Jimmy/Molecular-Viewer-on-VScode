@@ -277,6 +277,20 @@ export interface VmdRep {
     hidden?: boolean;
 }
 
+/** One trajectory file a script appends with `mol addfile`. */
+export interface VmdFrameFile {
+    /** File as written (`traj.dcd`), resolved against the script. */
+    file: string;
+    /** `type` argument, when the script states one. */
+    type: string;
+    /** `first` frame of the file to load (0-based); absent = the first. */
+    first?: number;
+    /** `last` frame (0-based, -1 = the last frame); absent = the last. */
+    last?: number;
+    /** `step` frame stride; absent = every frame. */
+    step?: number;
+}
+
 /** One `mol new` molecule of a VMD visualization script. */
 export interface VmdMolecule {
     /** File the script loads (`mol new <file>`). */
@@ -286,6 +300,8 @@ export interface VmdMolecule {
     /** Display label (source file name, plus the molecule ordinal). */
     label: string;
     reps: VmdRep[];
+    /** `mol addfile` files, in the order the script appends their frames. */
+    frameFiles?: VmdFrameFile[];
 }
 
 /** Everything a VMD visualization script says about how to draw the structure. */

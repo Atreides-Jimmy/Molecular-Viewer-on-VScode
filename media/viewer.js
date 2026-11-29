@@ -159,6 +159,10 @@ if(VMD){
     VMD.activeSegments=(VMD.molecules[0]&&VMD.molecules[0].segments)||[];
     MD.atoms=vmdCopyRecords(VMD.molecules[0]&&VMD.molecules[0].atoms);
     MD.bonds=vmdCopyRecords(VMD.molecules[0]&&VMD.molecules[0].bonds);
+    // A molecule may carry its own trajectory (`mol addfile`): its xyz-only
+    // frames are published here, before the frame count is taken, so the frame
+    // stepper and the trajectory machinery are ready for the first molecule.
+    vmdAdoptFrames(VMD.molecules[0],true);
 }
 var boundary={aMin:0,aMax:1,bMin:0,bMax:1,cMin:0,cMax:1};
 // The most atoms a supercell may build. The bounds inputs alone can ask for
@@ -592,6 +596,7 @@ function updateMolInfo(){
         var matText=Object.keys(mats).map(function(k){return k+'×'+mats[k]}).join(', ');
         if(matText)html+='<br>Material: '+escapeHtml(matText);
         if(vm.segments.length)html+='<br>Surfaces: '+vm.segments.length;
+        if(vm.frames&&vm.frames.length)html+='<br>Trajectory: '+vm.frames.length+' frame'+(vm.frames.length===1?'':'s')+(vm.frameSource?' ('+escapeHtml(vm.frameSource)+')':'');
         var warns=(VMD.warnings||[]).concat(vm.warnings||[]);
         // The count alone says something was not drawn as written; the list is
         // what says what, so it rides in the tooltip of the same line.
@@ -10182,14 +10187,9 @@ var isAutoPlaying=false;
 var FRAME_PLAY_MS=250;
 var frameNavEl=document.getElementById('frame-nav');
 var frameSepEl=document.getElementById('frame-sep');
-if(totalFrames>1){
-    frameNavEl.classList.add('show');
-    frameSepEl.classList.remove('hidden');
-    updateFrameInfo();
-}else{
-    frameNavEl.classList.remove('show');
-    frameSepEl.classList.add('hidden');
-}
+syncFrameNav();
+
+
 // Molecule selector of a VMD script (one entry per "mol new"), and the Beta
 // colouring toggle for structures that carry a per-atom scalar.
 if(VMD){
@@ -10210,6 +10210,14 @@ function updateFrameInfo(){
     var numEl=document.getElementById('frame-num');
     if(el)el.textContent='/'+totalFrames+(MD.frames[currentFrame]?' - '+MD.frames[currentFrame].stepLabel:'');
     if(numEl)numEl.value=currentFrame+1;
+}
+// Show the frame stepper when the structure on screen has more than one frame.
+// A VMD molecule switch changes the count (its own trajectory or none), so the
+// control is synchronized wherever the frame table changes.
+function syncFrameNav(){
+    if(frameNavEl)frameNavEl.classList.toggle('show',totalFrames>1);
+    if(frameSepEl)frameSepEl.classList.toggle('hidden',totalFrames<=1);
+    if(totalFrames>1)updateFrameInfo();
 }
 // A trajectory frame states only its coordinates: the atoms and bonds on screen
 // are rebuilt from the document template on every visit. An edit made while a
@@ -10356,10 +10364,12 @@ function switchFrame(idx){
             MD.bonds=detectBondsFromAtoms(MD.atoms,MD.charge);
         }
     }
-    if(VMD){
-        // A frame is a structure of its own; the script's recipe was resolved
-        // against the coordinates it was loaded from, so its surfaces and its
-        // molecule list no longer describe what is on screen.
+    if(VMD&&!vmdFramesOf(VMD.molecules[vmdMolIdx])){
+        // A document frame is a structure of its own and the script's recipe was
+        // resolved against the coordinates `mol new` loaded, so it no longer
+        // describes what is on screen. A molecule carrying its own `mol addfile`
+        // trajectory is the exception: those frames are part of the recipe, and
+        // its colours and surfaces stay.
         VMD.activeSegments=[];
         setVmdNavEnabled(false);
     }
@@ -10396,6 +10406,44 @@ function switchFrame(idx){
 // A script may create several molecules ("mol new" repeated). They are shown one
 // at a time rather than superimposed, because that is what makes them
 // comparable — the coordinates are of the same system at different stages.
+//
+// A molecule may also carry its own trajectory (`mol addfile`). Its frames are
+// the same xyz-only table a trajectory document has, so the page's frame
+// machinery is reused: every frame is built from the molecule's own atom
+// records (which carry the script's colours and sizes) and its bonds keep the
+// script's radii. `initial` is the startup call, made before currentFrame and
+// totalFrames exist: it only publishes the frame table, and the frame block
+// below takes the count from MD.frames. Later calls (a molecule switch) reset
+// the frame position and the stepper too.
+function vmdFramesOf(m){
+    return (m&&m.frames&&m.frames.length)?m.frames:null;
+}
+function vmdAdoptFrames(m,initial){
+    var frames=vmdFramesOf(m);
+    if(!frames){
+        TRAJ_FRAMES=null;
+        MD.trajectoryTemplate=null;
+        MD.trajectoryBonds=null;
+        TRAJ_CELL=null;
+        if(!initial){
+            MD.frames=[];
+            currentFrame=0;
+            totalFrames=0;
+        }
+        return false;
+    }
+    MD.trajectoryTemplate=(m.atoms||[]).map(function(a){var c={};for(var k in a)c[k]=a[k];return c;});
+    MD.trajectoryBonds=(m.bonds||[]).map(function(b){var c={};for(var k in b)c[k]=b[k];return c;});
+    TRAJ_FRAMES=frames;
+    MD.frames=frames.map(function(f){return {stepLabel:f.stepLabel,cell:f.cell||null,time:f.time,step:f.step,
+        energy:f.energy,optStep:f.optStep,scanPoint:f.scanPoint};});
+    TRAJ_CELL=frames[0].cell||null;
+    if(!initial){
+        currentFrame=0;
+        totalFrames=MD.frames.length;
+    }
+    return true;
+}
 function setVmdNavEnabled(on){
     var sep=document.getElementById('mol-sep');
     var nav=document.getElementById('mol-nav');
@@ -10418,9 +10466,14 @@ function switchMolecule(idx){
     // Same rule as a frame change: every writer of the current structure ends
     // before it is replaced (see switchFrame), a displacement session included.
     if(vibActive||vibPaused)stopVibration();
+    stopFrameAutoPlay();
     stopMoveSession();
     mmCancelRun();
     vdEnd();
+    // An edited trajectory frame is the molecule's own geometry from then on;
+    // it is stored with the frames of the molecule being left, so coming back
+    // to it does not show the pristine frame.
+    if(VMD&&vmdFramesOf(VMD.molecules[vmdMolIdx]))keepTrajectoryFrame(currentFrame);
     // An Add H answer in flight names atoms of the molecule being left; the
     // request is voided before the new molecule's atoms are put on screen.
     invalidateAddHRequests();
@@ -10441,6 +10494,13 @@ function switchMolecule(idx){
     MD.warnings=(m.parseWarnings||[]).slice();
     MD.hasExplicitBonds=!!m.hasExplicitBonds;
     VMD.activeSegments=m.segments||[];
+    // The molecule's own trajectory (if any) becomes the frame table on
+    // screen; a frame edited before is restored from its kept records.
+    var hasFrames=vmdAdoptFrames(m,false);
+    if(hasFrames&&m.frames[0]&&m.frames[0].atoms){
+        MD.atoms=vmdCopyRecords(m.frames[0].atoms);
+        MD.bonds=vmdCopyRecords(m.frames[0].bonds||[]);
+    }
     // 新分子的新补丁列表: 面板选择全部复位 (初始时所有 egg 都显示)。
     vmdHiddenSegments={};
     vmdSurfaceSignature='';
@@ -10456,6 +10516,7 @@ function switchMolecule(idx){
     if(currentMode==='mmOpt'){mmLastResult=null;refreshMmPanel()}
     rebuildScene();
     updateMolLabel();
+    syncFrameNav();
     // Frame the new structure: it may sit at a very different position or size.
     var d=computeInitialCamDist();
     initCam=d;camDist=d;

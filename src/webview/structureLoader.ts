@@ -5,7 +5,8 @@ import * as fs from 'fs';
 import { MolecularData } from '../types';
 import {
     detectBinaryTrajectory, parseFile, parseLogFile, parseStructuredProgramOutput,
-    parseFchk, isTrajectoryFileName, looksLikeBinaryTrajectory, FchkResult
+    parseFchk, isTrajectoryFileName, looksLikeBinaryTrajectory, FchkResult,
+    parseXyzTrajectory, isExtXyz, LogFrame
 } from '../parsers/index';
 import { ensureBonds } from '../tools/bondDetector';
 import { LoadedStructure } from './payloads';
@@ -151,6 +152,34 @@ export async function loadStructureFile(uri: vscode.Uri): Promise<LoadedStructur
     }
 
     const parsedText = setup && setup.text !== undefined ? setup.text : text;
+    // A multi-frame XYZ is a trajectory, exactly as the direct-open path reads
+    // it: the first frame is the structure and every frame travels with it, so
+    // `mol new traj.xyz` (and a script naming one) gets the same frame stepper
+    // an appended `mol addfile` gets.
+    if ((ext === 'xyz' || ext === 'trj') && !isExtXyz(parsedText)) {
+        const trajectory = parseXyzTrajectory(parsedText);
+        if (trajectory.frames.length > 1) {
+            const frames: LogFrame[] = trajectory.frames.map(function (frame, k) {
+                const item: LogFrame = {
+                    atoms: frame.atoms,
+                    bonds: [],
+                    title: frame.title,
+                    hasExplicitBonds: false,
+                    stepLabel: 'Frame ' + (k + 1)
+                };
+                if (frame.energy !== undefined) item.energy = frame.energy;
+                return item;
+            });
+            const data = ensureBonds({
+                atoms: frames[0].atoms,
+                bonds: [],
+                title: frames[0].title,
+                hasExplicitBonds: false
+            });
+            data.filePath = uri.fsPath;
+            return { data: data, frames: frames };
+        }
+    }
     const parsed = structuredData || parseFile(parsedText, fileName, options);
     let data: MolecularData;
     if (parsed.crystal) {
