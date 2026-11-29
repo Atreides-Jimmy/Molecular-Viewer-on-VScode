@@ -3538,6 +3538,10 @@ function rebuildScene(keepCenter){
     // leaving an unexplained empty view; the notice clears itself as soon as
     // an edit or import puts atoms back.
     updateEmptyNotice();
+    // The Center card names the atom it turns about, and whether there is any
+    // atom to pick: an edit, an undo or an import can change both, so the card
+    // is brought back in step with the structure that was just built.
+    syncCenterControls();
 }
 function updateScenePositions(keepCenter){
     if(!keepCenter)recomputeRotationCentre();
@@ -3640,6 +3644,42 @@ function displayedCentroid(){
 function recomputeRotationCentre(){
     var p=displayedCentroid();
     CX=p?p[0]:0;CY=p?p[1]:0;CZ=p?p[2]:0;
+    // A picked pivot lives in world space. The structure's own centre is the
+    // group's origin, so when an edit or a frame moves that origin the offset
+    // that holds the pivot still has to be recomputed with it.
+    if(viewPivot)syncViewPivotPosition();
+}
+
+/**
+ * Place the molecule group so the view turns about `viewPivot`.
+ *
+ * The scene graph is pivotGroup (position) -> moleculeGroup (rotation) -> the
+ * atoms, which are stored at (coordinate - CX). A plain update sets
+ * pivotGroup.position = (panX, panY, 0), which makes the group's own origin the
+ * turning point. With a pivot P picked at rotation R0, let d0 = P - CX0 and let
+ * B be the offset the group already carries (zero when it last turned about the
+ * centroid). The pivot's world position is W = T + B + R0*d0. Holding it there
+ * for any later rotation R means placing the group's origin at
+ *
+ *     G = T + B + R0*d0 - R*(P - CX)
+ *
+ * (`rel` = B + R0*d0 is stored on the pivot) so P comes out at W and every
+ * other atom turns about it: world(a) = G + R*(a - CX) = W + R*(a - P). At the
+ * instant the pivot is set G is exactly the position it already had, so the
+ * picture does not move — for a first pick, B = 0 and G = T. The z part is
+ * carried too, so the pivot keeps its depth instead of the structure jumping
+ * toward or away from the camera.
+ */
+function syncViewPivotPosition(){
+    if(!pivotGroup)return;
+    if(viewPivot){
+        _centerOffV.set(viewPivot.x-CX,viewPivot.y-CY,viewPivot.z-CZ).applyQuaternion(rotQuat);
+        pivotGroup.position.set(panX+viewPivot.relX-_centerOffV.x,
+                                panY+viewPivot.relY-_centerOffV.y,
+                                viewPivot.relZ-_centerOffV.z);
+    }else{
+        pivotGroup.position.set(panX,panY,0);
+    }
 }
 // 重新确定旋转中心。增删原子、移动/旋转原子、导入结构等凡改变几何的操作在收尾
 // 时都要调用它 —— 否则旋转会绕着一个已经不是结构中心的点转, 分子看起来就会
@@ -4346,6 +4386,19 @@ function createBond(b){
 }
 
 var isRot=false,isPan=false,prevM={x:0,y:0},panX=0,panY=0,camDist=10;
+// ===== Center: the point the view turns about =====
+// The camera sits on the scene origin and every atom is drawn at
+// (coordinate - CX), so a plain view rotation turns about the structure's
+// displayed centroid. Center moves that turning point onto an atom the user
+// picks, without moving the picture: viewPivot is the picked point in file
+// coordinates, and the group is shifted by updateTransform so that the point
+// holds its world position while the structure turns around it. It is view
+// state only: no coordinate, bond, undo step or save is affected by it.
+var viewPivot=null;          // {x,y,z,relX,relY,relZ,atom} or null (the centroid)
+var centerPickOn=false;      // Center picking: crosshair, a click arms a new pivot
+var centerPress=null;        // the press being judged as a click or a drag
+var CENTER_CLICK_TOL=4;      // px: a press and release this close is a click, not a drag
+var _centerOffV=new THREE.Vector3();
 var keyState={ArrowUp:false,ArrowDown:false,ArrowLeft:false,ArrowRight:false};
 var keyRotSpeed=0.03;
 var rotQuat=new THREE.Quaternion();
@@ -4698,9 +4751,11 @@ function screenToPlanePoint(e){
     return screenPointOnPlane(e,moveDragPlaneZ);
 }
 function atomWorldZ(a){
-    // World Z of an atom: local (a - center) rotated by the view quaternion.
+    // World Z of an atom: local (a - center) rotated by the view quaternion,
+    // plus the group's own world z (zero unless Center moved the turning point,
+    // which carries its own depth so the picture does not jump).
     // pan offsets only shift x/y, so z is unaffected by panning.
-    return new THREE.Vector3(a.x-CX,a.y-CY,a.z-CZ).applyQuaternion(rotQuat).z;
+    return new THREE.Vector3(a.x-CX,a.y-CY,a.z-CZ).applyQuaternion(rotQuat).z+pivotGroup.position.z;
 }
 function diffAtomWorldZ(a){
     // Same as atomWorldZ, but for the right (comparison) structure, which has
@@ -4788,7 +4843,10 @@ function initPanGrab(e){
         return;
     }
     var idx=getClickedAtom(e);
-    var refZ=0;
+    // The plane through the grabbed atom (or through the group's origin when
+    // clicking empty space). Center's pivot offset moves that origin in z too,
+    // so it is read from the group rather than assumed to be 0.
+    var refZ=pivotGroup.position.z;
     if(idx>=0&&MD.atoms[idx])refZ=atomWorldZ(MD.atoms[idx]);
     var hit=screenPointOnPlane(e,refZ);
     if(!hit)return;
@@ -4854,12 +4912,10 @@ if(CRY){
             return k!=null&&newIdx[k]!==undefined;
         }).map(function(k){return newIdx[k]});
         // A different block is a different view, so the centre belongs to it:
-        // rebuild without the steady flag (rebuildScene derives the centre from
-        // the atoms it just built) and frame the new extent, so the picture
-        // lands centred on what is on screen instead of on the old block's
-        // point. Returning to earlier bounds then reproduces that view exactly,
-        // because the rebuild is deterministic — that is what makes the round
-        // trip safe now that the centre follows the bounds.
+        // a pivot picked in the old cut-out would leave the new block turning
+        // about a point that may not even be displayed, so it is dropped with
+        // the old bounds.
+        clearViewPivot();
         rebuildScene();
         reframeView();
         refreshSelectionText();
@@ -5911,6 +5967,10 @@ function setMode(m){
     // with the panel, so a still-on state would keep driving the arrow keys
     // with no control left to turn it off.
     if(oldMode==='view'&&m!=='view'){stopSpin();spinOn=false;updateSpinButton();}
+    // Center picking belongs to the View card: leaving the mode takes the
+    // crosshair away. The pivot itself is view state and stays in force (it is
+    // still the point the structure turns about when View comes back).
+    if(oldMode==='view'&&m!=='view')setCenterPick(false);
     // The contact lines belong to the Neighbours panel: leaving the mode takes
     // both away, and the panel starts empty the next time it is opened.
     if(oldMode==='neighbours'&&m!=='neighbours')neighEndSession();
@@ -5954,6 +6014,7 @@ function setMode(m){
         // 分组旋转可能已经改变了质心: 离开该模式时重定旋转中心
         updateRotationCenter();
     }
+    syncCenterControls();
     layoutPanels();
 }
 
@@ -6352,6 +6413,10 @@ function commitRotAngle(newAngle){
 })();
 document.getElementById('reset-btn').addEventListener('click',function(){
     stopSpin();
+    // Reset View is the one action that also puts the turning point back on the
+    // structure itself: the pivot, the picker and the framing all reset.
+    setCenterPick(false);
+    viewPivot=null;
     rotQuat.identity();panX=0;panY=0;
     if(diffMode){
         camDist=camDiffInit();diffCamDist=camDist;
@@ -6360,6 +6425,7 @@ document.getElementById('reset-btn').addEventListener('click',function(){
         camDist=initCam;camera.position.set(0,0,camDist);
     }
     updateTransform();
+    syncCenterControls();
 });
 var undoStack=[];var redoStack=[];var MAX_UNDO=50;
 // Redo is the same history walked from its other end: an undo moves the state
@@ -9688,6 +9754,10 @@ function rebuildDiffModel(){
 }
 
 function enterDiffRender(diffs,mapping){
+    // A comparison draws two structures with their own cameras: there is no one
+    // turning point to pick, so Center leaves with the single-structure view.
+    setCenterPick(false);
+    clearViewPivot();
     if(vibActive||vibPaused)stopVibration();
     stopMoveSession();
     // The contact search belongs to one structure; while two are on screen the
@@ -9774,6 +9844,8 @@ function exitDiff(){
     diffMode=false;
     diffResetOverlayState();
     updateBakeHint();
+    // Center is available again now that one structure owns the view.
+    syncCenterControls();
     // One structure again: the displacement block takes its mode back.
     vdSyncPanel();
     // A molecular-mechanics session survives the comparison: its panel comes
@@ -10514,6 +10586,10 @@ function switchMolecule(idx){
     adoptUndoHistory(undoFrameKey());
     resetRotAxisState();
     if(currentMode==='mmOpt'){mmLastResult=null;refreshMmPanel()}
+    // A different molecule is a different structure: a pivot picked on the old
+    // one names a point that has no meaning here (and the view is reframed
+    // below anyway).
+    clearViewPivot();
     rebuildScene();
     updateMolLabel();
     syncFrameNav();
@@ -21457,7 +21533,8 @@ function updateTransform(){
         }
     }else{
         moleculeGroup.quaternion.copy(rotQuat);
-        pivotGroup.position.set(panX,panY,0);
+        // Where the structure turns: the centroid, or the atom Center picked.
+        syncViewPivotPosition();
     }
     needsRender=true;
 }
@@ -21466,6 +21543,138 @@ var canvas=renderer.domElement;
 var raycaster=new THREE.Raycaster();
 var mouse=new THREE.Vector2();
 var isBoxSelecting=false;var boxStart=null;
+
+// ===== Center: pick the point the view rotates about =====
+// The control is a card of its own inside the View card (#view-panel), so it is
+// offered exactly where the other view controls are — after the View button is
+// selected. Pressing C toggles the picker; while it is on the canvas cursor is a
+// crosshair, and a click on an atom makes that atom's position the pivot. A
+// press that moves is a rotation drag, not a pick (see the mouse handlers): the
+// two are told apart by CENTER_CLICK_TOL pixels of movement, so a click never
+// turns the structure and a drag never moves the pivot.
+//
+// The pivot is view state: CX stays the displayed centroid and no coordinate
+// changes. syncViewPivotPosition carries the picked point's world position
+// across every rotation, and the pivot survives zoom, pan, restyle, edits and
+// tool switches. It is dropped when the structure itself is replaced (another
+// molecule), when a comparison takes over the view, when the crystal bounds
+// change, and by Reset View or the card's own Reset.
+function centerAvailable(){
+    return !diffMode&&currentMode==='view'&&!!MD.atoms&&MD.atoms.length>0;
+}
+function syncCenterControls(){
+    var b=document.getElementById('center-btn');
+    var r=document.getElementById('center-reset');
+    var h=document.getElementById('center-hint');
+    var avail=centerAvailable();
+    if(b){
+        b.classList.toggle('active',centerPickOn);
+        b.disabled=!avail;
+    }
+    if(r)r.disabled=!viewPivot||diffMode;
+    if(h){
+        if(diffMode){
+            h.textContent='Not available in Diff mode.';
+        }else if(centerPickOn){
+            h.textContent='Click an atom to set the pivot. A click sets it; a drag still rotates.';
+        }else if(viewPivot&&viewPivot.atom>=0&&MD.atoms[viewPivot.atom]){
+            h.textContent='Turning about atom '+(viewPivot.atom+1)+' ('+MD.atoms[viewPivot.atom].element+'). Press C to pick another.';
+        }else if(viewPivot){
+            h.textContent='Turning about a picked point. Press C to pick another.';
+        }else{
+            h.textContent='Press C or click Center, then click an atom in the view to make it the pivot.';
+        }
+    }
+    if(canvas&&canvas.classList)canvas.classList.toggle('center-cursor',centerPickOn);
+}
+function setCenterPick(on){
+    on=!!on;
+    if(on&&!centerAvailable()){
+        modeInfoEl.textContent=diffMode?'Center is not available in Diff mode'
+            :(MD.atoms&&MD.atoms.length?'Center is a View control - switch to View first':'Center: there is no atom to pick');
+        return false;
+    }
+    if(centerPickOn===on){syncCenterControls();return true}
+    centerPickOn=on;
+    // A pending press belongs to the old picker state; it must not turn a click
+    // that just left the mode into a pivot pick.
+    centerPress=null;
+    if(on)stopSpin();
+    syncCenterControls();
+    if(on){
+        modeInfoEl.textContent='Center Mode - click an atom to set the rotation pivot; drag still rotates; C or Esc stops picking';
+    }else if(currentMode==='view'){
+        modeInfoEl.textContent=MODE_INFO.view;
+    }
+    needsRender=true;
+    return true;
+}
+function toggleCenterPick(){
+    return setCenterPick(!centerPickOn);
+}
+// The pivot is a point in file coordinates; `atom` only names it in the card's
+// hint. relX/Y/Z is chosen so the group keeps the exact offset it has right
+// now — picking a second pivot while the view is already turned around a first
+// one must not move the picture either — and syncViewPivotPosition then holds
+// the new point still for every later rotation.
+function setViewPivot(x,y,z,atomIdx){
+    if(!isFinite(x)||!isFinite(y)||!isFinite(z))return false;
+    // The offset the group already carries (zero when the pivot was the
+    // centroid), and the new point's offset at the present rotation.
+    var baseX=pivotGroup?(pivotGroup.position.x-panX):0;
+    var baseY=pivotGroup?(pivotGroup.position.y-panY):0;
+    var baseZ=pivotGroup?pivotGroup.position.z:0;
+    _centerOffV.set(x-CX,y-CY,z-CZ).applyQuaternion(rotQuat);
+    viewPivot={x:x,y:y,z:z,
+               relX:baseX+_centerOffV.x,
+               relY:baseY+_centerOffV.y,
+               relZ:baseZ+_centerOffV.z,
+               atom:(typeof atomIdx==='number')?atomIdx:-1};
+    syncViewPivotPosition();
+    needsRender=true;
+    return true;
+}
+function applyCenterPick(idx){
+    var a=MD.atoms[idx];
+    if(!a)return false;
+    setViewPivot(a.x,a.y,a.z,idx);
+    modeInfoEl.textContent='Rotation center: atom '+(idx+1)+' ('+a.element+') - drag to rotate about it';
+    syncCenterControls();
+    return true;
+}
+// Back to the structure's own centroid. Dropping the offset returns the group
+// to (panX, panY, 0); an explicit reset may therefore re-centre the picture
+// slightly, exactly as its name says.
+function resetRotationCenter(){
+    if(!viewPivot){syncCenterControls();return false}
+    viewPivot=null;
+    centerPress=null;
+    updateTransform();
+    syncCenterControls();
+    modeInfoEl.textContent=centerPickOn
+        ?'Center Mode - click an atom to set the rotation pivot; drag still rotates; C or Esc stops picking'
+        :MODE_INFO.view;
+    return true;
+}
+// Silent version for the doors that replace the structure or its view (another
+// molecule, a comparison, different crystal bounds). The caller rebuilds or
+// reframes immediately, so no pixel compensation is attempted here.
+function clearViewPivot(){
+    viewPivot=null;
+    centerPress=null;
+    if(!diffMode)syncViewPivotPosition();
+    syncCenterControls();
+}
+(function(){
+    var cb=document.getElementById('center-btn');
+    if(cb){
+        cb.addEventListener('click',function(){toggleCenterPick()});
+        cb.title='Center (C): click an atom in the view to make it the point the view rotates about';
+    }
+    var rb=document.getElementById('center-reset');
+    if(rb)rb.addEventListener('click',function(){resetRotationCenter()});
+    syncCenterControls();
+})();
 
 // ===== Auto-rotate: flick the molecule and it keeps turning =====
 // The toggle lives in the View-mode panel (#view-panel, bottom-right, shown
@@ -22099,11 +22308,11 @@ canvas.addEventListener('mousedown',function(e){
             if(hitIdx>=0&&selectedAtoms.indexOf(hitIdx)>=0&&MD.atoms[hitIdx]){
                 planeZ=atomWorldZ(MD.atoms[hitIdx]);
             }else{
-                planeZ=new THREE.Vector3(mcx-CX,mcy-CY,mcz-CZ).applyQuaternion(rotQuat).z;
+                planeZ=new THREE.Vector3(mcx-CX,mcy-CY,mcz-CZ).applyQuaternion(rotQuat).z+pivotGroup.position.z;
             }
             moveDragPlaneZ=planeZ;
             moveDragStartWorld=screenToPlanePoint(e);
-            if(!moveDragStartWorld)moveDragStartWorld=new THREE.Vector3(mcx-CX,mcy-CY,mcz-CZ).applyQuaternion(rotQuat);
+            if(!moveDragStartWorld)moveDragStartWorld=new THREE.Vector3(mcx-CX,mcy-CY,mcz-CZ).applyQuaternion(rotQuat).add(new THREE.Vector3(0,0,pivotGroup.position.z));
             moveDragActive=true;moveDragMoved=false;
             document.body.style.cursor='move';
             modeInfoEl.textContent='Moving '+mn+' atom(s) - release Ctrl or mouse button to finish';
@@ -22121,6 +22330,14 @@ canvas.addEventListener('mousedown',function(e){
             bakeHintShown=true;
             modeInfoEl.textContent=bakeUnavailableReason();
         }
+    }
+    // Center picking: a left press is only a candidate pick. The atom under the
+    // crosshair is remembered now, and mouseup decides — a release within
+    // CENTER_CLICK_TOL pixels is a click that sets the pivot; anything farther
+    // is a rotation drag and leaves the pivot alone. Alt belongs to the
+    // coordinate bake above, never to Center.
+    if(centerPickOn&&currentMode==='view'&&!diffMode&&e.button===0&&!e.altKey){
+        centerPress={x:e.clientX,y:e.clientY,atom:getClickedAtom(e),dragged:false};
     }
     if(currentMode!=='view'&&e.button===0){
         var idx=getClickedAtom(e);
@@ -22167,6 +22384,18 @@ canvas.addEventListener('mousemove',function(e){
         applyFragRotDelta(rdm.y*0.008,rdm.x*0.008);
         prevM={x:e.clientX,y:e.clientY};
         return;
+    }
+    // A press that has not moved past the click slop yet is still a candidate
+    // click, not a rotation: no quaternion is written, no spin sample is
+    // recorded, and prevM follows the cursor so the first real drag step is
+    // smooth. Crossing the slop turns the same press into a drag for good.
+    if(centerPress&&!centerPress.dragged){
+        var cdx=e.clientX-centerPress.x,cdy=e.clientY-centerPress.y;
+        if(cdx*cdx+cdy*cdy<CENTER_CLICK_TOL*CENTER_CLICK_TOL){
+            prevM={x:e.clientX,y:e.clientY};
+            return;
+        }
+        centerPress.dragged=true;
     }
     var dm={x:e.clientX-prevM.x,y:e.clientY-prevM.y};
     if(diffMode){
@@ -22306,6 +22535,25 @@ canvas.addEventListener('mouseup',function(e){
     var bakedThisRelease=bakeActive&&e.button===bakeButton;
     if(bakedThisRelease)endBakeSession();
     panGrabActive=false;
+    // Center: a release close to its press is a click, and that is the one
+    // gesture that sets the pivot. A moved press is the rotation drag the rest
+    // of this handler already knows, so the pivot keeps whatever it had. A
+    // click also stops the auto-spin a previous drag may have launched, or the
+    // new pivot would start turning under the pointer.
+    var centerClick=false;
+    if(centerPress){
+        var cp=centerPress;
+        centerPress=null;
+        if(centerPickOn&&currentMode==='view'&&!diffMode&&e.button===0&&!cp.dragged){
+            centerClick=true;
+            stopSpin();
+            if(cp.atom>=0){
+                applyCenterPick(cp.atom);
+            }else{
+                modeInfoEl.textContent='Center: click an atom to place the pivot (there was no atom under the pointer)';
+            }
+        }
+    }
     if(isBoxSelecting){
         isBoxSelecting=false;boxRectEl.style.display='none';
         var rect=canvas.getBoundingClientRect();
@@ -22381,10 +22629,10 @@ canvas.addEventListener('mouseup',function(e){
         applyBoxSelection(leftHits,rightHits);
         boxStart=null;needsRender=true;layoutPanels();return;
     }
-    if(e.button===0&&isRot&&!bakedThisRelease)spinLaunch();
+    if(e.button===0&&isRot&&!bakedThisRelease&&!centerClick)spinLaunch();
     isRot=false;isPan=false;layoutPanels();
 });
-canvas.addEventListener('mouseleave',function(){if(bakeActive)endBakeSession();isRot=false;isPan=false;panGrabActive=false;spinSamples.length=0;tooltipEl.style.display='none';if(moveDragActive)endMoveDrag();if(fragRotActive)endFragRot();if(isBoxSelecting){isBoxSelecting=false;boxRectEl.style.display='none';boxStart=null}});
+canvas.addEventListener('mouseleave',function(){if(bakeActive)endBakeSession();centerPress=null;isRot=false;isPan=false;panGrabActive=false;spinSamples.length=0;tooltipEl.style.display='none';if(moveDragActive)endMoveDrag();if(fragRotActive)endFragRot();if(isBoxSelecting){isBoxSelecting=false;boxRectEl.style.display='none';boxStart=null}});
 canvas.addEventListener('wheel',function(e){e.preventDefault();
     if(diffMode){
         if(diffViewMode==='overlay'){
@@ -22415,15 +22663,31 @@ var touchSD=0;
 canvas.addEventListener('touchstart',function(e){e.preventDefault();
     if(e.touches.length===1){
         stopSpin();
+        // A one-finger touch is a rotation drag, or — in Center picking — a
+        // candidate pick; touchmove/touchend apply the same slop as the mouse.
+        if(centerPickOn&&currentMode==='view'&&!diffMode){
+            var tcp=e.touches[0];
+            centerPress={x:tcp.clientX,y:tcp.clientY,dragged:false,
+                         atom:getClickedAtom({clientX:tcp.clientX,clientY:tcp.clientY})};
+        }
         isRot=true;prevM={x:e.touches[0].clientX,y:e.touches[0].clientY};
         if(diffMode){var rect=canvas.getBoundingClientRect();var halfW=Math.floor(rect.width/2);diffTransformSide=(diffViewMode==='overlay'||(e.touches[0].clientX-rect.left)<halfW)?'left':'right'}
     }
-    else if(e.touches.length===2){isRot=false;var dx=e.touches[0].clientX-e.touches[1].clientX,dy=e.touches[0].clientY-e.touches[1].clientY;touchSD=Math.sqrt(dx*dx+dy*dy)}
+    else if(e.touches.length===2){centerPress=null;isRot=false;var dx=e.touches[0].clientX-e.touches[1].clientX,dy=e.touches[0].clientY-e.touches[1].clientY;touchSD=Math.sqrt(dx*dx+dy*dy)}
 },{passive:false});
 canvas.addEventListener('touchmove',function(e){e.preventDefault();
     if(e.touches.length===1&&isRot){
-        spinRecordPoint(e.touches[0].clientX,e.touches[0].clientY);
-        var dm={x:e.touches[0].clientX-prevM.x,y:e.touches[0].clientY-prevM.y};
+        var t=e.touches[0];
+        if(centerPress&&!centerPress.dragged){
+            var ctdx=t.clientX-centerPress.x,ctdy=t.clientY-centerPress.y;
+            if(ctdx*ctdx+ctdy*ctdy<CENTER_CLICK_TOL*CENTER_CLICK_TOL){
+                prevM={x:t.clientX,y:t.clientY};
+                return;
+            }
+            centerPress.dragged=true;
+        }
+        spinRecordPoint(t.clientX,t.clientY);
+        var dm={x:t.clientX-prevM.x,y:t.clientY-prevM.y};
         var qx=new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,1,0),dm.x*0.008);
         var qy=new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1,0,0),dm.y*0.008);
         if(diffMode){
@@ -22433,7 +22697,7 @@ canvas.addEventListener('touchmove',function(e){e.preventDefault();
             rotQuat.premultiply(qx);rotQuat.premultiply(qy);rotQuat.normalize();
         }
         updateTransform();
-        prevM={x:e.touches[0].clientX,y:e.touches[0].clientY}
+        prevM={x:t.clientX,y:t.clientY}
     }
     else if(e.touches.length===2){var dx=e.touches[0].clientX-e.touches[1].clientX,dy=e.touches[0].clientY-e.touches[1].clientY,d=Math.sqrt(dx*dx+dy*dy);
         if(touchSD>0){
@@ -22450,7 +22714,21 @@ canvas.addEventListener('touchmove',function(e){e.preventDefault();
         touchSD=d}
     needsRender=true;
 },{passive:false});
-canvas.addEventListener('touchend',function(e){if(e.touches.length===0&&isRot)spinLaunch();isRot=false;if(e.touches.length<2)touchSD=0});
+canvas.addEventListener('touchend',function(e){
+    var touchClick=false;
+    if(e.touches.length===0&&centerPress){
+        var cp=centerPress;
+        centerPress=null;
+        if(centerPickOn&&currentMode==='view'&&!diffMode&&!cp.dragged){
+            touchClick=true;
+            stopSpin();
+            if(cp.atom>=0)applyCenterPick(cp.atom);
+            else modeInfoEl.textContent='Center: tap an atom to place the pivot (there was no atom under the touch)';
+        }
+    }
+    if(e.touches.length===0&&isRot&&!touchClick)spinLaunch();
+    isRot=false;if(e.touches.length<2)touchSD=0;
+});
 
 // ===== Keyboard shortcuts =====
 // The page keeps one keyboard door. Esc, Ctrl/Cmd+Z, Ctrl/Cmd+S and the
@@ -22489,6 +22767,9 @@ function escapeOneLevel(){
     // backs out of it before it takes away a tool or a selection.
     if(xrdOpen){xrdClosePanel();return true}
     if(cavOpen){cavityClosePanel();return true}
+    // Center picking is a state the user switched on: Esc stops it before it
+    // takes away the tool or the selection. The picked pivot stays in force.
+    if(centerPickOn){setCenterPick(false);return true}
     if(currentMode!=='view'){setMode('view');return true}
     if(selectedAtoms.length>0||diffSelectedAtoms.length>0){resetSelection();return true}
     return false;
@@ -22594,6 +22875,14 @@ document.addEventListener('keydown',function(e){
     // the arrows must not rotate a selection behind the dialog's preview.
     if(modalOpen())return;
     ctrlDown=e.ctrlKey;
+    // Center: C toggles the atom picker. It is a View-mode control, so outside
+    // View it says where the control lives instead of switching tools behind
+    // the user's back; a held key must not toggle on every auto-repeat.
+    if(!mod&&!e.altKey&&!e.shiftKey&&!e.repeat&&((e.key||'').toLowerCase()==='c'||e.code==='KeyC')){
+        e.preventDefault();
+        toggleCenterPick();
+        return;
+    }
     // The first arrow key of a hold-session stops whatever spin is running, so
     // the key takes over; keys pressed while another is already held (and the
     // auto-repeat of a held key) must not, or every repeat would restart the
@@ -22629,7 +22918,7 @@ window.addEventListener('blur',function(){
     // panning as soon as the mouse moves again without a button held. Every
     // pointer session ends here, committing the geometry it already wrote
     // exactly as its mouseup would.
-    isRot=false;isPan=false;panGrabActive=false;spinSamples.length=0;
+    isRot=false;isPan=false;panGrabActive=false;spinSamples.length=0;centerPress=null;
     if(isBoxSelecting){isBoxSelecting=false;boxRectEl.style.display='none';boxStart=null}
     stopMoveSession();
     // No keyup follows a release made in another window; a latch left on would

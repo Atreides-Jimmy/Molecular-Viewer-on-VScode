@@ -225,6 +225,15 @@ input,textarea{-webkit-user-select:text;user-select:text}
 #view-panel .vp-check{display:flex;align-items:center;gap:4px;margin-top:6px;font-size:11px;color:var(--vscode-editor-foreground,#ccc);cursor:pointer}
 #view-panel .vp-check input{margin:0}
 #view-panel .vp-check.off{opacity:.45;cursor:default}
+/* Center's two buttons share the card's width; the card itself sets a full
+   width on plain .tbtn, which a two-button row must not inherit. */
+#view-panel .vp-btns{display:flex;gap:4px;margin-top:6px}
+#view-panel .vp-btns .tbtn{width:auto;flex:1 1 0;min-width:0;padding-left:4px;padding-right:4px}
+#view-panel .vp-btns .tbtn:disabled{opacity:.45;cursor:default}
+#view-panel .vp-btns .tbtn:disabled:hover{background:var(--vscode-button-secondaryBackground,#3a3d41)}
+/* The crosshair is Center's visible mode: it says a click will place the pivot
+   rather than start a selection or a measurement. */
+canvas.center-cursor{cursor:crosshair}
 canvas{display:block}
 #atom-tooltip{position:absolute;display:none;color:var(--vscode-editor-foreground,#ccc);font-size:12px;background:var(--vscode-editor-background,#1e1e1e);padding:4px 8px;border-radius:3px;border:1px solid var(--vscode-panel-border,#444);pointer-events:none;z-index:30}
 #box-select-rect{position:fixed;display:none;border:1px dashed #ffeb3b;background:rgba(255,235,59,0.12);pointer-events:none;z-index:40}

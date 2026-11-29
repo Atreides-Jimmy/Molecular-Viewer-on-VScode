@@ -23,6 +23,7 @@ A clean, fully featured 3D molecular viewer and editor for VS Code / Trae — en
 - **Collapsible cards** — Every floating card can be hidden with **×** and leaves a named chip at its screen edge; clicking the chip restores the card at the same place and size. The layout narrows and stacks cards so they never cover one another or leave the viewport.
 - **Mouse and touch** — Drag to rotate, scroll to zoom, middle/right-drag to pan with the grabbed point locked under the cursor, and hover an atom for its element and coordinates. Arrow keys rotate, Delete deletes the selection (or enters Delete Atom mode), and touch supports one-finger rotation and pinch zoom. See [Controls](#controls) for the full list.
 - **Auto Rotate** — In View mode, turn on **Auto Rotate** in the bottom-right panel to throw the view. A rotating drag keeps spinning in the direction and at the speed it was released with (only the last 120 ms count), and a held arrow key accelerates the spin. The next left press stops it; a right/middle press pans without stopping. It turns the camera only, never the coordinates.
+- **Center** — In View mode, press **C** (or **Center** in the bottom-right panel) and click an atom: the view then turns about that atom instead of the structure's centre. The cursor is a crosshair while picking; a click sets the pivot and a drag still rotates, told apart at 4 px, so a click never turns the structure and a drag never moves the pivot. The picked point holds its pixel while the structure turns around it. The pivot survives zoom, pan, restyle, edits and tool switches; **Reset** returns it to the centroid, and Reset View, a new molecule, a crystal bounds change or a comparison clears it. It is view-only — no coordinate is changed.
 - **Alt-drag edits the coordinates** — In View mode, hold **Alt** while dragging: left-drag rotates the structure and right/middle-drag translates it. The atoms move rather than the camera, so **Save As** writes the orientation you dragged to. One undo step per drag, and no bonds are re-derived because a rigid transform changes no distance. In Diff mode and on crystals the drag stays view-only.
 - **Orientation axes** — A gizmo at bottom-left shows Cartesian X/Y/Z axes for molecules and lattice a/b/c axes for crystals, following every rotation. **Reset View** restores the initial orientation.
 - **Remote-SSH** — Parsing and saving run on the remote host while the 3D view runs locally, so the extension works unchanged on a remote Linux server.
@@ -236,12 +237,13 @@ The list mirrors the extensions the viewer registers; drop any line you do not w
 
 | Action | Effect |
 |--------|--------|
-| Left-drag | Rotate around the molecule centre |
+| Left-drag | Rotate around the molecule centre (or the pivot Center picked) |
 | Scroll | Zoom in / out |
 | Middle/right-drag | Pan (cursor-locked; in Diff mode the grabbed half, or the single fitted view in overlay) |
 | Hover atom | Show element and coordinates |
+| `C` (View mode) | Toggle Center picking; click an atom to make it the point the view rotates about |
 | Arrow keys | Rotate (←/→ around Y, ↑/↓ around X); with Auto Rotate on, a held key spins the view up |
-| `Esc` | One step back: cancel a dialog or box select, leave the current tool for View, or clear the selection |
+| `Esc` | One step back: cancel a dialog or box select, stop Center picking, leave the current tool for View, or clear the selection |
 | `Ctrl+Z` / `Cmd+Z` | Undo (ignored while a dialog or text field has focus) |
 | `Ctrl+Shift+Z` / `Cmd+Shift+Z` | Redo (ignored while a dialog or text field has focus) |
 | `Ctrl+S` / `Cmd+S` | Save — re-writes the file this session last wrote, or opens Save As until there is one; a second press saves the dialog's format |
@@ -315,6 +317,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 - **可折叠卡片** — 每张浮动卡片都能用 **×** 收起，并在屏幕边缘留下一个带名字的标签；点击标签即可在原位置、原尺寸恢复。布局会自动收窄与堆叠卡片，使其不会互相遮挡或跑出窗口。
 - **鼠标与触摸** — 拖拽旋转、滚轮缩放、中/右键平移（抓取点始终锁定在光标下），悬停原子显示元素与坐标。方向键旋转，Delete 删除选区（无选区时进入删除原子模式），触摸支持单指旋转与双指捏合缩放。完整列表见 [操作与快捷键](#操作与快捷键)。
 - **自动旋转** — 在 View 模式右下角面板中开启 **Auto Rotate**，即可把视角「甩」出去：旋转拖拽松手后，视角按松手时的方向与速度继续自转（只统计最后 120 ms），按住方向键则会加速自转。下一次左键按下停止，右键/中键平移不会打断。它只旋转相机，不改动坐标。
+- **中心（Center）** — 在 View 模式下按 **C**（或点右下角面板的 **Center**），再点击一个原子，视图就绕这个原子而不是结构中心旋转。选取时鼠标为十字；单击设定支点，拖拽仍然旋转（以 4 px 区分，单击不会转动结构，拖拽不会改变支点），旋转过程中支点始终停在同一像素。支点会跨缩放、平移、显示样式、编辑与工具切换保留；**Reset** 把它恢复为质心，Reset View、切换分子、改变晶体范围或进入对比时清除。它只影响视图，不改动任何坐标。
 - **Alt 拖拽写入坐标** — 在 View 模式下按住 **Alt** 拖拽：左键旋转结构，右键/中键平移结构。移动的是原子而不是相机，因此 **另存为** 写出的就是拖到的朝向。每次拖拽一步 Undo，且刚体变换不改变距离，所以不会重推化学键。Diff 模式与晶体结构中仍保持纯视图拖拽。
 - **方向坐标轴** — 左下角显示分子的笛卡尔 X/Y/Z 轴或晶体的晶格 a/b/c 轴，并跟随视图旋转；**Reset View** 恢复初始朝向。
 - **远程 SSH** — 解析与保存运行在远程主机，3D 视图在本地渲染，因此在远程 Linux 服务器上编辑文件也能直接使用。
@@ -528,12 +531,13 @@ SMILES 支持有机子集以及分支、`%nn` 环闭合、芳香性、显式键�
 
 | 操作 | 效果 |
 |------|------|
-| 左键拖拽 | 绕分子中心旋转 |
+| 左键拖拽 | 绕分子中心旋转（设过 Center 后绕所选支点旋转） |
 | 滚轮 | 缩放 |
 | 中键/右键拖拽 | 平移（抓取点锁定在光标下；Diff 模式下只平移抓到的那一半，叠合时平移整个视图） |
 | 悬停原子 | 显示元素与坐标 |
+| `C`（View 模式） | 切换中心选取；点击原子把它设为视图旋转的支点 |
 | 方向键 | 旋转（←/→ 绕 Y 轴，↑/↓ 绕 X 轴）；开启 Auto Rotate 后按住方向键会加速自转 |
-| `Esc` | 后退一步：取消对话框或框选、从当前工具回到 View、或清除选择 |
+| `Esc` | 后退一步：取消对话框或框选、停止中心选取、从当前工具回到 View、或清除选择 |
 | `Ctrl+Z` / `Cmd+Z` | 撤销（对话框或文本输入框获得焦点时不触发） |
 | `Ctrl+Shift+Z` / `Cmd+Shift+Z` | 重做（对话框或文本输入框获得焦点时不触发） |
 | `Ctrl+S` / `Cmd+S` | 保存——重写本次会话写出的文件；尚无文件时打开另存为；对话框已打开时再按一次按当前格式保存 |
