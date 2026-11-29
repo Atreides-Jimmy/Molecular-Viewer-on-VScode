@@ -5828,7 +5828,7 @@ function mmCancelRun(){
     mmUpdateReopen();
 }
 
-var MODE_INFO={view:'View Mode',bondLength:'Bond Length - Click 2 atoms',bondAngle:'Bond Angle - Click 3 atoms (central 2nd)',dihedral:'Dihedral - Click 4 atoms',neighbours:'Neighbours - Click an atom to list the atoms within the radius',interactions:'Interactions - Non-covalent contacts detected from geometry: H-bonds, sigma-hole contacts, pi-pi stacking and CH-pi; click a row to select its sites',addAtom:'Add Atom - Click anchor atom',deleteAtom:'Delete Atom - Click atom to delete',replaceAtom:'Replace Atom - Click atom(s) to select, click button again to confirm',addH:'Add H - Click atom(s) to select, click the button again to complete their hydrogens',selectAtoms:'Select Atoms - Input indices or element symbols',boxSelect:'Box Select - Drag a rectangle to select atoms',rotateGroup:'Rotate Group - Select group + axis atoms, then adjust angle',mmOpt:'Molecular Mechanics - Click atoms to select them; the panel optimizes only those atoms',moveAtoms:'Move Atoms - Select atoms; drag/arrows rotate view, right-drag pans; Ctrl+drag or Ctrl+arrows rotates group, Ctrl+right-drag moves group'};
+var MODE_INFO={view:'View Mode',bondLength:'Bond Length - Click 2 atoms',bondAngle:'Bond Angle - Click 3 atoms (central 2nd)',dihedral:'Dihedral - Click 4 atoms',neighbours:'Neighbours - Click an atom to list the atoms within the radius',interactions:'Interactions - Non-covalent contacts detected from geometry: H-bonds, sigma-hole contacts, pi-pi stacking and CH-pi; click a row to select its sites',addAtom:'Add Atom/Group - Click an anchor atom, then choose Atom or Group',deleteAtom:'Delete Atom - Click atom to delete',replaceAtom:'Replace Atom/Group - Click atom(s) to select, click the button again to choose Atom or Group',addH:'Add H - Click atom(s) to select, click the button again to complete their hydrogens',selectAtoms:'Select Atoms - Input indices or element symbols',boxSelect:'Box Select - Drag a rectangle to select atoms',rotateGroup:'Rotate Group - Select group + axis atoms, then adjust angle',mmOpt:'Molecular Mechanics - Click atoms to select them; the panel optimizes only those atoms',moveAtoms:'Move Atoms - Select atoms; drag/arrows rotate view, right-drag pans; Ctrl+drag or Ctrl+arrows rotates group, Ctrl+right-drag moves group'};
 
 function setMode(m){
     // An Alt-drag that is still running belongs to the mode it started in: a
@@ -14394,7 +14394,7 @@ function checkSelectionComplete(){
     }
     else if(currentMode==='replaceAtom'){
         var rnames=formatAtomList(selectedAtoms);
-        selInfoEl.textContent='Selected to replace: '+rnames+' (click Replace Atom button to confirm)';
+        selInfoEl.textContent='Selected to replace: '+rnames+' (click Replace Atom/Group to choose Atom or Group)';
     }
     else if(currentMode==='addH'){
         var hnames=formatAtomList(selectedAtoms);
@@ -18773,58 +18773,521 @@ function pickFreeDirection(neighbors){
     }
     return best;
 }
+// ===== Common substituent groups =====
+// A group is a rigid skeleton of heavy atoms and their hydrogens whose
+// attachment atom is index 0. The coordinates were generated with the
+// SMILES -> 3D engine (the saturated ones further relaxed with the viewer's own
+// force field); the one hydrogen the substituent replaces has been removed and
+// every other hydrogen stays in the template, so a group is added complete.
+// `outward` is the direction of that removed hydrogen. The builder maps it onto
+// the new bond's direction, so the group keeps the internal angles it was built
+// with - including the strained rings and the bridgehead cages, where the
+// exocyclic direction is not a tetrahedral guess.
+//
+// Aromatic internal bonds keep the 1.5 order the rest of the viewer uses, so
+// they are drawn, saved and perceived as aromatic; all other bonds are single.
+var GROUP_TEMPLATES=[
+ { id:'phenyl', name:'phenyl', label:'Phenyl (-C6H5)', attach:0, outward:[-0.525271,0.836524,-0.155943],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:1.3845,y:0.0286,z:-0.0653},{e:'C',x:2.1121,y:-1.1307,z:0.1508},{e:'C',x:1.4573,y:-2.3192,z:0.4323},{e:'C',x:0.072,y:-2.3486,z:0.4979},{e:'C',x:-0.6562,y:-1.1881,z:0.2815},{e:'H',x:1.901,y:0.9636,z:-0.2869},{e:'H',x:3.201,y:-1.1078,z:0.0993},{e:'H',x:2.0312,y:-3.2315,z:0.6023},{e:'H',x:-0.4445,y:-3.2842,z:0.7195},{e:'H',x:-1.7461,y:-1.2104,z:0.3329}],
+   bonds:[{a:0,b:1,o:1.5},{a:1,b:2,o:1.5},{a:2,b:3,o:1.5},{a:3,b:4,o:1.5},{a:4,b:5,o:1.5},{a:0,b:5,o:1.5},{a:1,b:6,o:1},{a:2,b:7,o:1},{a:3,b:8,o:1},{a:4,b:9,o:1},{a:5,b:10,o:1}] },
+ { id:'naphthyl1', name:'1-naphthyl', label:'1-Naphthyl (-C10H7)', attach:0, outward:[0.638463,-0.641559,-0.425168],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:-1.4614,y:1.8965,z:-0.1681},{e:'C',x:-0.5761,y:1.0064,z:-0.7581},{e:'C',x:-0.307,y:-0.1198,z:1.3483},{e:'C',x:0.2699,y:-1.1282,z:2.1084},{e:'C',x:-0.0369,y:-1.2462,z:3.4538},{e:'C',x:-0.9219,y:-0.3562,z:4.0447},{e:'C',x:-1.498,y:0.6507,z:3.2862},{e:'C',x:-1.1903,y:0.7688,z:1.9373},{e:'C',x:-1.7681,y:1.7778,z:1.1776},{e:'H',x:-1.9164,y:2.6903,z:-0.7642},{e:'H',x:-0.3334,y:1.0988,z:-1.8192},{e:'H',x:0.9665,y:-1.8294,z:1.6447},{e:'H',x:0.4177,y:-2.0395,z:4.0492},{e:'H',x:-1.1643,y:-0.4488,z:5.1061},{e:'H',x:-2.1937,y:1.3509,z:3.7493},{e:'H',x:-2.4651,y:2.4786,z:1.6418}],
+   bonds:[{a:1,b:2,o:1.5},{a:2,b:0,o:1.5},{a:0,b:3,o:1.5},{a:3,b:4,o:1.5},{a:4,b:5,o:1.5},{a:5,b:6,o:1.5},{a:6,b:7,o:1.5},{a:7,b:8,o:1.5},{a:3,b:8,o:1.5},{a:8,b:9,o:1.5},{a:1,b:9,o:1.5},{a:1,b:10,o:1},{a:2,b:11,o:1},{a:4,b:12,o:1},{a:5,b:13,o:1},{a:6,b:14,o:1},{a:7,b:15,o:1},{a:9,b:16,o:1}] },
+ { id:'pyridyl2', name:'2-pyridyl', label:'2-Pyridyl (-C5H4N)', attach:0, outward:[-0.506547,0.840718,-0.191318],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'N',x:1.311,y:-0.0031,z:-0.1037},{e:'C',x:2.0204,y:-1.0851,z:0.1379},{e:'C',x:1.4086,y:-2.2742,z:0.5145},{e:'C',x:0.0213,y:-2.3101,z:0.6351},{e:'C',x:-0.6922,y:-1.1449,z:0.3708},{e:'H',x:3.1105,y:-1.0474,z:0.0405},{e:'H',x:2.0038,y:-3.1635,z:0.7121},{e:'H',x:-0.4901,y:-3.2234,z:0.9276},{e:'H',x:-1.7771,y:-1.1313,z:0.4536}],
+   bonds:[{a:0,b:1,o:1.5},{a:1,b:2,o:1.5},{a:2,b:3,o:1.5},{a:3,b:4,o:1.5},{a:4,b:5,o:1.5},{a:0,b:5,o:1.5},{a:2,b:6,o:1},{a:3,b:7,o:1},{a:4,b:8,o:1},{a:5,b:9,o:1}] },
+ { id:'cyclopropyl', name:'cyclopropyl', label:'Cyclopropyl (-C3H5)', attach:0, outward:[-0.221878,0.40498,-0.886996],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:1.5058,y:-0.0966,z:0.3073},{e:'C',x:0.7085,y:-1.3825,z:-0.0147},{e:'H',x:-0.6305,y:0.2241,z:0.8639},{e:'H',x:1.7846,y:0.0373,z:1.3526},{e:'H',x:2.1726,y:0.2557,z:-0.4799},{e:'H',x:0.8823,y:-1.8249,z:-1.002},{e:'H',x:0.4939,y:-2.0435,z:0.8324}],
+   bonds:[{a:0,b:1,o:1},{a:1,b:2,o:1},{a:0,b:2,o:1},{a:0,b:3,o:1},{a:1,b:4,o:1},{a:1,b:5,o:1},{a:2,b:6,o:1},{a:2,b:7,o:1}] },
+ { id:'cyclobutyl', name:'cyclobutyl', label:'Cyclobutyl (-C4H7)', attach:0, outward:[-0.181546,0.146378,-0.972427],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:1.4998,y:0.0685,z:0.3431},{e:'C',x:1.4779,y:-1.4204,z:0.7359},{e:'C',x:-0.0218,y:-1.489,z:0.3928},{e:'H',x:-0.6117,y:0.6185,z:0.6569},{e:'H',x:1.7096,y:0.7246,z:1.188},{e:'H',x:2.1234,y:0.2656,z:-0.5289},{e:'H',x:2.0897,y:-2.039,z:0.0791},{e:'H',x:1.6758,y:-1.5799,z:1.796},{e:'H',x:-0.6455,y:-1.6861,z:1.2648},{e:'H',x:-0.2316,y:-2.145,z:-0.4521}],
+   bonds:[{a:0,b:1,o:1},{a:1,b:2,o:1},{a:2,b:3,o:1},{a:0,b:3,o:1},{a:0,b:4,o:1},{a:1,b:5,o:1},{a:1,b:6,o:1},{a:2,b:7,o:1},{a:2,b:8,o:1},{a:3,b:9,o:1},{a:3,b:10,o:1}] },
+ { id:'cyclopentyl', name:'cyclopentyl', label:'Cyclopentyl (-C5H9)', attach:0, outward:[-0.193932,-0.01101,-0.980953],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:1.5221,y:0.0975,z:0.2386},{e:'C',x:2.0274,y:-1.3583,z:0.4094},{e:'C',x:0.8023,y:-2.2388,z:0.7891},{e:'C',x:-0.4548,y:-1.3331,z:0.6479},{e:'H',x:-0.5086,y:0.8401,z:0.4731},{e:'H',x:1.7234,y:0.6722,z:1.1428},{e:'H',x:2.0072,y:0.5651,z:-0.6183},{e:'H',x:2.4612,y:-1.7115,z:-0.5262},{e:'H',x:2.7743,y:-1.4006,z:1.2023},{e:'H',x:0.8975,y:-2.5884,z:1.8172},{e:'H',x:0.7285,y:-3.089,z:0.1109},{e:'H',x:-0.8836,y:-1.1392,z:1.6312},{e:'H',x:-1.1937,y:-1.8209,z:0.0121}],
+   bonds:[{a:0,b:1,o:1},{a:1,b:2,o:1},{a:2,b:3,o:1},{a:3,b:4,o:1},{a:0,b:4,o:1},{a:0,b:5,o:1},{a:1,b:6,o:1},{a:1,b:7,o:1},{a:2,b:8,o:1},{a:2,b:9,o:1},{a:3,b:10,o:1},{a:3,b:11,o:1},{a:4,b:12,o:1},{a:4,b:13,o:1}] },
+ { id:'cyclohexyl', name:'cyclohexyl', label:'Cyclohexyl (-C6H11)', attach:0, outward:[-0.356513,0.514883,-0.779612],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:1.5394,y:0.1002,z:0.0201},{e:'C',x:2.1546,y:-1.1396,z:0.7017},{e:'C',x:1.2103,y:-1.6452,z:1.8085},{e:'C',x:-0.0687,y:-2.2297,z:1.1736},{e:'C',x:-0.4223,y:-1.476,z:-0.1253},{e:'H',x:-0.4035,y:0.4164,z:0.9231},{e:'H',x:1.8341,y:0.9951,z:0.5682},{e:'H',x:1.9087,y:0.168,z:-1.0033},{e:'H',x:3.1161,y:-0.8724,z:1.1402},{e:'H',x:2.3012,y:-1.9263,z:-0.0386},{e:'H',x:0.9442,y:-0.8172,z:2.4656},{e:'H',x:1.7133,y:-2.4192,z:2.3881},{e:'H',x:-0.8945,y:-2.1373,z:1.879},{e:'H',x:0.0925,y:-3.2832,z:0.9452},{e:'H',x:-1.4975,y:-1.5318,z:-0.2953},{e:'H',x:0.1006,y:-1.9337,z:-0.9651}],
+   bonds:[{a:0,b:1,o:1},{a:1,b:2,o:1},{a:2,b:3,o:1},{a:3,b:4,o:1},{a:4,b:5,o:1},{a:0,b:5,o:1},{a:0,b:6,o:1},{a:1,b:7,o:1},{a:1,b:8,o:1},{a:2,b:9,o:1},{a:2,b:10,o:1},{a:3,b:11,o:1},{a:3,b:12,o:1},{a:4,b:13,o:1},{a:4,b:14,o:1},{a:5,b:15,o:1},{a:5,b:16,o:1}] },
+ { id:'norbornyl2', name:'2-norbornyl', label:'2-Norbornyl (-C7H11)', attach:0, outward:[0.420893,0.384901,0.821401],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:-1.5378,y:0.2532,z:0.0026},{e:'C',x:0.124,y:-1.5539,z:-0.0058},{e:'C',x:-0.2875,y:-2.019,z:1.4155},{e:'C',x:-1.8215,y:-1.7194,z:1.4627},{e:'C',x:-2.1432,y:-1.1813,z:0.0315},{e:'C',x:-1.1228,y:-2.0017,z:-0.8333},{e:'H',x:-1.8408,y:0.7772,z:-0.9038},{e:'H',x:-1.8335,y:0.8161,z:0.888},{e:'H',x:0.4547,y:0.4216,z:-0.8963},{e:'H',x:1.0767,y:-1.9444,z:-0.3636},{e:'H',x:0.2402,y:-1.4458,z:2.1777},{e:'H',x:-0.1009,y:-3.0858,z:1.5384},{e:'H',x:-2.3824,y:-2.6327,z:1.6607},{e:'H',x:-2.0414,y:-0.9646,z:2.2176},{e:'H',x:-3.1856,y:-1.2603,z:-0.2771},{e:'H',x:-1.0802,y:-1.6475,z:-1.8633},{e:'H',x:-1.2971,y:-3.0757,z:-0.7666}],
+   bonds:[{a:1,b:0,o:1},{a:0,b:2,o:1},{a:2,b:3,o:1},{a:3,b:4,o:1},{a:4,b:5,o:1},{a:1,b:5,o:1},{a:5,b:6,o:1},{a:2,b:6,o:1},{a:1,b:7,o:1},{a:1,b:8,o:1},{a:0,b:9,o:1},{a:2,b:10,o:1},{a:3,b:11,o:1},{a:3,b:12,o:1},{a:4,b:13,o:1},{a:4,b:14,o:1},{a:5,b:15,o:1},{a:6,b:16,o:1},{a:6,b:17,o:1}] },
+ { id:'bicyclo2221', name:'1-bicyclo[2.2.2]octyl', label:'1-Bicyclo[2.2.2]octyl (-C8H13)', attach:0, outward:[0.964477,-0.18635,-0.187239],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:-2.0423,y:1.2621,z:-0.7645},{e:'C',x:-0.6031,y:0.8483,z:-1.137},{e:'C',x:-0.7822,y:-1.3245,z:0.1032},{e:'C',x:-2.2903,y:-1.0252,z:0.2345},{e:'C',x:-2.4968,y:0.4817,z:0.485},{e:'C',x:-1.6337,y:0.9146,z:1.6866},{e:'C',x:-0.1398,y:0.7684,z:1.329},{e:'H',x:-2.7114,y:1.0384,z:-1.5952},{e:'H',x:-2.0697,y:2.3312,z:-0.5541},{e:'H',x:0.0048,y:1.7406,z:-1.2857},{e:'H',x:-0.62,y:0.2632,z:-2.0564},{e:'H',x:-0.6065,y:-1.9202,z:-0.7924},{e:'H',x:-0.4443,y:-1.8778,z:0.9793},{e:'H',x:-2.7991,y:-1.3131,z:-0.6853},{e:'H',x:-2.702,y:-1.5916,z:1.0697},{e:'H',x:-3.5481,y:0.6848,z:0.689},{e:'H',x:-1.8488,y:1.9545,z:1.9319},{e:'H',x:-1.8649,y:0.2839,z:2.545},{e:'H',x:0.3069,y:1.7571,z:1.2249},{e:'H',x:0.3715,y:0.2206,z:2.1204}],
+   bonds:[{a:1,b:2,o:1},{a:2,b:0,o:1},{a:0,b:3,o:1},{a:3,b:4,o:1},{a:4,b:5,o:1},{a:1,b:5,o:1},{a:5,b:6,o:1},{a:6,b:7,o:1},{a:0,b:7,o:1},{a:1,b:8,o:1},{a:1,b:9,o:1},{a:2,b:10,o:1},{a:2,b:11,o:1},{a:3,b:12,o:1},{a:3,b:13,o:1},{a:4,b:14,o:1},{a:4,b:15,o:1},{a:5,b:16,o:1},{a:6,b:17,o:1},{a:6,b:18,o:1},{a:7,b:19,o:1},{a:7,b:20,o:1}] },
+ { id:'adamantyl1', name:'1-adamantyl', label:'1-Adamantyl (-C10H15)', attach:0, outward:[-0.023395,0.965566,0.259105],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:-1.2731,y:-0.3503,z:-0.7949},{e:'C',x:1.2406,y:-0.2681,z:-0.8742},{e:'C',x:1.2773,y:-1.7561,z:-1.2739},{e:'C',x:0.0035,y:-2.1055,z:-2.0681},{e:'C',x:-1.2377,y:-1.8384,z:-1.1945},{e:'C',x:-1.1685,y:-2.7091,z:0.0753},{e:'C',x:0.1047,y:-2.36,z:0.8705},{e:'C',x:0.0685,y:-0.8717,z:1.2692},{e:'C',x:1.3453,y:-2.6269,z:-0.0041},{e:'H',x:-1.3217,y:0.2657,z:-1.6926},{e:'H',x:-2.1506,y:-0.1611,z:-0.1769},{e:'H',x:2.1411,y:-0.0208,z:-0.3123},{e:'H',x:1.1923,y:0.348,z:-1.7719},{e:'H',x:2.1547,y:-1.9452,z:-1.892},{e:'H',x:0.029,y:-3.1578,z:-2.3507},{e:'H',x:-0.0449,y:-1.4897,z:-2.966},{e:'H',x:-2.1381,y:-2.0856,z:-1.7565},{e:'H',x:-1.1432,y:-3.7615,z:-0.207},{e:'H',x:-2.046,y:-2.5202,z:0.6934},{e:'H',x:0.1532,y:-2.976,z:1.7683},{e:'H',x:-0.8088,y:-0.6825,z:1.8874},{e:'H',x:0.9688,y:-0.6244,z:1.8314},{e:'H',x:2.2457,y:-2.3798,z:0.5579},{e:'H',x:1.3709,y:-3.6792,z:-0.2864}],
+   bonds:[{a:1,b:0,o:1},{a:0,b:2,o:1},{a:2,b:3,o:1},{a:3,b:4,o:1},{a:4,b:5,o:1},{a:1,b:5,o:1},{a:5,b:6,o:1},{a:6,b:7,o:1},{a:7,b:8,o:1},{a:0,b:8,o:1},{a:7,b:9,o:1},{a:3,b:9,o:1},{a:1,b:10,o:1},{a:1,b:11,o:1},{a:2,b:12,o:1},{a:2,b:13,o:1},{a:3,b:14,o:1},{a:4,b:15,o:1},{a:4,b:16,o:1},{a:5,b:17,o:1},{a:6,b:18,o:1},{a:6,b:19,o:1},{a:7,b:20,o:1},{a:8,b:21,o:1},{a:8,b:22,o:1},{a:9,b:23,o:1},{a:9,b:24,o:1}] }
+,
+ { id:'ethyl', name:'ethyl', label:'Ethyl (-C2H5)', attach:0, outward:[-0.333321,-0.942813,0],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:1.54,y:0,z:0},{e:'H',x:-0.3633,y:0.5138,z:-0.89},{e:'H',x:-0.3633,y:0.5138,z:0.89},{e:'H',x:1.9033,y:-1.0277,z:0},{e:'H',x:1.9033,y:0.5138,z:0.89},{e:'H',x:1.9033,y:0.5138,z:-0.89}],
+   bonds:[{a:0,b:1,o:1},{a:0,b:2,o:1},{a:0,b:3,o:1},{a:1,b:4,o:1},{a:1,b:5,o:1},{a:1,b:6,o:1}] },
+ { id:'propyl', name:'n-propyl', label:'n-Propyl (-C3H7)', attach:0, outward:[-0.33332,0.942814,0],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:1.54,y:0,z:0},{e:'C',x:2.0533,y:1.4519,z:0},{e:'H',x:-0.3633,y:-0.5138,z:0.89},{e:'H',x:-0.3633,y:-0.5138,z:-0.89},{e:'H',x:1.9033,y:-0.5138,z:-0.89},{e:'H',x:1.9033,y:-0.5138,z:0.89},{e:'H',x:1.2055,y:2.137,z:0},{e:'H',x:2.6588,y:1.6232,z:-0.89},{e:'H',x:2.6588,y:1.6232,z:0.89}],
+   bonds:[{a:0,b:1,o:1},{a:1,b:2,o:1},{a:0,b:3,o:1},{a:0,b:4,o:1},{a:1,b:5,o:1},{a:1,b:6,o:1},{a:2,b:7,o:1},{a:2,b:8,o:1},{a:2,b:9,o:1}] },
+ { id:'isopropyl', name:'isopropyl', label:'Isopropyl (-CH(CH3)2)', attach:0, outward:[0.333321,-0.471405,-0.816501],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:-1.54,y:0,z:0},{e:'C',x:0.5133,y:1.4519,z:0},{e:'H',x:-1.9033,y:1.0277,z:0},{e:'H',x:-1.9033,y:-0.5138,z:0.89},{e:'H',x:-1.9033,y:-0.5138,z:-0.89},{e:'H',x:0.3633,y:-0.5138,z:0.89},{e:'H',x:-0.3345,y:2.137,z:0},{e:'H',x:1.1188,y:1.6232,z:-0.89},{e:'H',x:1.1188,y:1.6232,z:0.89}],
+   bonds:[{a:1,b:0,o:1},{a:0,b:2,o:1},{a:1,b:3,o:1},{a:1,b:4,o:1},{a:1,b:5,o:1},{a:0,b:6,o:1},{a:2,b:7,o:1},{a:2,b:8,o:1},{a:2,b:9,o:1}] },
+ { id:'butyl', name:'n-butyl', label:'n-Butyl (-C4H9)', attach:0, outward:[-0.33332,0.816501,0.471406],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:1.54,y:0,z:0},{e:'C',x:2.0533,y:1.4519,z:0},{e:'C',x:1.0389,y:2.355,z:-0.726},{e:'H',x:-0.3633,y:-0.89,z:0.5138},{e:'H',x:-0.3633,y:0,z:-1.0277},{e:'H',x:1.9033,y:-0.5138,z:-0.89},{e:'H',x:1.9033,y:-0.5138,z:0.89},{e:'H',x:3.0135,y:1.4978,z:-0.5138},{e:'H',x:2.1744,y:1.7945,z:1.0277},{e:'H',x:0.5199,y:1.7769,z:-1.4905},{e:'H',x:1.5637,y:3.1879,z:-1.1939},{e:'H',x:0.3151,y:2.7393,z:-0.0073}],
+   bonds:[{a:0,b:1,o:1},{a:1,b:2,o:1},{a:2,b:3,o:1},{a:0,b:4,o:1},{a:0,b:5,o:1},{a:1,b:6,o:1},{a:1,b:7,o:1},{a:2,b:8,o:1},{a:2,b:9,o:1},{a:3,b:10,o:1},{a:3,b:11,o:1},{a:3,b:12,o:1}] },
+ { id:'isobutyl', name:'isobutyl', label:'Isobutyl (-CH2CH(CH3)2)', attach:0, outward:[-0.396876,0.917649,0.020263],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:1.5337,y:0.1052,z:-0.0831},{e:'C',x:1.9847,y:1.4779,z:0.4507},{e:'C',x:1.9813,y:-0.0456,z:-1.5491},{e:'H',x:-0.2788,y:-0.5362,z:0.9074},{e:'H',x:-0.3754,y:-0.5391,z:-0.8698},{e:'H',x:1.9856,y:-0.6842,z:0.5176},{e:'H',x:1.1867,y:2.2052,z:0.3027},{e:'H',x:2.2119,y:1.3978,z:1.5135},{e:'H',x:2.8756,y:1.8014,z:-0.088},{e:'H',x:1.1815,y:0.2885,z:-2.2095},{e:'H',x:2.2098,y:-1.0913,z:-1.7538},{e:'H',x:2.8711,y:0.561,z:-1.7205}],
+   bonds:[{a:0,b:1,o:1},{a:1,b:2,o:1},{a:1,b:3,o:1},{a:0,b:4,o:1},{a:0,b:5,o:1},{a:1,b:6,o:1},{a:2,b:7,o:1},{a:2,b:8,o:1},{a:2,b:9,o:1},{a:3,b:10,o:1},{a:3,b:11,o:1},{a:3,b:12,o:1}] },
+ { id:'ethynyl', name:'ethynyl', label:'Ethynyl (-C#CH)', attach:0, outward:[-1,0,0],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:1.2,y:0,z:0},{e:'H',x:2.29,y:0,z:0}],
+   bonds:[{a:0,b:1,o:3},{a:1,b:2,o:1}] },
+ { id:'acetyl', name:'acetyl', label:'Acetyl (keto, -COCH3)', attach:0, outward:[0.5,-0.866025,0],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'C',x:-1.54,y:0,z:0},{e:'O',x:0.605,y:1.0479,z:0},{e:'H',x:-1.9033,y:1.0277,z:0},{e:'H',x:-1.9033,y:-0.5138,z:0.89},{e:'H',x:-1.9033,y:-0.5138,z:-0.89}],
+   bonds:[{a:1,b:0,o:1},{a:0,b:2,o:2},{a:1,b:3,o:1},{a:1,b:4,o:1},{a:1,b:5,o:1}] },
+ { id:'carboxyl', name:'carboxyl', label:'Carboxyl (-COOH)', attach:0, outward:[-0.5,0.866025,0],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'O',x:1.21,y:0,z:0},{e:'O',x:-0.715,y:-1.2384,z:0},{e:'H',x:-0.0303,y:-1.9113,z:0}],
+   bonds:[{a:1,b:0,o:2},{a:0,b:2,o:1},{a:2,b:3,o:1}] },
+ { id:'amide', name:'amide', label:'Amide (-CONH2)', attach:0, outward:[-0.5,0.866025,0],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'O',x:1.21,y:0,z:0},{e:'N',x:-0.735,y:-1.2731,z:0},{e:'H',x:-1.745,y:-1.2731,z:0},{e:'H',x:-0.23,y:-2.1477,z:0}],
+   bonds:[{a:1,b:0,o:2},{a:0,b:2,o:1},{a:2,b:3,o:1},{a:2,b:4,o:1}] },
+ { id:'nitro', name:'nitro', label:'Nitro (-NO2)', attach:0, outward:[-1,0.000001,0],
+   atoms:[{e:'N',x:0,y:0,z:0,q:1},{e:'O',x:0.61,y:1.0566,z:0},{e:'O',x:0.7,y:-1.2124,z:0,q:-1}],
+   bonds:[{a:0,b:1,o:2},{a:0,b:2,o:1}] },
+ { id:'nitroso', name:'nitroso', label:'Nitroso (-N=O)', attach:0, outward:[-1,0,0],
+   atoms:[{e:'N',x:0,y:0,z:0},{e:'O',x:0.61,y:1.0566,z:0}],
+   bonds:[{a:0,b:1,o:2}] },
+ { id:'cyano', name:'cyano', label:'Cyano (-C#N)', attach:0, outward:[-1,0,0],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'N',x:1.16,y:0,z:0}],
+   bonds:[{a:0,b:1,o:3}] },
+ { id:'sulfo', name:'sulfo', label:'Sulfo (-SO3H)', attach:0, outward:[-0.992393,0.014872,0.122205],
+   atoms:[{e:'S',x:0,y:0,z:0},{e:'O',x:0.5726,y:1.0755,z:0.7045},{e:'O',x:0.304,y:0.1006,z:-1.3768},{e:'O',x:0.6014,y:-1.458,z:0.6072},{e:'H',x:-0.0864,y:-2.1136,z:0.4393}],
+   bonds:[{a:0,b:1,o:2},{a:0,b:2,o:2},{a:0,b:3,o:1},{a:3,b:4,o:1}] },
+ { id:'sulfino', name:'sulfino', label:'Sulfino (-SO2H)', attach:0, outward:[-0.846509,-0.514703,-0.136023],
+   atoms:[{e:'S',x:0,y:0,z:0},{e:'O',x:0.2879,y:0.5322,z:1.1969},{e:'O',x:1.0054,y:0.1604,z:-1.2908},{e:'H',x:0.5134,y:-0.0958,z:-2.0964}],
+   bonds:[{a:0,b:1,o:2},{a:0,b:2,o:1},{a:2,b:3,o:1}] },
+ { id:'phosphineoxide', name:'phosphine oxide', label:'Phosphine oxide (-P(=O)H2)', attach:0, outward:[-0.231938,-0.961408,0.147985],
+   atoms:[{e:'P',x:0,y:0,z:0},{e:'O',x:1.4339,y:0.1708,z:0.0863},{e:'H',x:-0.4414,y:0.3977,z:-1.2647},{e:'H',x:-0.6232,y:0.7872,z:0.9799}],
+   bonds:[{a:0,b:1,o:2},{a:0,b:2,o:1},{a:0,b:3,o:1}] },
+ { id:'oms', name:'mesylate (OMs)', label:'Mesylate (OMs, -OSO2CH3)', attach:0, outward:[-0.998936,0.04249,-0.017916],
+   atoms:[{e:'O',x:0,y:0,z:0},{e:'S',x:0.5405,y:1.5616,z:-0.2651},{e:'O',x:-0.5252,y:2.4673,z:-0.0943},{e:'O',x:1.0634,y:1.6686,z:-1.5754},{e:'C',x:1.8304,y:1.9375,z:0.9195},{e:'H',x:2.3298,y:1.0175,z:1.2454},{e:'H',x:1.4068,y:2.4345,z:1.8003},{e:'H',x:2.5794,y:2.6008,z:0.4715}],
+   bonds:[{a:0,b:1,o:1},{a:1,b:2,o:2},{a:1,b:3,o:2},{a:1,b:4,o:1},{a:4,b:5,o:1},{a:4,b:6,o:1},{a:4,b:7,o:1}] },
+ { id:'ots', name:'tosylate (OTs)', label:'Tosylate (OTs, -OSO2C6H4CH3)', attach:0, outward:[-0.883009,-0.123977,-0.452687],
+   atoms:[{e:'O',x:0,y:0,z:0},{e:'S',x:1.0132,y:0.6977,z:-1.1291},{e:'O',x:0.735,y:0.181,z:-2.4081},{e:'O',x:2.3612,y:0.4668,z:-0.784},{e:'C',x:0.7086,y:2.4842,z:-1.1482},{e:'C',x:1.6567,y:3.3645,z:-1.6695},{e:'C',x:1.4259,y:4.7222,z:-1.6843},{e:'C',x:0.2363,y:5.2458,z:-1.1771},{e:'C',x:-0.0248,y:6.7775,z:-1.1935},{e:'C',x:-0.7099,y:4.3725,z:-0.6573},{e:'C',x:-0.482,y:3.0122,z:-0.6409},{e:'H',x:2.5971,y:2.9708,z:-2.0723},{e:'H',x:2.1831,y:5.397,z:-2.0981},{e:'H',x:0.8981,y:7.2892,z:-1.4503},{e:'H',x:-0.3644,y:7.0882,z:-0.2102},{e:'H',x:-0.7889,y:6.9958,z:-1.9368},{e:'H',x:-1.6475,y:4.7681,z:-0.256},{e:'H',x:-1.2414,y:2.3393,z:-0.2262}],
+   bonds:[{a:0,b:1,o:1},{a:1,b:2,o:2},{a:1,b:3,o:2},{a:1,b:4,o:1},{a:4,b:5,o:1.5},{a:5,b:6,o:1.5},{a:6,b:7,o:1.5},{a:7,b:8,o:1},{a:7,b:9,o:1.5},{a:9,b:10,o:1.5},{a:4,b:10,o:1.5},{a:5,b:11,o:1},{a:6,b:12,o:1},{a:8,b:13,o:1},{a:8,b:14,o:1},{a:8,b:15,o:1},{a:9,b:16,o:1},{a:10,b:17,o:1}] },
+ { id:'formyl', name:'formyl', label:'Formyl (-CHO)', attach:0, outward:[-0.5,-0.866025,0],
+   atoms:[{e:'C',x:0,y:0,z:0},{e:'O',x:1.21,y:0,z:0},{e:'H',x:-0.545,y:0.944,z:0}],
+   bonds:[{a:0,b:1,o:2},{a:0,b:2,o:1}] },
+ { id:'ureido', name:'ureido', label:'Ureido (-NHCONH2)', attach:0, outward:[-0.220248,-0.975066,0.027155],
+   atoms:[{e:'N',x:0,y:0,z:0},{e:'C',x:1.3861,y:0.4358,z:-0.2216},{e:'O',x:1.6503,y:1.6165,z:-0.2541},{e:'N',x:2.4516,y:-0.56,z:-0.4039},{e:'H',x:-0.731,y:0.6862,z:0.125},{e:'H',x:3.4038,y:-0.2581,z:-0.556},{e:'H',x:2.2332,y:-1.5456,z:-0.3772}],
+   bonds:[{a:0,b:1,o:1},{a:1,b:2,o:2},{a:1,b:3,o:1},{a:0,b:4,o:1},{a:3,b:5,o:1},{a:3,b:6,o:1}] }
+];
+var GROUP_ROLL_STEPS=24;
+
+// The bond length a new X-C bond uses, in Angstrom. The Add Atom dialog has
+// used this table for years (it is the typical single bond from each element to
+// carbon); the group builder reads the same numbers instead of keeping a second
+// copy that could drift.
+var DEFAULT_BOND_LENGTH_TO_C={H:1.09,He:1.30,Li:2.12,Be:1.67,B:1.58,C:1.54,N:1.47,O:1.43,F:1.36,Ne:1.35,
+    Na:1.88,Mg:1.63,Al:1.84,Si:1.87,P:1.80,S:1.82,Cl:1.77,Ar:1.74,
+    K:2.34,Ca:2.00,Sc:1.88,Ti:1.87,V:1.79,Cr:1.79,Mn:1.83,Fe:1.80,
+    Co:1.78,Ni:1.73,Cu:1.84,Zn:1.88,Ga:1.87,Ge:1.88,As:1.87,Se:1.90,
+    Br:1.94,Kr:1.90,Rb:2.53,Sr:2.15,Y:2.12,Zr:2.06,Nb:2.04,Mo:2.08,
+    Ru:2.07,Rh:2.09,Pd:2.05,Ag:2.10,Cd:2.07,In:2.10,Sn:2.17,Sb:2.12,
+    Te:2.14,I:2.14,Xe:2.16,Cs:2.65,Ba:2.22,La:2.32,Ce:2.30,Pr:2.31,
+    Nd:2.30,Sm:2.29,Eu:2.29,Gd:2.29,Tb:2.28,Dy:2.28,Ho:2.27,Er:2.27,
+    Tm:2.26,Yb:2.26,Lu:2.26,Hf:2.23,Ta:2.22,W:2.18,Re:2.20,Os:2.19,
+    Ir:2.16,Pt:2.13,Au:2.14,Hg:2.14,Tl:2.20,Pb:2.22,Bi:2.23};
+
+function groupTemplateById(id){
+    for(var i=0;i<GROUP_TEMPLATES.length;i++)if(GROUP_TEMPLATES[i].id===id)return GROUP_TEMPLATES[i];
+    return null;
+}
+function groupIsAromatic(t){
+    for(var i=0;i<t.bonds.length;i++)if(t.bonds[i].o===1.5)return true;
+    return false;
+}
+/** What one group contains, for the dialogs: heavy atoms and explicit hydrogens. */
+function groupDescription(t){
+    var h=0;
+    for(var i=0;i<t.atoms.length;i++)if(t.atoms[i].e==='H')h++;
+    return (t.atoms.length-h)+' heavy atoms and '+h+' H'+(groupIsAromatic(t)?' (aromatic ring)':'');
+}
+function groupBondLength(anchorElement,override){
+    if(typeof override==='number'&&isFinite(override))return override;
+    var v=DEFAULT_BOND_LENGTH_TO_C[anchorElement];
+    return (typeof v==='number'&&isFinite(v)&&v>0)?v:1.8;
+}
+function groupCross(a,b){
+    return {x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x};
+}
+function groupDot(a,b){return a.x*b.x+a.y*b.y+a.z*b.z}
+function groupUnit(v){
+    var l=Math.sqrt(v.x*v.x+v.y*v.y+v.z*v.z);
+    if(!(l>1e-12))return null;
+    return {x:v.x/l,y:v.y/l,z:v.z/l};
+}
+/** Row-major 3x3 rotation of `angle` about the unit vector `axis` (Rodrigues). */
+function groupMatAxisAngle(axis,angle){
+    var u=groupUnit(axis);
+    if(!u)return [1,0,0,0,1,0,0,0,1];
+    var c=Math.cos(angle),s=Math.sin(angle),t=1-c;
+    return [
+        t*u.x*u.x+c,     t*u.x*u.y-s*u.z, t*u.x*u.z+s*u.y,
+        t*u.x*u.y+s*u.z, t*u.y*u.y+c,     t*u.y*u.z-s*u.x,
+        t*u.x*u.z-s*u.y, t*u.y*u.z+s*u.x, t*u.z*u.z+c
+    ];
+}
+/** The rotation that takes unit vector `from` onto unit vector `to`. */
+function groupMatFromTo(from,to){
+    var a=groupUnit(from),b=groupUnit(to);
+    if(!a||!b)return [1,0,0,0,1,0,0,0,1];
+    var axis=groupCross(a,b);
+    var s=Math.sqrt(axis.x*axis.x+axis.y*axis.y+axis.z*axis.z);
+    var c=Math.max(-1,Math.min(1,groupDot(a,b)));
+    if(s<1e-9){
+        if(c>0)return [1,0,0,0,1,0,0,0,1];
+        // Opposite vectors: any perpendicular axis turns one onto the other
+        // through half a turn.
+        var helper=Math.abs(a.x)<0.9?{x:1,y:0,z:0}:{x:0,y:1,z:0};
+        return groupMatAxisAngle(groupCross(a,helper),Math.PI);
+    }
+    return groupMatAxisAngle({x:axis.x/s,y:axis.y/s,z:axis.z/s},Math.atan2(s,c));
+}
+function groupMatMul(a,b){
+    var out=[];
+    for(var r=0;r<3;r++){
+        for(var c=0;c<3;c++){
+            out.push(a[r*3]*b[c]+a[r*3+1]*b[3+c]+a[r*3+2]*b[6+c]);
+        }
+    }
+    return out;
+}
+function groupMatVec(m,p){
+    return {
+        x:m[0]*p.x+m[1]*p.y+m[2]*p.z,
+        y:m[3]*p.x+m[4]*p.y+m[5]*p.z,
+        z:m[6]*p.x+m[7]*p.y+m[8]*p.z
+    };
+}
+/**
+ * Place one group at `attachPos` with the new bond pointing back along
+ * `bondDir` (the unit vector from the anchor to the attachment atom).
+ *
+ * The template's own outward direction is mapped onto -bondDir, which puts the
+ * anchor bond exactly where the replaced hydrogen was. The remaining roll
+ * around that bond is free, so the page tries a fixed set of angles and keeps
+ * the one whose nearest contact with the existing structure is largest; a
+ * crowded anchor therefore gets the least-overlapping orientation instead of a
+ * random one.
+ */
+function groupPlacement(t,attachPos,bondDir){
+    var nearby=[];
+    var cutoff2=81; // 9 A: past the largest template's reach
+    for(var i=0;i<MD.atoms.length;i++){
+        var a=MD.atoms[i];
+        if(!a||isGhostAtom(a))continue;
+        if(!isFinite(a.x)||!isFinite(a.y)||!isFinite(a.z))continue;
+        var dx=a.x-attachPos.x,dy=a.y-attachPos.y,dz=a.z-attachPos.z;
+        if(dx*dx+dy*dy+dz*dz<=cutoff2)nearby.push(a);
+    }
+    var ov=t.outward;
+    var outward=groupUnit({x:ov[0],y:ov[1],z:ov[2]});
+    var target={x:-bondDir.x,y:-bondDir.y,z:-bondDir.z};
+    var base=groupMatFromTo(outward,target);
+    var best=null,bestMin=-1;
+    for(var k=0;k<GROUP_ROLL_STEPS;k++){
+        var m=k===0?base:groupMatMul(groupMatAxisAngle(target,k*2*Math.PI/GROUP_ROLL_STEPS),base);
+        var pos=[],min2=Infinity;
+        for(var j=0;j<t.atoms.length;j++){
+            var rel=t.atoms[j];
+            var v=groupMatVec(m,rel);
+            var p={x:v.x+attachPos.x,y:v.y+attachPos.y,z:v.z+attachPos.z};
+            pos.push(p);
+            if(j===t.attach)continue;
+            for(var q=0;q<nearby.length;q++){
+                var other=nearby[q];
+                var ex=p.x-other.x,ey=p.y-other.y,ez=p.z-other.z;
+                var d2=ex*ex+ey*ey+ez*ez;
+                if(d2<min2)min2=d2;
+            }
+        }
+        if(min2===Infinity)min2=1e12;
+        if(min2>bestMin){bestMin=min2;best=pos}
+    }
+    return {positions:best||[],minDistance:bestMin<0?0:Math.sqrt(bestMin)};
+}
+/** Append one placed group and its anchor bond; returns what was added. */
+function insertGroupAt(t,anchorIdx,attachPos,bondDir){
+    var placement=groupPlacement(t,attachPos,bondDir);
+    var base=MD.atoms.length;
+    for(var i=0;i<t.atoms.length;i++){
+        var ta=t.atoms[i],p=placement.positions[i];
+        var na={element:ta.e,x:p.x,y:p.y,z:p.z,
+            color:MD.atomColors[ta.e]||'#FF1493',index:base+i};
+        if(typeof ta.q==='number')na.charge=ta.q;
+        MD.atoms.push(na);
+    }
+    for(var j=0;j<t.bonds.length;j++){
+        var tb=t.bonds[j];
+        MD.bonds.push({atom1:base+tb.a,atom2:base+tb.b,order:tb.o});
+    }
+    if(anchorIdx!=null)MD.bonds.push({atom1:anchorIdx,atom2:base+t.attach,order:1});
+    return {count:t.atoms.length,minDistance:placement.minDistance,attachIndex:base+t.attach};
+}
+/** Group editing writes a molecular fragment, not a periodic cell. */
+function groupEditingBlocked(){
+    if(CRY){modeInfoEl.textContent='Group editing is not available for crystal structures';return true}
+    if(diffMode){modeInfoEl.textContent='Group editing is not available in diff mode';return true}
+    return false;
+}
+/** The terminal atoms of the current selection, with the direction to keep. */
+function collectReplaceGroupJobs(){
+    var jobs=[],errors=[];
+    if(!selectedAtoms||selectedAtoms.length===0){
+        errors.push('Select at least one terminal atom first.');
+        return {jobs:jobs,errors:errors};
+    }
+    var sel={},i;
+    for(i=0;i<selectedAtoms.length;i++)sel[selectedAtoms[i]]=true;
+    var seen={};
+    for(i=0;i<selectedAtoms.length;i++){
+        var idx=selectedAtoms[i];
+        if(seen[idx])continue;
+        seen[idx]=true;
+        var a=MD.atoms[idx];
+        if(!a){errors.push('Atom '+(idx+1)+' no longer exists.');continue}
+        if(isGhostAtom(a)){errors.push(atomLabel(a,idx)+' is a ghost atom.');continue}
+        if(!isFinite(a.x)||!isFinite(a.y)||!isFinite(a.z)){
+            errors.push(atomLabel(a,idx)+' has no usable coordinates.');
+            continue;
+        }
+        var nbrs=[],seenNbr={};
+        MD.bonds.forEach(function(b){
+            var other=-1;
+            if(b.atom1===idx)other=b.atom2;
+            else if(b.atom2===idx)other=b.atom1;
+            if(other<0||seenNbr[other])return;
+            if(!MD.atoms[other])return;
+            seenNbr[other]=true;
+            nbrs.push(other);
+        });
+        if(nbrs.length!==1){
+            errors.push(atomLabel(a,idx)+' has '+nbrs.length+' bond'+(nbrs.length===1?'':'s')+
+                ' - only terminal atoms (exactly one bond) can be replaced');
+            continue;
+        }
+        var pIdx=nbrs[0],p=MD.atoms[pIdx];
+        if(!p){errors.push(atomLabel(a,idx)+' is bonded to an atom that no longer exists.');continue}
+        if(isGhostAtom(p)){errors.push(atomLabel(a,idx)+' is bonded to a ghost atom.');continue}
+        if(!isFinite(p.x)||!isFinite(p.y)||!isFinite(p.z)){
+            errors.push(atomLabel(p,pIdx)+' has no usable coordinates.');
+            continue;
+        }
+        if(sel[pIdx]){
+            errors.push(atomLabel(a,idx)+' and its neighbour '+atomLabel(p,pIdx)+
+                ' are both selected - keep at least one end of a bond');
+            continue;
+        }
+        var dx=a.x-p.x,dy=a.y-p.y,dz=a.z-p.z;
+        var dl=Math.sqrt(dx*dx+dy*dy+dz*dz);
+        if(!(dl>1e-8)){
+            errors.push(atomLabel(a,idx)+' sits on its neighbour '+atomLabel(p,pIdx)+
+                ' - there is no bond direction to keep');
+            continue;
+        }
+        jobs.push({index:idx,parent:pIdx,dir:{x:dx/dl,y:dy/dl,z:dz/dl},parentElement:p.element});
+    }
+    return {jobs:jobs,errors:errors};
+}
+function addGroupAtAnchor(t,bondLength){
+    if(groupEditingBlocked())return false;
+    var anchorIdx=selectedAtoms[0],anchor=MD.atoms[anchorIdx];
+    if(!anchor){modeInfoEl.textContent='Add Group: no anchor atom selected';return false}
+    if(isGhostAtom(anchor)){
+        modeInfoEl.textContent='Add Group: '+atomLabel(anchor,anchorIdx)+' is a ghost atom and has no bond';
+        return false;
+    }
+    if(!isFinite(anchor.x)||!isFinite(anchor.y)||!isFinite(anchor.z)){
+        modeInfoEl.textContent='Add Group: '+atomLabel(anchor,anchorIdx)+' has no usable coordinates';
+        return false;
+    }
+    var nbrs=[];
+    MD.bonds.forEach(function(b){
+        var other=-1;
+        if(b.atom1===anchorIdx)other=b.atom2;
+        else if(b.atom2===anchorIdx)other=b.atom1;
+        if(other<0)return;
+        var o=MD.atoms[other];
+        if(!o||isGhostAtom(o))return;
+        var dx=o.x-anchor.x,dy=o.y-anchor.y,dz=o.z-anchor.z;
+        var dl=Math.sqrt(dx*dx+dy*dy+dz*dz);
+        if(dl>1e-10)nbrs.push({x:dx/dl,y:dy/dl,z:dz/dl});
+    });
+    var dir=nbrs.length>0?pickFreeDirection(nbrs):{x:0,y:0,z:1};
+    var L=groupBondLength(anchor.element,bondLength);
+    var attachPos={x:anchor.x+dir.x*L,y:anchor.y+dir.y*L,z:anchor.z+dir.z*L};
+    if(typeof mmRunActive==='function'&&mmRunActive())mmCancelRun();
+    pushUndo();
+    provMark('addGroup',1);
+    var res=insertGroupAt(t,anchorIdx,attachPos,dir);
+    rebuildScene();hideModal();originalCoords=null;resetSelection();
+    var msg='Added '+t.name+' at '+atomLabel(anchor,anchorIdx)+' ('+t.atoms.length+' atoms)';
+    if(res.minDistance<1.1)msg+=' - the group overlaps existing atoms; adjust it with Move Atoms';
+    modeInfoEl.textContent=msg;
+    return true;
+}
+function replaceSelectedWithGroup(t,bondLength){
+    if(groupEditingBlocked())return false;
+    var check=collectReplaceGroupJobs();
+    if(check.errors.length){
+        modeInfoEl.textContent='Replace Group: '+check.errors[0];
+        return false;
+    }
+    var jobs=check.jobs;
+    if(jobs.length===0)return false;
+    if(typeof mmRunActive==='function'&&mmRunActive())mmCancelRun();
+    var remove={};
+    jobs.forEach(function(j){remove[j.index]=true});
+    var keptAtoms=[],map={};
+    for(var i=0;i<MD.atoms.length;i++){
+        if(remove[i])continue;
+        map[i]=keptAtoms.length;
+        keptAtoms.push(MD.atoms[i]);
+    }
+    var keptBonds=[];
+    for(var bi=0;bi<MD.bonds.length;bi++){
+        var b=MD.bonds[bi];
+        if(remove[b.atom1]||remove[b.atom2])continue;
+        var nb={};
+        for(var k in b)if(b.hasOwnProperty(k))nb[k]=b[k];
+        nb.atom1=map[b.atom1];nb.atom2=map[b.atom2];
+        keptBonds.push(nb);
+    }
+    pushUndo();
+    provMark('replaceGroup',jobs.length);
+    MD.atoms=keptAtoms;
+    MD.bonds=keptBonds;
+    for(i=0;i<MD.atoms.length;i++)MD.atoms[i].index=i;
+    var added=0,worst=Infinity;
+    jobs.forEach(function(j){
+        var parentIdx=map[j.parent],parent=MD.atoms[parentIdx];
+        if(!parent)return;
+        var L=groupBondLength(parent.element,bondLength);
+        var attachPos={x:parent.x+j.dir.x*L,y:parent.y+j.dir.y*L,z:parent.z+j.dir.z*L};
+        var res=insertGroupAt(t,parentIdx,attachPos,j.dir);
+        added+=res.count;
+        if(res.minDistance<worst)worst=res.minDistance;
+    });
+    rebuildScene();hideModal();originalCoords=null;resetSelection();
+    var msg='Replaced '+jobs.length+' terminal atom'+(jobs.length===1?'':'s')+' with '+t.name+
+        ' ('+added+' atoms added)';
+    if(worst<1.1)msg+=' - the group overlaps existing atoms; adjust it with Move Atoms';
+    modeInfoEl.textContent=msg;
+    return true;
+}
+function groupOptionsHtml(){
+    return GROUP_TEMPLATES.map(function(t){
+        return '<option value="'+t.id+'">'+escapeHtml(t.label)+'</option>';
+    }).join('');
+}
+
 function showAddAtomModal(){
     var anchorIdx=selectedAtoms[0];
     var anchor=MD.atoms[anchorIdx];
     if(!anchor)return;
-    showModal('<h3>Add Atom</h3>'+
-        '<label>Element:</label><select id="m-elem">'+
-        '<option value="X">X (dummy point)</option>'+
-        '<option selected>H</option><option>He</option>'+
-        '<option>Li</option><option>Be</option><option>B</option><option>C</option><option>N</option><option>O</option><option>F</option><option>Ne</option>'+
-        '<option>Na</option><option>Mg</option><option>Al</option><option>Si</option><option>P</option><option>S</option><option>Cl</option><option>Ar</option>'+
-        '<option>K</option><option>Ca</option><option>Sc</option><option>Ti</option><option>V</option><option>Cr</option><option>Mn</option><option>Fe</option>'+
-        '<option>Co</option><option>Ni</option><option>Cu</option><option>Zn</option><option>Ga</option><option>Ge</option><option>As</option><option>Se</option>'+
-        '<option>Br</option><option>Kr</option><option>Rb</option><option>Sr</option><option>Y</option><option>Zr</option><option>Nb</option><option>Mo</option>'+
-        '<option>Ru</option><option>Rh</option><option>Pd</option><option>Ag</option><option>Cd</option><option>In</option><option>Sn</option><option>Sb</option>'+
-        '<option>Te</option><option>I</option><option>Xe</option><option>Cs</option><option>Ba</option><option>La</option><option>Ce</option><option>Pr</option>'+
-        '<option>Nd</option><option>Sm</option><option>Eu</option><option>Gd</option><option>Tb</option><option>Dy</option><option>Ho</option><option>Er</option>'+
-        '<option>Tm</option><option>Yb</option><option>Lu</option><option>Hf</option><option>Ta</option><option>W</option><option>Re</option><option>Os</option>'+
-        '<option>Ir</option><option>Pt</option><option>Au</option><option>Hg</option><option>Tl</option><option>Pb</option><option>Bi</option>'+
-        '</select>'+
-        '<label>Bond order:</label><select id="m-bond-order"><option value="1">Single (1.0)</option><option value="1.5">Aromatic (1.5)</option><option value="2">Double (2.0)</option><option value="3">Triple (3.0)</option></select>'+
-        '<label>Bond length (A):</label><input type="number" id="m-val" value="1.09" step="0.01" min="0.3" max="5">'+
-        '<label style="display:flex;align-items:center;gap:6px;cursor:pointer">'+
-        '<input type="checkbox" id="m-ghost" style="flex:0 0 auto;width:auto">'+
-        '<span>Ghost atom - no nucleus, no electrons, no bond</span></label>'+
-        '<div class="modal-btns"><button class="mbtn mbtn-cancel" id="m-cancel">Cancel</button><button class="mbtn mbtn-ok" id="m-ok">OK</button></div>',null);
-    // A ghost carries no bond, and a dummy point has no element to bond with:
-    // the two controls that describe the new bond are turned off rather than
-    // silently ignored, so the dialog says what it will do.
-    var ghostSync=function(){
-        var g=document.getElementById('m-ghost');
-        var el=document.getElementById('m-elem');
-        if(!g||!el)return;
-        var isG=g.checked||el.value==='X';
-        var bo=document.getElementById('m-bond-order');
-        if(bo){bo.disabled=isG;bo.title=isG?'A ghost atom is never bonded':''}
-    };
-    document.getElementById('m-elem').addEventListener('change',function(){
-        var defaults={H:1.09,He:1.30,Li:2.12,Be:1.67,B:1.58,C:1.54,N:1.47,O:1.43,F:1.36,Ne:1.35,
-            Na:1.88,Mg:1.63,Al:1.84,Si:1.87,P:1.80,S:1.82,Cl:1.77,Ar:1.74,
-            K:2.34,Ca:2.00,Sc:1.88,Ti:1.87,V:1.79,Cr:1.79,Mn:1.83,Fe:1.80,
-            Co:1.78,Ni:1.73,Cu:1.84,Zn:1.88,Ga:1.87,Ge:1.88,As:1.87,Se:1.90,
-            Br:1.94,Kr:1.90,Rb:2.53,Sr:2.15,Y:2.12,Zr:2.06,Nb:2.04,Mo:2.08,
-            Ru:2.07,Rh:2.09,Pd:2.05,Ag:2.10,Cd:2.07,In:2.10,Sn:2.17,Sb:2.12,
-            Te:2.14,I:2.14,Xe:2.16,Cs:2.65,Ba:2.22,La:2.32,Ce:2.30,Pr:2.31,
-            Nd:2.30,Sm:2.29,Eu:2.29,Gd:2.29,Tb:2.28,Dy:2.28,Ho:2.27,Er:2.27,
-            Tm:2.26,Yb:2.26,Lu:2.26,Hf:2.23,Ta:2.22,W:2.18,Re:2.20,Os:2.19,
-            Ir:2.16,Pt:2.13,Au:2.14,Hg:2.14,Tl:2.20,Pb:2.22,Bi:2.23};
-        document.getElementById('m-val').value=defaults[this.value]||1.5;
-        ghostSync();
+    showModal('<h3>Add Atom/Group</h3>'+
+        '<div style="display:flex;align-items:center;gap:12px;margin:6px 0 2px">'+
+        '<span style="font-size:12px">Type:</span>'+
+        '<label style="display:flex;align-items:center;gap:4px;margin:0;font-size:12px;cursor:pointer"><input type="radio" name="m-kind" value="atom" checked style="width:auto;margin:0">Atom</label>'+
+        '<label style="display:flex;align-items:center;gap:4px;margin:0;font-size:12px;cursor:pointer"><input type="radio" name="m-kind" value="group" style="width:auto;margin:0">Group</label>'+
+        '</div>'+
+        '<div id="m-fields"></div>'+
+        '<div class="modal-btns"><button class="mbtn mbtn-cancel" id="m-cancel">Cancel</button><button class="mbtn mbtn-ok" id="m-ok">Add</button></div>',null);
+    function dialogKind(){
+        var r=document.querySelector('#modal input[name="m-kind"]:checked');
+        return r?r.value:'atom';
+    }
+    var fieldsEl=document.getElementById('m-fields');
+    var okBtn=document.getElementById('m-ok');
+    // The two field sets are built into one container, so switching the Type
+    // empties the other one instead of leaving stale controls behind.
+    function buildAtomFields(){
+        fieldsEl.innerHTML='<label>Element:</label><select id="m-elem">'+
+            '<option value="X">X (dummy point)</option>'+
+            '<option selected>H</option><option>He</option>'+
+            '<option>Li</option><option>Be</option><option>B</option><option>C</option><option>N</option><option>O</option><option>F</option><option>Ne</option>'+
+            '<option>Na</option><option>Mg</option><option>Al</option><option>Si</option><option>P</option><option>S</option><option>Cl</option><option>Ar</option>'+
+            '<option>K</option><option>Ca</option><option>Sc</option><option>Ti</option><option>V</option><option>Cr</option><option>Mn</option><option>Fe</option>'+
+            '<option>Co</option><option>Ni</option><option>Cu</option><option>Zn</option><option>Ga</option><option>Ge</option><option>As</option><option>Se</option>'+
+            '<option>Br</option><option>Kr</option><option>Rb</option><option>Sr</option><option>Y</option><option>Zr</option><option>Nb</option><option>Mo</option>'+
+            '<option>Ru</option><option>Rh</option><option>Pd</option><option>Ag</option><option>Cd</option><option>In</option><option>Sn</option><option>Sb</option>'+
+            '<option>Te</option><option>I</option><option>Xe</option><option>Cs</option><option>Ba</option><option>La</option><option>Ce</option><option>Pr</option>'+
+            '<option>Nd</option><option>Sm</option><option>Eu</option><option>Gd</option><option>Tb</option><option>Dy</option><option>Ho</option><option>Er</option>'+
+            '<option>Tm</option><option>Yb</option><option>Lu</option><option>Hf</option><option>Ta</option><option>W</option><option>Re</option><option>Os</option>'+
+            '<option>Ir</option><option>Pt</option><option>Au</option><option>Hg</option><option>Tl</option><option>Pb</option><option>Bi</option>'+
+            '</select>'+
+            '<label>Bond order:</label><select id="m-bond-order"><option value="1">Single (1.0)</option><option value="1.5">Aromatic (1.5)</option><option value="2">Double (2.0)</option><option value="3">Triple (3.0)</option></select>'+
+            '<label>Bond length (A):</label><input type="number" id="m-val" value="1.09" step="0.01" min="0.3" max="5">'+
+            '<label style="display:flex;align-items:center;gap:6px;cursor:pointer">'+
+            '<input type="checkbox" id="m-ghost" style="flex:0 0 auto;width:auto">'+
+            '<span>Ghost atom - no nucleus, no electrons, no bond</span></label>';
+        // A ghost carries no bond, and a dummy point has no element to bond
+        // with: the two controls that describe the new bond are turned off
+        // rather than silently ignored, so the dialog says what it will do.
+        var ghostSync=function(){
+            var g=document.getElementById('m-ghost');
+            var el=document.getElementById('m-elem');
+            if(!g||!el)return;
+            var isG=g.checked||el.value==='X';
+            var bo=document.getElementById('m-bond-order');
+            if(bo){bo.disabled=isG;bo.title=isG?'A ghost atom is never bonded':''}
+        };
+        document.getElementById('m-elem').addEventListener('change',function(){
+            document.getElementById('m-val').value=DEFAULT_BOND_LENGTH_TO_C[this.value]||1.5;
+            ghostSync();
+        });
+        document.getElementById('m-ghost').addEventListener('change',ghostSync);
+        okBtn.disabled=false;
+    }
+    function buildGroupFields(){
+        if(CRY){
+            fieldsEl.innerHTML='<div class="current-val">Group editing is not available for crystal structures</div>';
+            okBtn.disabled=true;
+            return;
+        }
+        if(diffMode){
+            fieldsEl.innerHTML='<div class="current-val">Group editing is not available in diff mode</div>';
+            okBtn.disabled=true;
+            return;
+        }
+        fieldsEl.innerHTML='<label>Group:</label><select id="m-group">'+groupOptionsHtml()+'</select>'+
+            '<div class="current-val" id="m-group-info"></div>'+
+            '<label>Bond length (A):</label><input type="number" id="m-group-len" value="'+groupBondLength(anchor.element,null).toFixed(2)+'" step="0.01" min="0.3" max="5">'+
+            '<div class="current-val" style="font-size:11px">The group is added complete with its own hydrogens.</div>';
+        var gsel=document.getElementById('m-group');
+        var info=document.getElementById('m-group-info');
+        function syncInfo(){
+            var t=groupTemplateById(gsel.value);
+            if(t)info.textContent=groupDescription(t);
+        }
+        gsel.addEventListener('change',syncInfo);
+        syncInfo();
+        okBtn.disabled=false;
+    }
+    function syncKind(){
+        if(dialogKind()==='group')buildGroupFields();
+        else buildAtomFields();
+    }
+    document.querySelectorAll('#modal input[name="m-kind"]').forEach(function(r){
+        r.addEventListener('change',syncKind);
     });
-    document.getElementById('m-ghost').addEventListener('change',ghostSync);
+    syncKind();
     document.getElementById('m-ok').addEventListener('click',function(){
+        if(dialogKind()==='group'){
+            if(CRY||diffMode){hideModal();return}
+            var t=groupTemplateById(document.getElementById('m-group').value);
+            if(!t)return;
+            var gl=parseFloat(document.getElementById('m-group-len').value);
+            if(!isFinite(gl))gl=groupBondLength(anchor.element,null);
+            gl=Math.max(0.3,Math.min(5,gl));
+            if(!addGroupAtAnchor(t,gl))hideModal();
+            return;
+        }
         var el=document.getElementById('m-elem').value;
         var bl=parseFloat(document.getElementById('m-val').value)||1.5;
         var bondOrder=parseFloat(document.getElementById('m-bond-order').value)||1;
@@ -18932,40 +19395,100 @@ function showReplaceAtomModal(){
     // dialog show the state it will keep, so "Replace" on a ghost selection is
     // not a silent un-ghosting.
     var allGhost=selectedAtoms.every(function(i){return isGhostAtom(MD.atoms[i])});
-    showModal('<h3>Replace Atom</h3>'+
-        '<div class="current-val">Replace '+selectedAtoms.length+' atom(s): '+names+'</div>'+
-        '<label>New element:</label><select id="m-elem">'+
-        '<option value="X">X (dummy point)</option>'+
-        '<option selected>H</option><option>He</option>'+
-        '<option>Li</option><option>Be</option><option>B</option><option>C</option><option>N</option><option>O</option><option>F</option><option>Ne</option>'+
-        '<option>Na</option><option>Mg</option><option>Al</option><option>Si</option><option>P</option><option>S</option><option>Cl</option><option>Ar</option>'+
-        '<option>K</option><option>Ca</option><option>Sc</option><option>Ti</option><option>V</option><option>Cr</option><option>Mn</option><option>Fe</option>'+
-        '<option>Co</option><option>Ni</option><option>Cu</option><option>Zn</option><option>Ga</option><option>Ge</option><option>As</option><option>Se</option>'+
-        '<option>Br</option><option>Kr</option><option>Rb</option><option>Sr</option><option>Y</option><option>Zr</option><option>Nb</option><option>Mo</option>'+
-        '<option>Ru</option><option>Rh</option><option>Pd</option><option>Ag</option><option>Cd</option><option>In</option><option>Sn</option><option>Sb</option>'+
-        '<option>Te</option><option>I</option><option>Xe</option><option>Cs</option><option>Ba</option><option>La</option><option>Ce</option><option>Pr</option>'+
-        '<option>Nd</option><option>Sm</option><option>Eu</option><option>Gd</option><option>Tb</option><option>Dy</option><option>Ho</option><option>Er</option>'+
-        '<option>Tm</option><option>Yb</option><option>Lu</option><option>Hf</option><option>Ta</option><option>W</option><option>Re</option><option>Os</option>'+
-        '<option>Ir</option><option>Pt</option><option>Au</option><option>Hg</option><option>Tl</option><option>Pb</option><option>Bi</option>'+
-        '</select>'+
-        '<label style="display:flex;align-items:center;gap:6px;cursor:pointer">'+
-        '<input type="checkbox" id="m-ghost"'+(allGhost?' checked':'')+' style="flex:0 0 auto;width:auto">'+
-        '<span>Ghost - keep each atom\'s element, drop its bonds</span></label>'+
+    showModal('<h3>Replace Atom/Group</h3>'+
+        '<div class="current-val">Replace '+selectedAtoms.length+' atom(s): '+escapeHtml(names)+'</div>'+
+        '<div style="display:flex;align-items:center;gap:12px;margin:6px 0 2px">'+
+        '<span style="font-size:12px">Type:</span>'+
+        '<label style="display:flex;align-items:center;gap:4px;margin:0;font-size:12px;cursor:pointer"><input type="radio" name="m-kind" value="atom" checked style="width:auto;margin:0">Atom</label>'+
+        '<label style="display:flex;align-items:center;gap:4px;margin:0;font-size:12px;cursor:pointer"><input type="radio" name="m-kind" value="group" style="width:auto;margin:0">Group</label>'+
+        '</div>'+
+        '<div id="m-fields"></div>'+
         '<div class="modal-btns"><button class="mbtn mbtn-cancel" id="m-cancel">Cancel</button><button class="mbtn mbtn-ok" id="m-ok">Replace</button></div>',null);
-    var ghostSync=function(){
-        var g=document.getElementById('m-ghost');
-        var el=document.getElementById('m-elem');
-        if(!g||!el)return;
-        // Ticked: the element list has no say - every atom stays the element it
-        // already is and merely loses its nucleus. That is the gesture a
-        // counterpoise setup needs ("make this whole fragment ghosts"), and it
-        // is the only reading under which a mixed selection makes sense.
-        el.disabled=g.checked;
-        el.title=g.checked?'A ghost keeps each atom\'s own element':'';
-    };
-    document.getElementById('m-ghost').addEventListener('change',ghostSync);
-    ghostSync();
+    function dialogKind(){
+        var r=document.querySelector('#modal input[name="m-kind"]:checked');
+        return r?r.value:'atom';
+    }
+    var fieldsEl=document.getElementById('m-fields');
+    var okBtn=document.getElementById('m-ok');
+    // Only the chosen type's controls are in the dialog; switching Type clears
+    // the other set instead of leaving fields that no longer apply.
+    function buildAtomFields(){
+        fieldsEl.innerHTML='<label>New element:</label><select id="m-elem">'+
+            '<option value="X">X (dummy point)</option>'+
+            '<option selected>H</option><option>He</option>'+
+            '<option>Li</option><option>Be</option><option>B</option><option>C</option><option>N</option><option>O</option><option>F</option><option>Ne</option>'+
+            '<option>Na</option><option>Mg</option><option>Al</option><option>Si</option><option>P</option><option>S</option><option>Cl</option><option>Ar</option>'+
+            '<option>K</option><option>Ca</option><option>Sc</option><option>Ti</option><option>V</option><option>Cr</option><option>Mn</option><option>Fe</option>'+
+            '<option>Co</option><option>Ni</option><option>Cu</option><option>Zn</option><option>Ga</option><option>Ge</option><option>As</option><option>Se</option>'+
+            '<option>Br</option><option>Kr</option><option>Rb</option><option>Sr</option><option>Y</option><option>Zr</option><option>Nb</option><option>Mo</option>'+
+            '<option>Ru</option><option>Rh</option><option>Pd</option><option>Ag</option><option>Cd</option><option>In</option><option>Sn</option><option>Sb</option>'+
+            '<option>Te</option><option>I</option><option>Xe</option><option>Cs</option><option>Ba</option><option>La</option><option>Ce</option><option>Pr</option>'+
+            '<option>Nd</option><option>Sm</option><option>Eu</option><option>Gd</option><option>Tb</option><option>Dy</option><option>Ho</option><option>Er</option>'+
+            '<option>Tm</option><option>Yb</option><option>Lu</option><option>Hf</option><option>Ta</option><option>W</option><option>Re</option><option>Os</option>'+
+            '<option>Ir</option><option>Pt</option><option>Au</option><option>Hg</option><option>Tl</option><option>Pb</option><option>Bi</option>'+
+            '</select>'+
+            '<label style="display:flex;align-items:center;gap:6px;cursor:pointer">'+
+            '<input type="checkbox" id="m-ghost"'+(allGhost?' checked':'')+' style="flex:0 0 auto;width:auto">'+
+            '<span>Ghost - keep each atom\'s element, drop its bonds</span></label>';
+        var ghostSync=function(){
+            var g=document.getElementById('m-ghost');
+            var el=document.getElementById('m-elem');
+            if(!g||!el)return;
+            // Ticked: the element list has no say - every atom stays the element
+            // it already is and merely loses its nucleus. That is the gesture a
+            // counterpoise setup needs ("make this whole fragment ghosts"), and
+            // it is the only reading under which a mixed selection makes sense.
+            el.disabled=g.checked;
+            el.title=g.checked?'A ghost keeps each atom\'s own element':'';
+        };
+        document.getElementById('m-ghost').addEventListener('change',ghostSync);
+        ghostSync();
+        okBtn.disabled=false;
+    }
+    function buildGroupFields(){
+        if(CRY){
+            fieldsEl.innerHTML='<div class="current-val">Group editing is not available for crystal structures</div>';
+            okBtn.disabled=true;
+            return;
+        }
+        if(diffMode){
+            fieldsEl.innerHTML='<div class="current-val">Group editing is not available in diff mode</div>';
+            okBtn.disabled=true;
+            return;
+        }
+        var check=collectReplaceGroupJobs();
+        var checkText=check.errors.length
+            ? check.errors.slice(0,6).map(escapeHtml).join('<br>')+(check.errors.length>6?'<br>...':'')
+            : check.jobs.length+' terminal atom'+(check.jobs.length===1?'':'s')+' will be replaced.';
+        fieldsEl.innerHTML='<label>Group:</label><select id="m-group">'+groupOptionsHtml()+'</select>'+
+            '<div class="current-val" id="m-group-info"></div>'+
+            '<div class="current-val" id="m-group-check"'+(check.errors.length?' style="color:#e8a33d"':'')+'>'+checkText+'</div>'+
+            '<div class="current-val" style="font-size:11px">Each group replaces one terminal atom and is joined to the atom it was bonded to; the group is added complete with its own hydrogens.</div>';
+        var gsel=document.getElementById('m-group');
+        var info=document.getElementById('m-group-info');
+        function syncInfo(){
+            var t=groupTemplateById(gsel.value);
+            if(t)info.textContent=groupDescription(t);
+        }
+        gsel.addEventListener('change',syncInfo);
+        syncInfo();
+        okBtn.disabled=check.errors.length>0;
+    }
+    function syncKind(){
+        if(dialogKind()==='group')buildGroupFields();
+        else buildAtomFields();
+    }
+    document.querySelectorAll('#modal input[name="m-kind"]').forEach(function(r){
+        r.addEventListener('change',syncKind);
+    });
+    syncKind();
     document.getElementById('m-ok').addEventListener('click',function(){
+        if(dialogKind()==='group'){
+            if(CRY||diffMode){hideModal();return}
+            var gt=groupTemplateById(document.getElementById('m-group').value);
+            if(gt&&!replaceSelectedWithGroup(gt,null))hideModal();
+            return;
+        }
         var ghost=document.getElementById('m-ghost').checked;
         var el=document.getElementById('m-elem').value;
         if(ghost&&CRY){
@@ -19369,6 +19892,8 @@ function provEditText(e){
     var n=e.n||1;
     switch(e.k){
         case 'addAtoms':return n===1?'1 atom added':n+' atoms added';
+        case 'addGroup':return n===1?'1 group added':n+' groups added';
+        case 'replaceGroup':return n===1?'1 atom replaced with a group':n+' atoms replaced with groups';
         case 'addGhostAtoms':return n===1?'1 ghost atom added':n+' ghost atoms added';
         case 'ghostAtoms':return n===1?'1 atom made a ghost':n+' atoms made ghosts';
         case 'unghostAtoms':return n===1?'1 ghost made real':n+' ghosts made real';

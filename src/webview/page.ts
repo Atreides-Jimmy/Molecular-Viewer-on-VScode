@@ -531,9 +531,11 @@ ${viewerCss.trimEnd()}
 <button class="tbtn" data-mode="moveAtoms">Move Atoms</button>
 <button class="tbtn" data-mode="mmOpt">MM Optimize</button>
 <div class="tsep"></div>
-<button class="tbtn" data-mode="addAtom">Add Atom</button>
+<button class="tbtn" data-mode="addAtom">Add Atom/Group</button>
 <button class="tbtn" data-mode="deleteAtom">Delete Atom</button>
-<button class="tbtn" data-mode="replaceAtom">Replace Atom</button>
+<button class="tbtn" data-mode="replaceAtom">Replace Atom/Group</button>
+
+
 <button class="tbtn" data-mode="addH">Add H</button>
 <button class="tbtn" id="import-btn">Import Structure</button>
 </div>
