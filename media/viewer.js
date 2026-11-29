@@ -19933,26 +19933,7 @@ function provJoinText(head,parts,max){
     }
     return (head?head+'; ':'')+used.join(', ');
 }
-/** The file's own title, when it says something the provenance does not. */
-function provOriginalTitle(){
-    if(typeof MD==='undefined'||!MD)return '';
-    // A trajectory's title belongs to its *first* structure — a log's title is
-    // the comment of the geometry the file opens on, and switching frames does
-    // not rewrite it. The frame clause already names the structure on screen, so
-    // appending this would state the opposite of it ("frame 79 of 79 ... | Step
-    // 1"): the tail is dropped rather than contradicting the line.
-    if(typeof totalFrames!=='undefined'&&totalFrames>1)return '';
-    // Same for a script's molecule list: the title describes the first molecule,
-    // and the molecule clause names the one on screen.
-    if(typeof VMD!=='undefined'&&VMD&&VMD.molecules&&VMD.molecules.length>1&&vmdMolIdx>0)return '';
-    var t=String(MD.title||'');
-    t=t.split('\n').join(' ').split('\r').join(' ').split('\t').join(' ');
-    t=t.trim();
-    if(t.indexOf(PROV_PREFIX)===0)return '';
-    if(t===''||t==='Modified structure'||t==='Empty'||t==='No structures found')return '';
-    return t;
-}
-function provTitle(fallback,keepOriginal,extraHead){
+function provTitle(fallback,extraHead){
     var merged=provMerged.slice();
     var src=provSource;
     if(!src&&merged.length)src=merged.shift();
@@ -19984,19 +19965,21 @@ function provTitle(fallback,keepOriginal,extraHead){
     var scTxt=provSupercellText();
     if(scTxt)body.push(scTxt);
     var line=provJoinText(head.join(', '),body,PROV_MAX);
-    if(keepOriginal!==false){
-        var orig=provOriginalTitle();
-        if(orig){
-            if(!line){
-                // Nothing to add provenance to: the file's own title stands in.
-                line=orig.length>PROV_MAX?(orig.substring(0,PROV_MAX-3)+'...'):orig;
-            }else{
-                var room=PROV_MAX-line.length-3;
-                if(room>=14)line+=' | '+(orig.length>room?orig.substring(0,room-3)+'...':orig);
-            }
-        }
-    }
+    // The saved file states where *this* structure came from and what was done
+    // to it here — nothing else. The opened file's own title is deliberately
+    // not appended: a saved file is a new file with its own header, and a title
+    // that carried over would be a second-hand description of a structure the
+    // new file no longer holds. It also kept a file from ever losing a tail:
+    // a title that already read "content1 | content2" was re-read as the
+    // original title of the next save and carried forward again, so "| content2"
+    // survived every edit and every format (GJF, XYZ, POSCAR, CUBE, MOPAC, ...).
     if(!line)line=fallback||'Modified structure';
+    // A title is one line wherever it is written, and a Gaussian title section
+    // is read as exactly one: a newline reaching here would end the section
+    // early, shift the charge/multiplicity line down and leave an input no
+    // program can start from. The clauses are built without newlines, so this
+    // is a guard against a title that arrived with one, not a rewrite.
+    line=String(line).split('\n').join(' ').split('\r').join(' ').split('\t').join(' ').trim();
     return PROV_PREFIX+line;
 }
 
@@ -20095,11 +20078,11 @@ function doSave(hostRequest){
     }
     // The line every format below is titled with: where this structure came
     // from and what has been done to it since (see "Save provenance" above).
-    // A GJF title section can hold several lines, so it takes the provenance
-    // line and then the file's original title lines verbatim; every other
-    // format gets one line, with the original title kept after a '|'.
-    var saveTitle=provTitle(MD.title||'Modified structure',true);
-    var gjfTitle=provTitle(MD.title||'Modified structure',false);
+    // Every format gets exactly one line — a Gaussian title section included,
+    // because Gaussian reads it as a single field and takes the first blank
+    // line after it as its end — and that line describes *this* save only: the
+    // opened file's title is not carried over (see provTitle).
+    var saveTitle=provTitle(MD.title||'Modified structure');
     var nGhosts=0;
     MD.atoms.forEach(function(a){if(isGhostAtom(a))nGhosts++});
     // How each format spells a ghost, and how it spells one that stands for a
@@ -20119,15 +20102,13 @@ function doSave(hostRequest){
     if(meta){
         meta.link0Lines.forEach(function(l){gjf+=l+'\n'});
         gjf+=meta.routeLine+'\n\n';
-        gjf+=gjfTitle+'\n';
-        // The file's own title card is kept, minus any line an earlier save of
-        // ours wrote there: the provenance is rebuilt, never accumulated.
-        meta.titleLines.forEach(function(l){
-            var t=String(l);
-            if(t.indexOf(PROV_PREFIX)===0)return;
-            if(t.trim()==='')return;
-            gjf+=t+'\n';
-        });
+        // The title section is ONE line, and it is this save's own title: the
+        // same `saveTitle` every other format writes. Gaussian reads the field
+        // up to the first blank line, so a second line would push the
+        // charge/multiplicity line down and the input would not start — and the
+        // opened file's title is not carried over at all, because this is a new
+        // file with its own header (see provTitle).
+        gjf+=saveTitle+'\n';
         gjf+='\n'+gjfChargeMultLine(meta)+'\n';
     }else{
         gjf='%chk=molecule.chk\n%mem=4GB\n%nproc=4\n# B3LYP/6-31G(d)\n\n'+saveTitle+'\n\n'+gjfChargeMultLine(null)+'\n';
@@ -20467,7 +20448,7 @@ function doSave(hostRequest){
         // Selective dynamics is written only when some atom carries flags; an
         // atom without any is free, which is T T T.
         var anyConstraint=base.some(function(ba){return !!ba.constraint});
-        var vaspTitle=provTitle(MD.title||'Modified structure',true,'unit cell, '+base.length+' atoms (not the displayed supercell)');
+        var vaspTitle=provTitle(MD.title||'Modified structure', 'unit cell, '+base.length+' atoms (not the displayed supercell)');
         vaspContent=vaspTitle+'\n';
         vaspContent+='1.0\n';
         for(var ii=0;ii<3;ii++){
@@ -20499,7 +20480,7 @@ function doSave(hostRequest){
     // presses Save, because the grid size is chosen in the dialog.
     var vestaContent='';
     if(CRY){
-        var vestaTitle=provTitle(MD.title||'Modified structure',true,'unit cell, '+crystalVisibleBaseAtoms().length+' atoms');
+        var vestaTitle=provTitle(MD.title||'Modified structure', 'unit cell, '+crystalVisibleBaseAtoms().length+' atoms');
         vestaContent='#VESTA_FORMAT_VERSION 3.5.4\n\n\nCRYSTAL\n\nTITLE\n'+vestaTitle+'\n\nGROUP\n    1   1 P 1\n\nSYMOP\n 0.000000  0.000000  0.000000  1  0  0   0  1  0   0  0  1   1\n-1.0 -1.0 -1.0  1 0 0  0 0 0  0 0 0\n\nTRANM 0\n 0.000000  0.000000  0.000000  1  0  0   0  1  0   0  0  1\n\nLTRANSL\n -1\n 0.000000  0.000000  0.000000  0.000000  0.000000  0.000000\n\nLORIENT\n -1   0   0   0   0\n 1.000000  0.000000  0.000000  1.000000  0.000000  0.000000\n 0.000000  0.000000  1.000000  0.000000  0.000000  1.000000\n\nLMATRIX\n 1.000000  0.000000  0.000000  0.000000\n 0.000000  1.000000  0.000000  0.000000\n 0.000000  0.000000  1.000000  0.000000\n 0.000000  0.000000  0.000000  1.000000\n 0.000000  0.000000  0.000000\n\nCELLP\n';
         vestaContent+=' '+CRY.a.toFixed(6)+'  '+CRY.b.toFixed(6)+'  '+CRY.c.toFixed(6)+'  '+CRY.alpha.toFixed(6)+'  '+CRY.beta.toFixed(6)+'  '+CRY.gamma.toFixed(6)+'\n';
         vestaContent+=' 0.000000  0.000000  0.000000  0.000000  0.000000  0.000000\n\nSTRUC\n';
@@ -20896,7 +20877,7 @@ function keepWholeMolecules(){
 }
 function buildClusterXyz(keepWhole){
     var cl=crystalCluster(keepWhole);
-    var title=provTitle(MD.title||'Modified structure',false,crystalClusterTitle(cl.atoms.length,keepWhole));
+    var title=provTitle(MD.title||'Modified structure', crystalClusterTitle(cl.atoms.length,keepWhole));
     var out=cl.atoms.length+'\n'+title+'\n';
     cl.atoms.forEach(function(a){
         out+=(isGhostAtom(a)?'X':a.element)+'  '+a.x.toFixed(6)+'  '+a.y.toFixed(6)+'  '+a.z.toFixed(6)+'\n';
@@ -20905,7 +20886,7 @@ function buildClusterXyz(keepWhole){
 }
 function buildClusterGjf(keepWhole){
     var cl=crystalCluster(keepWhole);
-    var title=provTitle(MD.title||'Modified structure',false,crystalClusterTitle(cl.atoms.length,keepWhole));
+    var title=provTitle(MD.title||'Modified structure', crystalClusterTitle(cl.atoms.length,keepWhole));
     // A crystal has no Gaussian route of its own to preserve, so the cluster
     // gets the same default header a fresh structure gets - and its
     // charge/multiplicity line is built the same way.
@@ -20951,7 +20932,7 @@ function buildCubeContent(nGrid){
     // The cube follows the disorder selection like every other crystal export,
     // so a QM job starts from the alternative that is on screen.
     var base=crystalVisibleBaseAtoms();
-    var title=provTitle(MD.title||'Modified structure',true,'unit cell, '+base.length+' atoms, '+nGrid+'^3 zero grid');
+    var title=provTitle(MD.title||'Modified structure', 'unit cell, '+base.length+' atoms, '+nGrid+'^3 zero grid');
     var out='Molecular Viewer export\n'+title+'\n';
     out+=base.length+'  0.000000  0.000000  0.000000\n';
     for(var ax=0;ax<3;ax++){
@@ -21025,7 +21006,7 @@ function gthValenceOf(element){
 function buildStruContent(){
     var base=crystalVisibleBaseAtoms();
     var g=crystalSaveGroups(base);
-    var out='# '+provTitle(MD.title||'Modified structure',false)+'\n\n';
+    var out='# '+provTitle(MD.title||'Modified structure')+'\n\n';
     out+='ATOMIC_SPECIES\n';
     g.order.forEach(function(el){
         out+=el+' '+saveMassOf(el).toFixed(4)+' '+el+'.upf\n';
@@ -21062,7 +21043,7 @@ function buildStruContent(){
 function buildAbinitContent(){
     var base=crystalVisibleBaseAtoms();
     var g=crystalSaveGroups(base);
-    var out='# '+provTitle(MD.title||'Modified structure',false)+'\n\n';
+    var out='# '+provTitle(MD.title||'Modified structure')+'\n\n';
     out+='acell 1.0 1.0 1.0 Angstrom\n';
     out+='rprim\n';
     var lv=CRY.latticeVectors;
@@ -21090,7 +21071,7 @@ function buildAbinitContent(){
 function buildQeContent(){
     var base=crystalVisibleBaseAtoms();
     var g=crystalSaveGroups(base);
-    var out='! '+provTitle(MD.title||'Modified structure',false)+'\n';
+    var out='! '+provTitle(MD.title||'Modified structure')+'\n';
     out+='&CONTROL\n  calculation = \'scf\'\n  prefix = \'modified\'\n/\n';
     out+='&SYSTEM\n  ibrav = 0\n  nat = '+base.length+'\n  ntyp = '+g.order.length+'\n  ecutwfc = 60.0\n/\n';
     out+='&ELECTRONS\n  conv_thr = 1.0d-8\n/\n\n';
@@ -21150,7 +21131,7 @@ function buildLammpsDataContent(){
     }
     var maxBondType=1;
     bondRows.forEach(function(br){var t=bondTypeOf(br.order);if(t>maxBondType)maxBondType=t;});
-    var out=provTitle(MD.title||'Modified structure',false)+'\n\n';
+    var out=provTitle(MD.title||'Modified structure')+'\n\n';
     out+=base.length+' atoms\n'+g.order.length+' atom types\n';
     // A data file that states bonds must declare them in the counts block, and
     // its Atoms section must carry the molecule IDs read_data requires for
@@ -21204,7 +21185,7 @@ function buildLammpsDataContent(){
  * Angstrom margin rather than a zero box a GRO tool would reject.
  */
 function buildGroContent(){
-    var out=provTitle(MD.title||'Modified structure',true)+'\n';
+    var out=provTitle(MD.title||'Modified structure')+'\n';
     var lines=[];
     var bx,by,bz,bxy,bxz,byz;
     // A trajectory frame carries the box it was simulated in; saving that frame
@@ -21266,7 +21247,7 @@ function groAtomLine(serial,element,x,y,z){
 function buildCp2kContent(){
     var base=CRY?crystalVisibleBaseAtoms():MD.atoms;
     var g=crystalSaveGroups(base);
-    var out='# '+provTitle(MD.title||'Modified structure',false)+'\n';
+    var out='# '+provTitle(MD.title||'Modified structure')+'\n';
     out+='&GLOBAL\n  PROJECT modified\n  RUN_TYPE ENERGY\n&END GLOBAL\n\n';
     out+='&FORCE_EVAL\n  METHOD Quickstep\n';
     out+='  &DFT\n    BASIS_SET_FILE_NAME BASIS_MOLOPT\n    POTENTIAL_FILE_NAME GTH_POTENTIALS\n';
@@ -21329,7 +21310,7 @@ function buildCp2kContent(){
  * wrapping it in a box it does not have.
  */
 function buildExtendedXyzContent(){
-    var title=provTitle(MD.title||'Modified structure',false);
+    var title=provTitle(MD.title||'Modified structure');
     // A trajectory frame keeps the cell it was run in; extended XYZ is the one
     // snapshot format that can state it, and losing it would make a reloaded
     // frame look like a molecule.
