@@ -369,7 +369,7 @@ export function buildVmdMoleculePayload(
     });
 
     const segments: VmdSegmentPayload[] = resolved.segments.map(function (s, i) {
-        const item: VmdSegmentPayload = { color: s.color, indices: s.indices.slice(), probe: s.probe };
+        const item: VmdSegmentPayload = { color: s.color, indices: s.indices.slice(), probe: s.probe, label: s.label };
         const egg = eggs ? eggs[i] : null;
         if (egg) {
             item.egg = { name: egg.name, units: egg.units.slice() };

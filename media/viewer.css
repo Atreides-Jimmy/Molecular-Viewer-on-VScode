@@ -97,12 +97,12 @@ input,textarea{-webkit-user-select:text;user-select:text}
 #egg-panel .ep-head button:hover{background:var(--vscode-button-hoverBackground,#1177bb)}
 #egg-panel .ep-close{cursor:pointer;opacity:0.7;padding:0 2px}
 #egg-panel .ep-close:hover{opacity:1}
-#egg-panel .ep-row{display:flex;align-items:center;gap:6px;margin:3px 0;padding:3px 6px 3px 5px;cursor:pointer;white-space:nowrap;border-left:3px solid var(--vscode-descriptionForeground,#888);border-radius:2px}
+#egg-panel .ep-row{display:flex;align-items:center;gap:6px;margin:3px 0;padding:3px 6px 3px 5px;cursor:pointer;white-space:nowrap;border-left:3px solid var(--vscode-descriptionForeground,#888);border-radius:2px;min-width:0}
 #egg-panel .ep-row:hover{background:rgba(255,255,255,0.06)}
 #egg-panel .ep-row input{margin:0;cursor:pointer}
 #egg-panel .ep-row.ep-hidden .ep-name,#egg-panel .ep-row.ep-hidden .ep-units{opacity:0.45;text-decoration:line-through}
-#egg-panel .ep-name{font-weight:600}
-#egg-panel .ep-units{color:var(--vscode-descriptionForeground,#999)}
+#egg-panel .ep-name{font-weight:600;max-width:170px;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#egg-panel .ep-units{color:var(--vscode-descriptionForeground,#999);min-width:0;overflow:hidden;text-overflow:ellipsis}
 #select-panel{display:none;position:absolute;bottom:40px;left:8px;z-index:50;background:var(--vscode-editor-background,#1e1e1e);border:1px solid var(--vscode-input-border,#3c3c3c);border-radius:4px;padding:8px;width:280px;max-width:calc(100% - 16px);box-shadow:0 2px 8px rgba(0,0,0,0.3)}
 #select-panel .sp-title{font-size:12px;font-weight:bold;margin-bottom:4px}
 #select-panel input[type=text]{width:100%;padding:6px 8px;background:var(--vscode-input-background,#3c3c3c);border:1px solid var(--vscode-input-border,#3c3c3c);color:var(--vscode-input-foreground,#ccc);border-radius:3px;font-size:12px;box-sizing:border-box}

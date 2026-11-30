@@ -150,7 +150,7 @@ var VMD_CPK_FACTOR_MAX=3;
 var vmdSurfFactor=1;
 var VMD_SURF_FACTOR_MIN=0.1;
 var VMD_SURF_FACTOR_MAX=3;
-// Which Surf patches the egg panel has hidden, keyed by the patch's segment
+// Which Surf patches the surface list has hidden, keyed by the patch's segment
 // index (the patch order of the script). Declared here, above the first
 // rebuildScene: a var further down would still be undefined there.
 var vmdHiddenSegments={};
@@ -3954,9 +3954,9 @@ function vmdSurfJobCommit(job){
     }
     vmdSurfAppliedFactor=job.factor;
     vmdSurfaceGroup.visible=!vmdSurfHidden&&vmdSurfaceMeshes.length>0;
-    // The egg panel mirrors the patches: rebuild its rows for the segment
-    // list, then put the panel's shown/hidden choices on the fresh meshes.
-    rebuildEggPanel();
+    // The surface list mirrors the patches: rebuild its rows for the segment
+    // list, then put the list's shown/hidden choices on the fresh meshes.
+    rebuildSurfacePanel();
     applyVmdSegmentVisibility();
     needsRender=true;
     // A drag may have stated a newer factor while the job ran. A patch whose
@@ -4025,10 +4025,10 @@ function vmdSurfCachesReady(segs){
 }
 
 // Resize the patches to the current factor from the cache, swapping each
-// mesh's geometry in place: the meshes, their materials, the egg panel and the
-// per-segment visibility all stay exactly as they are, and only the triangles
-// are new. When the cache cannot serve every patch the caller does the full
-// rebuild instead.
+// mesh's geometry in place: the meshes, their materials, the surface list and
+// the per-segment visibility all stay exactly as they are, and only the
+// triangles are new. When the cache cannot serve every patch the caller does
+// the full rebuild instead.
 function vmdSurfApplyFactorChange(segs){
     if(vmdSurfaceMeshes.length!==segs.length)return false;
     if(!vmdSurfCachesReady(segs))return false;
@@ -4063,11 +4063,16 @@ function hideVmdSurfaces(){
 }
 
 // ===== Egg list =====
+// (The panel, its row classes and this section keep the name from the
+// feature's first form; the list itself covers every Surf patch the script
+// draws.)
 // The toolchain writes an eggFile next to the structure ("U12F1 : 1,10-15" =
 // the egg named U12F1 wraps units 1 and 10..15) plus a unitfile with every
 // unit's atoms; the extension matches each Surf patch to its egg by atom set
-// and sends the names along with the payload. The panel lists the eggs and
-// toggles the patches; all of them are shown initially.
+// and sends the names along with the payload. A script without that metadata
+// still draws patches, so every patch is listed: an egg row shows the egg's
+// name and units, any other row shows the representation that draws it
+// ("Surf 3") and its atom count. All patches start shown.
 function escapeHtml(s){
     return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
@@ -4083,21 +4088,32 @@ function formatUnitList(units){
     }
     return parts.join(', ');
 }
-function eggSegments(){
+// Every Surf patch, in segment order (the order the script drew them). A
+// patch that selects no atom draws nothing and is not listed.
+function surfaceSegments(){
     var list=[];
     var segs=(VMD&&VMD.activeSegments)||[];
-    for(var i=0;i<segs.length;i++){if(segs[i]&&segs[i].egg)list.push({idx:i,seg:segs[i]})}
+    for(var i=0;i<segs.length;i++){
+        if(segs[i]&&segs[i].indices&&segs[i].indices.length>0)list.push({idx:i,seg:segs[i]});
+    }
     return list;
 }
-function eggShownCount(list){
+// The list is "Eggs" only when every patch is an egg the structure's eggFile
+// names (the toolchain's egg scripts); one plain patch makes it "Surfaces",
+// and the egg rows still show their names and units.
+function surfaceListName(list){
+    for(var i=0;i<list.length;i++){if(!list[i].seg.egg)return 'Surfaces'}
+    return 'Eggs';
+}
+function surfaceShownCount(list){
     var n=0;
     for(var i=0;i<list.length;i++){if(!vmdHiddenSegments[list[i].idx])n++}
     return n;
 }
-function eggAllHidden(list){
-    return list.length>0&&eggShownCount(list)===0;
+function surfaceAllHidden(list){
+    return list.length>0&&surfaceShownCount(list)===0;
 }
-// Apply the panel's choices to the built patches. Called after a rebuild (the
+// Apply the list's choices to the built patches. Called after a rebuild (the
 // meshes are new) and on every toggle.
 function applyVmdSegmentVisibility(){
     for(var i=0;i<vmdSurfaceMeshes.length;i++){
@@ -4106,13 +4122,18 @@ function applyVmdSegmentVisibility(){
     }
     needsRender=true;
 }
-function updateEggButton(){
+function updateSurfaceButton(){
     var btn=document.getElementById('egg-btn');
     if(!btn)return;
-    wireEggPanelButton();
-    btn.style.display=eggSegments().length>0?'inline-block':'none';
+    wireSurfaceButton();
+    var list=surfaceSegments();
+    btn.style.display=list.length>0?'inline-block':'none';
+    if(list.length===0)return;
+    var name=surfaceListName(list);
+    btn.textContent=name;
+    btn.title='Show or hide the '+(name==='Eggs'?'eggs':'surface patches');
 }
-function updateEggPanelState(list){
+function updateSurfacePanelState(list){
     var panel=document.getElementById('egg-panel');
     if(!panel)return;
     var rows=panel.querySelectorAll('.ep-row');
@@ -4124,18 +4145,18 @@ function updateEggPanelState(list){
         if(cb)cb.checked=!hidden;
     }
     var head=document.getElementById('egg-count');
-    if(head)head.textContent=eggShownCount(list)+'/'+list.length+' shown';
+    if(head)head.textContent=surfaceShownCount(list)+'/'+list.length+' shown';
     var toggleAll=document.getElementById('egg-toggle-all');
-    if(toggleAll)toggleAll.textContent=eggAllHidden(list)?'Show all':'Hide all';
+    if(toggleAll)toggleAll.textContent=surfaceAllHidden(list)?'Show all':'Hide all';
 }
-function rebuildEggPanel(){
+function rebuildSurfacePanel(){
     var panel=document.getElementById('egg-panel');
     var btn=document.getElementById('egg-btn');
     if(!panel||!btn)return;
-    var list=eggSegments();
-    updateEggButton();
+    var list=surfaceSegments();
+    updateSurfaceButton();
     if(list.length===0){
-        // The current molecule draws no eggs: no panel, no chip, choices
+        // The current molecule draws no patches: no panel, no chip, choices
         // forgotten.
         panel.classList.remove('show');
         var chip0=document.getElementById('egg-reopen');
@@ -4143,17 +4164,31 @@ function rebuildEggPanel(){
         vmdHiddenSegments={};
         return;
     }
-    var html='<div class="ep-head"><span>Eggs <span id="egg-count">'+eggShownCount(list)+'/'+list.length+' shown</span></span>'+
-             '<span class="ep-actions"><button id="egg-toggle-all">'+(eggAllHidden(list)?'Show all':'Hide all')+'</button><span id="egg-close" class="ep-close" title="Hide list">×</span></span></div>';
+    var name=surfaceListName(list);
+    var html='<div class="ep-head"><span>'+name+' <span id="egg-count">'+surfaceShownCount(list)+'/'+list.length+' shown</span></span>'+
+             '<span class="ep-actions"><button id="egg-toggle-all">'+(surfaceAllHidden(list)?'Show all':'Hide all')+'</button><span id="egg-close" class="ep-close" title="Hide list">×</span></span></div>';
     for(var i=0;i<list.length;i++){
-        var e=list[i].seg.egg;
+        var seg=list[i].seg;
+        var e=seg.egg;
         var hidden=!!vmdHiddenSegments[list[i].idx];
-        html+='<label class="ep-row'+(hidden?' ep-hidden':'')+'" data-seg="'+list[i].idx+'" title="'+escapeHtml(e.name)+'" style="border-left-color:'+list[i].seg.color+'">'+
+        // An egg row names the egg; any other row names the representation
+        // that drew the patch. The detail line states what the patch spans:
+        // the egg's units, or the number of atoms the selection holds.
+        var rowName=e?e.name:((seg.label&&String(seg.label).trim())||('Surface '+(i+1)));
+        var detail=e?('units '+formatUnitList(e.units)):((seg.indices.length)+' atom'+(seg.indices.length===1?'':'s'));
+        var tip=e?(e.name+(e.level?(' (level '+e.level+')'):'')+' — units '+formatUnitList(e.units)):(rowName+' — '+detail);
+        html+='<label class="ep-row'+(hidden?' ep-hidden':'')+'" data-seg="'+list[i].idx+'" title="'+escapeHtml(tip)+'" style="border-left-color:'+escapeHtml(seg.color||'#888')+'">'+
               '<input type="checkbox" data-seg="'+list[i].idx+'"'+(hidden?'':' checked')+'>'+
-              '<span class="ep-name">'+escapeHtml(e.name)+'</span>'+
-              '<span class="ep-units">units '+formatUnitList(e.units)+'</span></label>';
+              '<span class="ep-name">'+escapeHtml(rowName)+'</span>'+
+              '<span class="ep-units">'+escapeHtml(detail)+'</span></label>';
     }
     panel.innerHTML=html;
+    // The chip folding the list carries the same name as the panel.
+    var chip=document.getElementById('egg-reopen');
+    if(chip){
+        chip.textContent=name;
+        chip.title=name==='Eggs'?'Open the egg list':'Open the surface list';
+    }
     // A minimized list stays folded while the structure is rebuilt underneath
     // it; only an explicit open (the toolbar button or the chip) unfolds it.
     panel.classList.toggle('show',!panelMinState.egg);
@@ -4163,24 +4198,24 @@ function rebuildEggPanel(){
             var idx=this.getAttribute('data-seg');
             vmdHiddenSegments[idx]=!this.checked;
             applyVmdSegmentVisibility();
-            updateEggPanelState(list);
+            updateSurfacePanelState(list);
         });
     }
     var toggleAll=document.getElementById('egg-toggle-all');
     if(toggleAll){
         // 标签在点击处理器里也直接刷新一次, 不只依赖后面的对账函数。
         toggleAll.addEventListener('click',function(){
-            // 一键全部显示/全部隐藏: 有 egg 显示着就全部隐藏, 全隐藏时全部显示。
-            var hide=!eggAllHidden(list);
+            // 一键全部显示/全部隐藏: 有补丁显示着就全部隐藏, 全隐藏时全部显示。
+            var hide=!surfaceAllHidden(list);
             for(var i=0;i<list.length;i++)vmdHiddenSegments[list[i].idx]=hide;
             applyVmdSegmentVisibility();
             this.textContent=hide?'Show all':'Hide all';
-            updateEggPanelState(list);
+            updateSurfacePanelState(list);
         });
     }
     var close=document.getElementById('egg-close');
-    // The x folds the list into its chip; the chip (or the toolbar's Eggs
-    // button) unfolds it again.
+    // The x folds the list into its chip; the chip (or the toolbar's button)
+    // unfolds it again.
     if(close)close.addEventListener('click',function(){
         panelMinState.egg=true;
         panel.classList.remove('show');
@@ -4190,20 +4225,20 @@ function rebuildEggPanel(){
     syncPanelChips();
     layoutPanels();
 }
-function openEggPanel(){
+function openSurfacePanel(){
     panelMinState.egg=false;
-    rebuildEggPanel();
+    rebuildSurfacePanel();
     layoutPanels();
 }
-var eggBtnWired=false;
-function wireEggPanelButton(){
-    if(eggBtnWired)return;
+var surfaceBtnWired=false;
+function wireSurfaceButton(){
+    if(surfaceBtnWired)return;
     var btn=document.getElementById('egg-btn');
     if(!btn)return;
-    eggBtnWired=true;
+    surfaceBtnWired=true;
     // 工具栏按钮永远"打开"面板 (幂等): 关闭只由面板内的 × 负责, 这样任何
     // 时候都有地方可以再打开。重复点击只是刷新面板内容。
-    btn.addEventListener('click',function(){openEggPanel()});
+    btn.addEventListener('click',function(){openSurfacePanel()});
 }
 
 function rebuildScene(keepCenter){
@@ -11377,7 +11412,7 @@ function switchMolecule(idx){
         MD.atoms=vmdCopyRecords(m.frames[0].atoms);
         MD.bonds=vmdCopyRecords(m.frames[0].bonds||[]);
     }
-    // 新分子的新补丁列表: 面板选择全部复位 (初始时所有 egg 都显示)。
+    // 新分子的新补丁列表: 面板选择全部复位 (初始时所有补丁都显示)。
     vmdHiddenSegments={};
     vmdSurfCacheKey=null;
     vmdSurfCaches.length=0;
@@ -14729,9 +14764,10 @@ function getMoleculeScreenBox(){
 }
 // One place where a panel and its chip cannot both be visible. The × of a
 // panel sets its flag, the chip clears it, and the mode (or the data) decides
-// whether the pair applies at all. Rebuilt panels (Molecular Mechanics, eggs,
-// Diff, convergence, modes, route) refresh their own chip in the code that
-// builds them; the static panels call this helper after any state change.
+// whether the pair applies at all. Rebuilt panels (Molecular Mechanics, the
+// surface list, Diff, convergence, modes, route) refresh their own chip in the
+// code that builds them; the static panels call this helper after any state
+// change.
 function panelChip(id,on){
     var el=document.getElementById(id);
     if(el)el.classList.toggle('show',!!on);
@@ -14766,15 +14802,15 @@ function syncPanelChips(){
     var cp=document.getElementById('crystal-panel');
     if(cp)cp.style.display=(CRY&&!st.crystal)?'block':'none';
     panelChip('crystal-reopen',!!CRY&&st.crystal);
-    // The egg list only exists while the molecule draws patches: without rows
-    // there is neither a panel nor a chip to fold it into.
-    var eggs=eggSegments().length;
+    // The surface list only exists while the molecule draws patches: without
+    // rows there is neither a panel nor a chip to fold it into.
+    var surfaces=surfaceSegments().length;
     var ep=document.getElementById('egg-panel');
     if(ep){
-        if(!eggs)ep.classList.remove('show');
+        if(!surfaces)ep.classList.remove('show');
         else ep.classList.toggle('show',!st.egg);
     }
-    panelChip('egg-reopen',eggs>0&&st.egg);
+    panelChip('egg-reopen',surfaces>0&&st.egg);
     var inView=currentMode==='view';
     var vp=document.getElementById('view-panel');
     if(vp)vp.style.display=(inView&&!st.view)?'block':'none';
@@ -14834,7 +14870,7 @@ function syncPanelChips(){
     on('rotate-reopen',function(){panelRestore('rotate')});
     on('xrd-reopen',function(){xrdOpenPanel()});
     on('cav-reopen',function(){cavityOpenPanel()});
-    on('egg-reopen',function(){openEggPanel()});
+    on('egg-reopen',function(){openSurfacePanel()});
 })();
 /**
  * Place every visible panel without letting two of them (or a panel and a
@@ -14874,10 +14910,10 @@ function layoutPanels(){
         {id:'mol-info',pr:0,anc:'tl'},
         {id:'mm-panel',pr:1,anc:'tl'},
         {id:'crystal-panel',pr:1,anc:'tr'},
-        // The egg list shares the top-right corner with the supercell panel and
-        // the Diff reopen button shares the bottom-right with the View cards;
-        // both used to be absent from this list, so a panel laid out over them
-        // covered them instead of giving way.
+        // The surface list shares the top-right corner with the supercell
+        // panel and the Diff reopen button shares the bottom-right with the
+        // View cards; both used to be absent from this list, so a panel laid
+        // out over them covered them instead of giving way.
         {id:'egg-panel',pr:1,anc:'tr'},
         {id:'diff-panel',pr:2,anc:'br'},
         {id:'diff-reopen',pr:2,anc:'br',chip:true},

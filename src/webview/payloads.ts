@@ -97,6 +97,9 @@ export interface VmdSegmentPayload {
     color: string;
     indices: number[];
     probe: number;
+    /** The representation that draws the patch ("Surf 3"), the row name the
+     *  list falls back to when the patch matches no egg. */
+    label?: string;
     /** The egg this patch draws, when the structure sits next to an egg/unit file. */
     egg?: { name: string; units: number[]; level?: string };
 }
