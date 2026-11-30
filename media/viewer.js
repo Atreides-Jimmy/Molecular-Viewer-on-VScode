@@ -3098,137 +3098,517 @@ function sphereLayerClear(layer){
 // everything but the outermost.
 var VMD_SURF_CELL=0.45;
 var VMD_SURF_MAX_DIV=64;
+// The grid each quality level extracts a patch on: the cell the marching step
+// prefers and the most divisions one axis may take (a larger box stretches its
+// cell so the count stays bounded). Fine is the 0.45 A / 64-division grid every
+// patch was extracted on before the levels existed; a new surface opens on
+// Coarse so it appears at once, and the View card's selector redraws it on any
+// of the three.
+var VMD_SURF_GRIDS={
+    coarse:{cell:1.35,maxDiv:20},
+    normal:{cell:0.9,maxDiv:32},
+    fine:{cell:VMD_SURF_CELL,maxDiv:VMD_SURF_MAX_DIV}
+};
+var vmdSurfQuality='coarse';
 var VMD_SURF_OPACITY=0.38;
+// What a sample outside every sphere's band holds (see vmdSurfField): larger
+// than the cell diagonal, so it can only make the marching step skip a cell,
+// and finite, so an interpolation that ever met one would land on its inside
+// corner rather than turn into NaN.
+var VMD_SURF_FAR=1e30;
 // The six tetrahedra of a cube, all sharing the 0-7 diagonal.
 var VMD_TETRA=[[0,1,3,7],[0,3,2,7],[0,2,6,7],[0,6,4,7],[0,4,5,7],[0,5,1,7]];
 var VMD_CORNER_X=[0,1,0,1,0,1,0,1];
 var VMD_CORNER_Y=[0,0,1,1,0,0,1,1];
 var VMD_CORNER_Z=[0,0,0,0,1,1,1,1];
-var vmdSurfaceSignature='';
+// The factor the patches on screen were extracted at, and the slider's
+// probe-independent reading of the current structure (see vmdSurfCacheBuild).
+// Both describe the patch set that is on screen; the structure itself is
+// compared atom for atom by vmdSurfKeyMatches.
+var vmdSurfAppliedFactor=1;
+var vmdSurfCaches=[];
+var vmdSurfCacheKey=null;
+// The marching step's output buffer, sized from the patch it wrote last, so a
+// rebuild writes its triangles into one array and allocates nothing per cell.
+var vmdSurfEmitHint=1<<16;
 
-var VMD_TET_IDX=new Int32Array(4);
-var VMD_TET_IN=new Int32Array(4);
-var VMD_TET_OUT=new Int32Array(4);
-// Scratch state, so that extracting a patch allocates nothing per tetrahedron.
-function vmdEmitTet(pos,px,py,pz,v,a,b,c,d){
-    var t,i,ins=0,out=0;
-    VMD_TET_IDX[0]=a;VMD_TET_IDX[1]=b;VMD_TET_IDX[2]=c;VMD_TET_IDX[3]=d;
-    for(i=0;i<4;i++){t=VMD_TET_IDX[i];if(v[t]<0)VMD_TET_IN[ins++]=t;else VMD_TET_OUT[out++]=t}
-    if(ins===0||ins===4)return;
-    var p,q,r;
-    if(ins===1){
-        var i0=VMD_TET_IN[0];
-        p=VMD_TET_OUT[0];q=VMD_TET_OUT[1];r=VMD_TET_OUT[2];
-        var t0=v[i0]/(v[i0]-v[p]),t1=v[i0]/(v[i0]-v[q]),t2=v[i0]/(v[i0]-v[r]);
-        pos.push(px[i0]+(px[p]-px[i0])*t0,py[i0]+(py[p]-py[i0])*t0,pz[i0]+(pz[p]-pz[i0])*t0,
-                 px[i0]+(px[q]-px[i0])*t1,py[i0]+(py[q]-py[i0])*t1,pz[i0]+(pz[q]-pz[i0])*t1,
-                 px[i0]+(px[r]-px[i0])*t2,py[i0]+(py[r]-py[i0])*t2,pz[i0]+(pz[r]-pz[i0])*t2);
-    }else if(ins===3){
-        p=VMD_TET_IN[0];q=VMD_TET_IN[1];r=VMD_TET_IN[2];
-        var o0=VMD_TET_OUT[0];
-        var u0=v[p]/(v[p]-v[o0]),u1=v[q]/(v[q]-v[o0]),u2=v[r]/(v[r]-v[o0]);
-        pos.push(px[p]+(px[o0]-px[p])*u0,py[p]+(py[o0]-py[p])*u0,pz[p]+(pz[o0]-pz[p])*u0,
-                 px[q]+(px[o0]-px[q])*u1,py[q]+(py[o0]-py[q])*u1,pz[q]+(pz[o0]-pz[q])*u1,
-                 px[r]+(px[o0]-px[r])*u2,py[r]+(py[o0]-py[r])*u2,pz[r]+(pz[o0]-pz[r])*u2);
-    }else{
-        var i1=VMD_TET_IN[0],i2=VMD_TET_IN[1],o1=VMD_TET_OUT[0],o2=VMD_TET_OUT[1];
-        var c0=v[i1]/(v[i1]-v[o1]),c1=v[i1]/(v[i1]-v[o2]);
-        var c2=v[i2]/(v[i2]-v[o2]),c3=v[i2]/(v[i2]-v[o1]);
-        var ax=px[i1]+(px[o1]-px[i1])*c0,ay=py[i1]+(py[o1]-py[i1])*c0,az=pz[i1]+(pz[o1]-pz[i1])*c0;
-        var bx=px[i1]+(px[o2]-px[i1])*c1,by=py[i1]+(py[o2]-py[i1])*c1,bz=pz[i1]+(pz[o2]-pz[i1])*c1;
-        var gx=px[i2]+(px[o2]-px[i2])*c2,gy=py[i2]+(py[o2]-py[i2])*c2,gz=pz[i2]+(pz[o2]-pz[i2])*c2;
-        var hx=px[i2]+(px[o1]-px[i2])*c3,hy=py[i2]+(py[o1]-py[i2])*c3,hz=pz[i2]+(pz[o1]-pz[i2])*c3;
-        pos.push(ax,ay,az,bx,by,bz,gx,gy,gz);
-        pos.push(ax,ay,az,gx,gy,gz,hx,hy,hz);
+// The triangle a tetrahedron contributes depends only on which of its four
+// corners are inside (v < 0): one inside corner cuts one triangle on the three
+// edges leaving it, three cut the mirror image, and two cut a quad split into
+// two triangles. Reading that shape from a table keyed by the sign mask keeps
+// the per-tetrahedron work to a few array reads.
+//   code = ins<<9 | in0<<6 | in1<<4 | in2<<2 | out0 | out1<<2 | out2<<4
+// where the slot fields hold the corner positions (0..3) in the order the
+// corners were visited; the fields of the unused branches are simply never
+// read, which is why the in and out slots can share bits 0..7.
+var VMD_EMIT_LUT=new Int32Array(16);
+(function(){
+    for(var mask=0;mask<16;mask++){
+        var ins=0,i,sh;
+        for(i=0;i<4;i++)if(mask&(1<<i))ins++;
+        if(ins===0||ins===4)continue;
+        var code=ins<<9;
+        sh=0;
+        for(i=0;i<4;i++)if(mask&(1<<i)){code|=i<<(6-sh*2);sh++}
+        sh=0;
+        for(i=0;i<4;i++)if(!(mask&(1<<i))){code|=i<<(sh*2);sh++}
+        VMD_EMIT_LUT[mask]=code;
     }
+})();
+// The crossing vertices of one tetrahedron, appended straight to the typed
+// output buffer: the same per-vertex expressions, in the same order, the
+// former per-vertex push emitted (the inside corner first with one inside
+// corner, the inside corners first with three, and the quad's two triangles
+// with two), so the float values are the ones the surface always had.
+function vmdSurfEmit(buf,at,px,py,pz,v,a,b,c,d){
+    var mask=(v[a]<0?1:0)|(v[b]<0?2:0)|(v[c]<0?4:0)|(v[d]<0?8:0);
+    var code=VMD_EMIT_LUT[mask];
+    if(code===0)return at;
+    var ins=code>>9;
+    var s0=code&3,s1=(code>>2)&3,s2=(code>>4)&3,s3=(code>>6)&3;
+    var i0=s3===0?a:s3===1?b:s3===2?c:d;
+    if(ins===1){
+        var p=s0===0?a:s0===1?b:s0===2?c:d;
+        var q=s1===0?a:s1===1?b:s1===2?c:d;
+        var r=s2===0?a:s2===1?b:s2===2?c:d;
+        var t0=v[i0]/(v[i0]-v[p]),t1=v[i0]/(v[i0]-v[q]),t2=v[i0]/(v[i0]-v[r]);
+        buf[at++]=px[i0]+(px[p]-px[i0])*t0;buf[at++]=py[i0]+(py[p]-py[i0])*t0;buf[at++]=pz[i0]+(pz[p]-pz[i0])*t0;
+        buf[at++]=px[i0]+(px[q]-px[i0])*t1;buf[at++]=py[i0]+(py[q]-py[i0])*t1;buf[at++]=pz[i0]+(pz[q]-pz[i0])*t1;
+        buf[at++]=px[i0]+(px[r]-px[i0])*t2;buf[at++]=py[i0]+(py[r]-py[i0])*t2;buf[at++]=pz[i0]+(pz[r]-pz[i0])*t2;
+    }else if(ins===3){
+        var i1=s2===0?a:s2===1?b:s2===2?c:d;
+        var i2=s1===0?a:s1===1?b:s1===2?c:d;
+        var o0=s0===0?a:s0===1?b:s0===2?c:d;
+        var u0=v[i0]/(v[i0]-v[o0]),u1=v[i1]/(v[i1]-v[o0]),u2=v[i2]/(v[i2]-v[o0]);
+        buf[at++]=px[i0]+(px[o0]-px[i0])*u0;buf[at++]=py[i0]+(py[o0]-py[i0])*u0;buf[at++]=pz[i0]+(pz[o0]-pz[i0])*u0;
+        buf[at++]=px[i1]+(px[o0]-px[i1])*u1;buf[at++]=py[i1]+(py[o0]-py[i1])*u1;buf[at++]=pz[i1]+(pz[o0]-pz[i1])*u1;
+        buf[at++]=px[i2]+(px[o0]-px[i2])*u2;buf[at++]=py[i2]+(py[o0]-py[i2])*u2;buf[at++]=pz[i2]+(pz[o0]-pz[i2])*u2;
+    }else{
+        var j1=s2===0?a:s2===1?b:s2===2?c:d;
+        var o1=s0===0?a:s0===1?b:s0===2?c:d;
+        var o2=s1===0?a:s1===1?b:s1===2?c:d;
+        var c0=v[i0]/(v[i0]-v[o1]),c1=v[i0]/(v[i0]-v[o2]);
+        var c2=v[j1]/(v[j1]-v[o2]),c3=v[j1]/(v[j1]-v[o1]);
+        var ax=px[i0]+(px[o1]-px[i0])*c0,ay=py[i0]+(py[o1]-py[i0])*c0,az=pz[i0]+(pz[o1]-pz[i0])*c0;
+        var bx=px[i0]+(px[o2]-px[i0])*c1,by=py[i0]+(py[o2]-py[i0])*c1,bz=pz[i0]+(pz[o2]-pz[i0])*c1;
+        var gx=px[j1]+(px[o2]-px[j1])*c2,gy=py[j1]+(py[o2]-py[j1])*c2,gz=pz[j1]+(pz[o2]-pz[j1])*c2;
+        var hx=px[j1]+(px[o1]-px[j1])*c3,hy=py[j1]+(py[o1]-py[j1])*c3,hz=pz[j1]+(pz[o1]-pz[j1])*c3;
+        buf[at++]=ax;buf[at++]=ay;buf[at++]=az;buf[at++]=bx;buf[at++]=by;buf[at++]=bz;buf[at++]=gx;buf[at++]=gy;buf[at++]=gz;
+        buf[at++]=ax;buf[at++]=ay;buf[at++]=az;buf[at++]=gx;buf[at++]=gy;buf[at++]=gz;buf[at++]=hx;buf[at++]=hy;buf[at++]=hz;
+    }
+    return at;
 }
 
-function buildVmdSurfaceGeometry(indices,probe){
-    var i,k,a;
-    var cx=[],cy=[],cz=[],cr=[];
-    var minx=Infinity,miny=Infinity,minz=Infinity,maxx=-Infinity,maxy=-Infinity,maxz=-Infinity;
-    for(i=0;i<indices.length;i++){
-        a=MD.atoms[indices[i]];
-        if(!a)continue;
-        var r=(typeof a.vdw==='number'?a.vdw:1.5)+probe;
-        if(!(r>0))continue;
-        cx.push(a.x);cy.push(a.y);cz.push(a.z);cr.push(r);
-        if(a.x-r<minx)minx=a.x-r;
-        if(a.x+r>maxx)maxx=a.x+r;
-        if(a.y-r<miny)miny=a.y-r;
-        if(a.y+r>maxy)maxy=a.y+r;
-        if(a.z-r<minz)minz=a.z-r;
-        if(a.z+r>maxz)maxz=a.z+r;
+// The sample grid of a patch: f(p) = min_i(|p - c_i| - r_i) with r_i the atom's
+// van der Waals radius plus the probe.
+//
+// Only the samples the surface or the skipping test can read matter, and they
+// lie inside a band around the spheres, so every sample starts at VMD_SURF_FAR
+// and each sphere writes just its own band, taking the minimum where bands
+// overlap. A sample that stays far is farther than the cell diagonal from every
+// sphere - the very threshold the marching step uses to skip a cell - so it can
+// never decide anything. A cell with a negative corner lies inside
+// (r + the cell diagonal) of the sphere that made the corner negative, the
+// whole cell does, so every corner the mesh interpolates on has a real minimum
+// here. This keeps the exact field wherever it was read, at atoms x samples
+// fewer distance tests.
+function vmdSurfFieldSplatInit(cx,cy,cz,cr,nx,ny,nz,cell,minx,miny,minz){
+    var field=new Float32Array(nx*ny*nz);
+    field.fill(VMD_SURF_FAR);
+    return {cx:cx,cy:cy,cz:cz,cr:cr,nx:nx,ny:ny,nz:nz,cell:cell,
+            minx:minx,miny:miny,minz:minz,band:cell*1.7320508,field:field,k:0};
+}
+// One sphere's band: the whole body of the former per-sphere loop, so the
+// asynchronous build slices the same code the synchronous one runs.
+function vmdSurfFieldSplatStep(st){
+    var k=st.k;
+    if(k>=st.cx.length)return false;
+    st.k=k+1;
+    var cx=st.cx,cy=st.cy,cz=st.cz,cr=st.cr,field=st.field;
+    var nx=st.nx,ny=st.ny,nz=st.nz,cell=st.cell,minx=st.minx,miny=st.miny,minz=st.minz;
+    var reach=cr[k]+st.band;
+    // The epsilon keeps a sample exactly on the band edge inside the loop.
+    var ix0=Math.max(0,Math.floor((cx[k]-reach-minx)/cell-1e-9));
+    var ix1=Math.min(nx-1,Math.ceil((cx[k]+reach-minx)/cell+1e-9));
+    var iy0=Math.max(0,Math.floor((cy[k]-reach-miny)/cell-1e-9));
+    var iy1=Math.min(ny-1,Math.ceil((cy[k]+reach-miny)/cell+1e-9));
+    var iz0=Math.max(0,Math.floor((cz[k]-reach-minz)/cell-1e-9));
+    var iz1=Math.min(nz-1,Math.ceil((cz[k]+reach-minz)/cell+1e-9));
+    for(var gz=iz0;gz<=iz1;gz++){
+        var dz=minz+gz*cell-cz[k];
+        var dz2=dz*dz;
+        for(var gy=iy0;gy<=iy1;gy++){
+            var dy=miny+gy*cell-cy[k];
+            var row=(gz*ny+gy)*nx;
+            for(var gx=ix0;gx<=ix1;gx++){
+                var dx=minx+gx*cell-cx[k];
+                var d=Math.sqrt(dx*dx+dy*dy+dz2)-cr[k];
+                // A sample of exactly zero would be classified as "outside",
+                // and a crossing towards it would land exactly on the grid
+                // corner: every crossing of that tetrahedron would collapse
+                // onto the same point and produce zero-area triangles.
+                // Nudging it keeps every crossing strictly inside its edge —
+                // the surface moves by far less than the grid spacing, and
+                // the mesh stays closed.
+                if(d===0)d=1e-9;
+                if(d<field[row+gx])field[row+gx]=d;
+            }
+        }
     }
-    var count=cx.length;
-    if(count===0)return null;
+    return true;
+}
+function vmdSurfField(cx,cy,cz,cr,nx,ny,nz,cell,minx,miny,minz){
+    var st=vmdSurfFieldSplatInit(cx,cy,cz,cr,nx,ny,nz,cell,minx,miny,minz);
+    while(vmdSurfFieldSplatStep(st));
+    return st.field;
+}
+
+// The patch's triangles: every grid cell is split into six tetrahedra, and each
+// tetrahedron whose corners change sign contributes the crossing triangle.
+// (ox,oy,oz) is where the grid's first index sits in cells: the slider's cache
+// straddles the script-probe grid, and sample (kx,ky,kz) then lies at
+// min + (k - o)*cell, the very coordinate the unshifted grid gives it.
+//   The walk is held in a state one z-slice at a time (vmdSurfMarchState /
+// vmdSurfMarchSlice): the synchronous extraction runs every slice, and the
+// asynchronous build job runs a few between frames, both through the same
+// per-slice code, so a sliced march is the whole march bit for bit.
+function vmdSurfMarchState(field,nx,ny,nz,cell,minx,miny,minz,ox,oy,oz,margin){
+    // The field changes by at most the cell diagonal across a cell, so a cell
+    // whose smallest corner value exceeds that cannot hold any part of the
+    // surface, and a cell whose largest value stays below its negative lies
+    // wholly inside it; both are skipped.
+    // A cache march may state how many cells beyond the original grid the probe
+    // can have grown the surface into; the rest of the padded lattice cannot
+    // hold a sign change and is not walked (on the plain grid the margin is 0
+    // and this is the whole grid).
+    var kx0=ox-margin,ky0=oy-margin,kz0=oz-margin;
+    var kx1=ox+nx-1+margin,ky1=oy+ny-1+margin,kz1=oz+nz-1+margin;
+    if(kx0<0)kx0=0;
+    if(ky0<0)ky0=0;
+    if(kz0<0)kz0=0;
+    if(kx1>nx-1)kx1=nx-1;
+    if(ky1>ny-1)ky1=ny-1;
+    if(kz1>nz-1)kz1=nz-1;
+    return {field:field,nx:nx,ny:ny,nz:nz,cell:cell,minx:minx,miny:miny,minz:minz,
+            ox:ox,oy:oy,oz:oz,cellDiag:cell*1.7320508,strideY:nx,strideZ:nx*ny,
+            kx0:kx0,kx1:kx1,ky0:ky0,ky1:ky1,kz0:kz0,kz1:kz1,kz:kz0,
+            buf:new Float32Array(vmdSurfEmitHint),at:0,
+            v:new Array(8),px:new Array(8),py:new Array(8),pz:new Array(8)};
+}
+function vmdSurfMarchSlice(st){
+    var kz=st.kz;
+    if(kz>=st.kz1)return false;
+    st.kz=kz+1;
+    var field=st.field,nx=st.nx,ny=st.ny;
+    var strideY=st.strideY,strideZ=st.strideZ;
+    var kx0=st.kx0,kx1=st.kx1,ky0=st.ky0,ky1=st.ky1,cell=st.cell;
+    var ox=st.ox,oy=st.oy,oz=st.oz,minx=st.minx,miny=st.miny,minz=st.minz;
+    var cellDiag=st.cellDiag;
+    var buf=st.buf,at=st.at;
+    var v=st.v,px=st.px,py=st.py,pz=st.pz;
+    var z0=minz+(kz-oz)*cell,z1=z0+cell;
+    for(var ky=ky0;ky<ky1;ky++){
+        var y0=miny+(ky-oy)*cell,y1=y0+cell;
+        var base=(kz*ny+ky)*nx;
+        for(var kx=kx0;kx<kx1;kx++){
+            var o=base+kx;
+            var v0=field[o],v1=field[o+1],v2=field[o+strideY],v3=field[o+strideY+1];
+            var v4=field[o+strideZ],v5=field[o+strideZ+1],v6=field[o+strideZ+strideY],v7=field[o+strideZ+strideY+1];
+            var nearest=v0;
+            if(v1<nearest)nearest=v1;
+            if(v2<nearest)nearest=v2;
+            if(v3<nearest)nearest=v3;
+            if(v4<nearest)nearest=v4;
+            if(v5<nearest)nearest=v5;
+            if(v6<nearest)nearest=v6;
+            if(v7<nearest)nearest=v7;
+            if(nearest>cellDiag)continue;
+            var farthest=v0;
+            if(v1>farthest)farthest=v1;
+            if(v2>farthest)farthest=v2;
+            if(v3>farthest)farthest=v3;
+            if(v4>farthest)farthest=v4;
+            if(v5>farthest)farthest=v5;
+            if(v6>farthest)farthest=v6;
+            if(v7>farthest)farthest=v7;
+            if(farthest<-cellDiag)continue;
+            v[0]=v0;v[1]=v1;v[2]=v2;v[3]=v3;v[4]=v4;v[5]=v5;v[6]=v6;v[7]=v7;
+            var x0=minx+(kx-ox)*cell,x1=x0+cell;
+            px[0]=x0;px[1]=x1;px[2]=x0;px[3]=x1;px[4]=x0;px[5]=x1;px[6]=x0;px[7]=x1;
+            py[0]=y0;py[1]=y0;py[2]=y1;py[3]=y1;py[4]=y0;py[5]=y0;py[6]=y1;py[7]=y1;
+            pz[0]=z0;pz[1]=z0;pz[2]=z0;pz[3]=z0;pz[4]=z1;pz[5]=z1;pz[6]=z1;pz[7]=z1;
+            // Six tetrahedra, two triangles at most each: 108 floats.
+            if(at+108>buf.length){var grown=new Float32Array(buf.length*2);grown.set(buf);buf=grown}
+            at=vmdSurfEmit(buf,at,px,py,pz,v,0,1,3,7);
+            at=vmdSurfEmit(buf,at,px,py,pz,v,0,3,2,7);
+            at=vmdSurfEmit(buf,at,px,py,pz,v,0,2,6,7);
+            at=vmdSurfEmit(buf,at,px,py,pz,v,0,6,4,7);
+            at=vmdSurfEmit(buf,at,px,py,pz,v,0,4,5,7);
+            at=vmdSurfEmit(buf,at,px,py,pz,v,0,5,1,7);
+        }
+    }
+    st.buf=buf;
+    st.at=at;
+    return st.kz<st.kz1;
+}
+function vmdSurfMarch(field,nx,ny,nz,cell,minx,miny,minz,ox,oy,oz,margin){
+    var st=vmdSurfMarchState(field,nx,ny,nz,cell,minx,miny,minz,ox,oy,oz,margin);
+    while(vmdSurfMarchSlice(st));
+    vmdSurfEmitHint=Math.max(1<<16,st.at+(st.at>>2));
+    return st.buf.subarray(0,st.at);
+}
+
+// The spheres a patch is extracted over, and the grid they are sampled on at
+// the stated quality (Fine when none is: every caller that predates the
+// levels, the tests included, keeps the script's own grid). The box is the
+// union of the spheres; the cell is the level's, stretched only when the box
+// would need more divisions than the level allows.
+function vmdSurfGridOf(cx,cy,cz,vw,probe,quality){
+    var n=cx.length;
+    if(n===0)return null;
+    var cr=new Array(n);
+    var minx=Infinity,miny=Infinity,minz=Infinity,maxx=-Infinity,maxy=-Infinity,maxz=-Infinity;
+    for(var i=0;i<n;i++){
+        var r=vw[i]+probe;
+        cr[i]=r;
+        var x=cx[i],y=cy[i],z=cz[i];
+        if(x-r<minx)minx=x-r;
+        if(x+r>maxx)maxx=x+r;
+        if(y-r<miny)miny=y-r;
+        if(y+r>maxy)maxy=y+r;
+        if(z-r<minz)minz=z-r;
+        if(z+r>maxz)maxz=z+r;
+    }
     var spanX=maxx-minx,spanY=maxy-miny,spanZ=maxz-minz;
     var span=Math.max(spanX,spanY,spanZ);
     if(!(span>0))return null;
-    var cell=VMD_SURF_CELL;
+    var q=VMD_SURF_GRIDS[quality]||VMD_SURF_GRIDS.fine;
+    var cell=q.cell;
     var div=Math.ceil(span/cell);
-    if(div>VMD_SURF_MAX_DIV){div=VMD_SURF_MAX_DIV;cell=span/div}
-    var nx=Math.max(2,Math.ceil(spanX/cell)+1);
-    var ny=Math.max(2,Math.ceil(spanY/cell)+1);
-    var nz=Math.max(2,Math.ceil(spanZ/cell)+1);
-    var field=new Float32Array(nx*ny*nz);
-    for(var kz=0;kz<nz;kz++){
-        var z=minz+kz*cell;
-        for(var ky=0;ky<ny;ky++){
-            var y=miny+ky*cell;
-            var row=(kz*ny+ky)*nx;
-            for(var kx=0;kx<nx;kx++){
-                var x=minx+kx*cell;
-                var best=Infinity;
-                for(k=0;k<count;k++){
-                    var dx=x-cx[k],dy=y-cy[k],dz=z-cz[k];
-                    var d=Math.sqrt(dx*dx+dy*dy+dz*dz)-cr[k];
-                    if(d<best)best=d;
-                }
-                // A sample of exactly zero would be classified as "outside", and
-                // a crossing towards it would land exactly on the grid corner:
-                // every crossing of that tetrahedron would collapse onto the
-                // same point and produce zero-area triangles. Nudging it keeps
-                // every crossing strictly inside its edge — the surface moves by
-                // far less than the grid spacing, and the mesh stays closed.
-                if(best===0)best=1e-9;
-                field[row+kx]=best;
-            }
-        }
+    if(div>q.maxDiv){div=q.maxDiv;cell=span/div}
+    return {cx:cx,cy:cy,cz:cz,vw:vw,cr:cr,cell:cell,
+            nx:Math.max(2,Math.ceil(spanX/cell)+1),
+            ny:Math.max(2,Math.ceil(spanY/cell)+1),
+            nz:Math.max(2,Math.ceil(spanZ/cell)+1),
+            minx:minx,miny:miny,minz:minz};
+}
+function vmdSurfSpheres(indices,probe,quality){
+    var i,a;
+    var cx=[],cy=[],cz=[],vw=[];
+    for(i=0;i<indices.length;i++){
+        a=MD.atoms[indices[i]];
+        if(!a)continue;
+        var v=typeof a.vdw==='number'?a.vdw:1.5;
+        if(!(v+probe>0))continue;
+        cx.push(a.x);cy.push(a.y);cz.push(a.z);vw.push(v);
     }
-    var pos=[];
-    var v=new Array(8),px=new Array(8),py=new Array(8),pz=new Array(8);
-    // The field changes by at most the cell diagonal across a cell, so a cell
-    // whose smallest corner value exceeds that cannot hold any part of the
-    // surface and is skipped.
-    var cellDiag=cell*1.7320508;
-    for(kz=0;kz<nz-1;kz++){
-        for(ky=0;ky<ny-1;ky++){
-            for(kx=0;kx<nx-1;kx++){
-                var base=(kz*ny+ky)*nx+kx;
-                var vx0=minx+kx*cell,vy0=miny+ky*cell,vz0=minz+kz*cell;
-                var nearest=Infinity;
-                for(k=0;k<8;k++){
-                    px[k]=vx0+VMD_CORNER_X[k]*cell;
-                    py[k]=vy0+VMD_CORNER_Y[k]*cell;
-                    pz[k]=vz0+VMD_CORNER_Z[k]*cell;
-                    var gx=kx+VMD_CORNER_X[k],gy=ky+VMD_CORNER_Y[k],gz=kz+VMD_CORNER_Z[k];
-                    v[k]=field[(gz*ny+gy)*nx+gx];
-                    if(v[k]<nearest)nearest=v[k];
-                }
-                if(nearest>cellDiag)continue;
-                for(k=0;k<6;k++){
-                    var q=VMD_TETRA[k];
-                    vmdEmitTet(pos,px,py,pz,v,q[0],q[1],q[2],q[3]);
-                }
-            }
-        }
+    return vmdSurfGridOf(cx,cy,cz,vw,probe,quality);
+}
+// The same grid from a structure snapshot (the build job works from the key,
+// never from the live atoms: an edit that lands mid-job then cannot mix old and
+// new coordinates). The key's numbers are the atoms' own, copied field for
+// field, so this grid is the live one to the bit.
+function vmdSurfSpheresFromKey(ks,probe,quality){
+    var i,n=ks.vdw.length;
+    var cx=[],cy=[],cz=[],vw=[];
+    for(i=0;i<n;i++){
+        var v=ks.vdw[i];
+        if(!(v+probe>0))continue;
+        cx.push(ks.xyz[i*3]);cy.push(ks.xyz[i*3+1]);cz.push(ks.xyz[i*3+2]);vw.push(v);
     }
-    if(pos.length===0)return null;
+    return vmdSurfGridOf(cx,cy,cz,vw,probe,quality);
+}
+
+// The geometry a patch's positions add up to: the same per-vertex normals
+// Three's computeVertexNormals produces for that triangle list (the face
+// normal, then a unit divide that leaves a zero-length normal zero), written
+// straight into typed attributes so neither the positions nor the normals are
+// copied or converted on the way in. The two normal passes are ranged so the
+// asynchronous job can slice them; every element's arithmetic is unchanged.
+function vmdSurfNormalsFaces(pos,norm,from,to){
+    for(var i=from;i<to;i+=9){
+        var ax=pos[i],ay=pos[i+1],az=pos[i+2];
+        var bx=pos[i+3],by=pos[i+4],bz=pos[i+5];
+        var cx=pos[i+6],cy=pos[i+7],cz=pos[i+8];
+        var cbx=cx-bx,cby=cy-by,cbz=cz-bz;
+        var abx=ax-bx,aby=ay-by,abz=az-bz;
+        var nx=cby*abz-cbz*aby,ny=cbz*abx-cbx*abz,nz=cbx*aby-cby*abx;
+        norm[i]=nx;norm[i+1]=ny;norm[i+2]=nz;
+        norm[i+3]=nx;norm[i+4]=ny;norm[i+5]=nz;
+        norm[i+6]=nx;norm[i+7]=ny;norm[i+8]=nz;
+    }
+}
+function vmdSurfNormalsUnit(norm,from,to){
+    for(var q=from;q<to;q+=3){
+        var x=norm[q],y=norm[q+1],z=norm[q+2];
+        var l=Math.sqrt(x*x+y*y+z*z)||1;
+        norm[q]=x/l;norm[q+1]=y/l;norm[q+2]=z/l;
+    }
+}
+function vmdSurfGeometry(pos){
+    if(!pos||pos.length===0)return null;
+    var len=pos.length;
+    var norm=new Float32Array(len);
+    vmdSurfNormalsFaces(pos,norm,0,len);
+    vmdSurfNormalsUnit(norm,0,len);
     var geo=new THREE.BufferGeometry();
-    geo.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
-    geo.computeVertexNormals();
+    geo.setAttribute('position',new THREE.BufferAttribute(pos,3));
+    geo.setAttribute('normal',new THREE.BufferAttribute(norm,3));
     return geo;
+}
+
+// Move positions into the frame of the group the atoms are centred in. A
+// translation leaves the normal matrix at the identity, so this is what
+// BufferGeometry.translate(-cx,-cy,-cz) does - the centre subtracted from every
+// position, every normal renormalised. It is applied to a fresh geometry once,
+// so the lattices the marching step and the cache share stay in absolute
+// coordinates. The three passes are ranged for the asynchronous job; the
+// synchronous entry below passes the page's own centre and every element.
+function vmdSurfCenterPositions(pos,cx,cy,cz,from,to){
+    for(var i=from;i<to;i+=3){pos[i]-=cx;pos[i+1]-=cy;pos[i+2]-=cz}
+}
+function vmdSurfCenterNormals(norm,from,to){
+    for(var i=from;i<to;i+=3){
+        var x=norm[i],y=norm[i+1],z=norm[i+2];
+        var l=Math.sqrt(x*x+y*y+z*z)||1;
+        norm[i]=x/l;norm[i+1]=y/l;norm[i+2]=z/l;
+    }
+}
+function vmdSurfCenterGeometry(geo){
+    var pos=geo.attributes.position.array;
+    var nor=geo.attributes.normal.array;
+    vmdSurfCenterPositions(pos,CX,CY,CZ,0,pos.length);
+    vmdSurfCenterNormals(nor,0,nor.length);
+}
+
+// The patch extracted in one pass at one probe: the banded field scan over the
+// script-probe grid, then the marching step.
+function buildVmdSurfaceGeometry(indices,probe){
+    var sp=vmdSurfSpheres(indices,probe);
+    if(!sp)return null;
+    var field=vmdSurfField(sp.cx,sp.cy,sp.cz,sp.cr,sp.nx,sp.ny,sp.nz,sp.cell,sp.minx,sp.miny,sp.minz);
+    var pos=vmdSurfMarch(field,sp.nx,sp.ny,sp.nz,sp.cell,sp.minx,sp.miny,sp.minz,0,0,0,0);
+    return vmdSurfGeometry(pos);
+}
+
+// The probe-independent part of the extraction, kept for the Surf slider: the
+// surface is the isosurface of f(p) = min_i(|p - c_i| - (vw_i + probe)), and
+// the probe only shifts that field by a constant, so which atom wins a sample
+// and the exact distance to it do not depend on the probe. The cache stores,
+// for every sample of a lattice anchored at the script's own probe, the
+// winning atom and its double-precision distance; the field at any probe the
+// slider can state is then one subtraction per sample, and the triangles are
+// cut from it exactly as a full extraction cuts them.
+//   The lattice is the script-probe grid grown by the cells a probe of
+// VMD_SURF_FACTOR_MAX * probe0 needs around it. On the script-probe samples
+// the two grids coincide to the bit, so x1 reproduces the extraction above
+// sample for sample, and the cell never gets coarser than that grid's, so a
+// resized patch is never of lesser quality than a rebuild at that factor.
+var VMD_SURF_CACHE_MAX_SAMPLES=2500000;
+function vmdSurfCacheSplatInit(sp,probe0){
+    var cell=sp.cell;
+    var pMax=probe0*VMD_SURF_FACTOR_MAX;
+    var ext=pMax>probe0?Math.ceil((pMax-probe0)/cell):0;
+    var nx=sp.nx+2*ext,ny=sp.ny+2*ext,nz=sp.nz+2*ext;
+    var n=nx*ny*nz;
+    // Beyond this size the cache would hold tens of megabytes for a patch the
+    // plain rebuild extracts quickly enough; the slider then rebuilds the old
+    // way instead.
+    if(n>VMD_SURF_CACHE_MAX_SAMPLES)return null;
+    var g=new Float64Array(n);g.fill(VMD_SURF_FAR);
+    var sq=new Float64Array(n);
+    var win=new Int32Array(n);win.fill(-1);
+    return {nx:nx,ny:ny,nz:nz,cell:cell,ext:ext,probe0:probe0,pMax:pMax,
+            minx:sp.minx,miny:sp.miny,minz:sp.minz,vw:sp.vw,sp:sp,
+            g:g,sq:sq,win:win,n:n,k:0,band:cell*1.7320508};
+}
+// One sphere's band of the cache splat (the body of the former per-sphere
+// loop), so the build job can slice it.
+function vmdSurfCacheSplatStep(c){
+    var sp=c.sp,k=c.k;
+    if(k>=sp.cx.length)return false;
+    c.k=k+1;
+    var cx=sp.cx,cy=sp.cy,cz=sp.cz;
+    var nx=c.nx,ny=c.ny,nz=c.nz,cell=c.cell,ext=c.ext;
+    var minx=c.minx,miny=c.miny,minz=c.minz;
+    var g=c.g,sq=c.sq,win=c.win;
+    // A sample farther than the cell diagonal from every sphere at the
+    // largest probe can never decide anything at any probe (the surface
+    // only moves inwards as the probe shrinks), so each atom writes its
+    // band only. The epsilon keeps a sample exactly on the band edge in.
+    var reach=c.vw[k]+c.pMax+c.band;
+    var ix0=Math.max(0,Math.floor(ext+(cx[k]-reach-minx)/cell-1e-9));
+    var ix1=Math.min(nx-1,Math.ceil(ext+(cx[k]+reach-minx)/cell+1e-9));
+    var iy0=Math.max(0,Math.floor(ext+(cy[k]-reach-miny)/cell-1e-9));
+    var iy1=Math.min(ny-1,Math.ceil(ext+(cy[k]+reach-miny)/cell+1e-9));
+    var iz0=Math.max(0,Math.floor(ext+(cz[k]-reach-minz)/cell-1e-9));
+    var iz1=Math.min(nz-1,Math.ceil(ext+(cz[k]+reach-minz)/cell+1e-9));
+    var vwk=c.vw[k];
+    for(var gz=iz0;gz<=iz1;gz++){
+        var dz=minz+(gz-ext)*cell-cz[k];
+        var dz2=dz*dz;
+        for(var gy=iy0;gy<=iy1;gy++){
+            var dy=miny+(gy-ext)*cell-cy[k];
+            var row=(gz*ny+gy)*nx;
+            for(var gx=ix0;gx<=ix1;gx++){
+                var dx=minx+(gx-ext)*cell-cx[k];
+                var dist=Math.sqrt(dx*dx+dy*dy+dz2);
+                var gv=dist-vwk;
+                var o=row+gx;
+                if(gv<g[o]){g[o]=gv;sq[o]=dist;win[o]=k}
+            }
+        }
+    }
+    return true;
+}
+function vmdSurfCacheFinish(c){
+    return {nx:c.nx,ny:c.ny,nz:c.nz,cell:c.cell,ext:c.ext,probe0:c.probe0,
+            minx:c.minx,miny:c.miny,minz:c.minz,vw:c.vw,sq:c.sq,win:c.win,n:c.n};
+}
+function vmdSurfCacheBuild(indices,probe0,quality){
+    var sp=vmdSurfSpheres(indices,probe0,quality);
+    if(!sp)return null;
+    var c=vmdSurfCacheSplatInit(sp,probe0);
+    if(!c)return null;
+    while(vmdSurfCacheSplatStep(c));
+    return vmdSurfCacheFinish(c);
+}
+
+// The field the cache holds at one probe: the winning atom's exact distance
+// minus (vw + probe), the same expression the full scan evaluates, with the
+// same exact-zero nudge; a sample no sphere reached stays at the sentinel.
+// Ranged for the build job; the synchronous entry fills the whole lattice.
+function vmdSurfCacheFieldRange(field,cache,probe,from,to){
+    var sq=cache.sq,win=cache.win,vw=cache.vw;
+    for(var i=from;i<to;i++){
+        var w=win[i];
+        if(w<0){field[i]=VMD_SURF_FAR;continue}
+        var d=sq[i]-(vw[w]+probe);
+        if(d===0)d=1e-9;
+        field[i]=d;
+    }
+}
+function vmdSurfCacheField(cache,probe){
+    var field=new Float32Array(cache.n);
+    vmdSurfCacheFieldRange(field,cache,probe,0,cache.n);
+    return field;
+}
+
+// How many cells beyond the script-probe box the probe can have grown the
+// surface into: the probe only moves the surface outwards, and by less than the
+// probe change, so the rest of the padded lattice cannot hold a sign change.
+function vmdSurfMargin(cache,probe){
+    var margin=probe>cache.probe0?Math.ceil((probe-cache.probe0)/cache.cell):0;
+    return margin>cache.ext?cache.ext:margin;
+}
+
+// The patch at one probe, from the cache: the materialised field, marched on
+// the cache's own grid.
+function vmdSurfCacheGeometry(cache,probe){
+    if(!cache)return null;
+    var field=vmdSurfCacheField(cache,probe);
+    var pos=vmdSurfMarch(field,cache.nx,cache.ny,cache.nz,cache.cell,cache.minx,cache.miny,cache.minz,cache.ext,cache.ext,cache.ext,vmdSurfMargin(cache,probe));
+    return vmdSurfGeometry(pos);
 }
 
 // The probe a patch is actually built with: the script's own radius times the
@@ -3237,9 +3617,6 @@ function vmdSurfProbe(seg){
     var p=seg&&typeof seg.probe==='number'?seg.probe:0;
     return p>0?p*vmdSurfFactor:0;
 }
-// Rebuild the surface patches so they match the current geometry. Cheap when
-// nothing moved (the atom coordinates the patches are built from are compared
-// with the ones they were built from).
 function clearVmdSurfaceMeshes(){
     for(var i=vmdSurfaceMeshes.length-1;i>=0;i--){
         disposeMesh(vmdSurfaceMeshes[i]);
@@ -3247,53 +3624,441 @@ function clearVmdSurfaceMeshes(){
     }
     vmdSurfaceMeshes.length=0;
 }
-function refreshVmdSurfaces(){
-    if(!vmdSurfaceGroup)return;
-    var segs=(VMD&&VMD.activeSegments)||[];
-    // The probe factor is part of the signature: the patches are rebuilt when
-    // the View card's Surf slider moves, and not when nothing changed.
-    var sig=vmdSurfFactor.toFixed(4)+'|';
+
+// The structure the patches on screen were built from: the atom data every
+// patch reads (positions and effective radii), the probes the script stated,
+// and the centre the meshes are translated by. Comparing it exactly is what
+// lets a Surf-slider tick resize the patches without rebuilding them, and
+// keeps a moved atom from ever leaving a stale surface behind. (It replaces
+// the former per-atom string signature, which allocated the coordinates'
+// decimal text on every call.)
+function vmdSurfSameNum(x,y){
+    return x===y||(x!==x&&y!==y);
+}
+function vmdSurfKeyCapture(segs){
+    var key={cx:CX,cy:CY,cz:CZ,quality:vmdSurfQuality,segs:[]};
     for(var s=0;s<segs.length;s++){
-        sig+=vmdSurfProbe(segs[s])+';';
-        var idx=segs[s].indices;
-        for(var k=0;k<idx.length;k++){
-            var a=MD.atoms[idx[k]];
+        var seg=segs[s]||{};
+        var idx=seg.indices||[];
+        var n=0,i,a,j;
+        for(i=0;i<idx.length;i++)if(MD.atoms[idx[i]])n++;
+        var xyz=new Float64Array(n*3),vdw=new Float64Array(n);
+        for(i=0,j=0;i<idx.length;i++){
+            a=MD.atoms[idx[i]];
             if(!a)continue;
-            sig+=a.x.toFixed(3)+','+a.y.toFixed(3)+','+a.z.toFixed(3)+';';
+            xyz[j*3]=a.x;xyz[j*3+1]=a.y;xyz[j*3+2]=a.z;
+            vdw[j]=typeof a.vdw==='number'?a.vdw:1.5;
+            j++;
         }
+        key.segs.push({probe:typeof seg.probe==='number'?seg.probe:0,xyz:xyz,vdw:vdw});
     }
-    sig+='|'+CX.toFixed(3)+','+CY.toFixed(3)+','+CZ.toFixed(3);
-    if(sig===vmdSurfaceSignature&&vmdSurfaceMeshes.length>0){
-        vmdSurfaceGroup.visible=true;
+    return key;
+}
+// Whether a captured key still describes the live scene. ignoreGrid skips the
+// quality comparison: a quality change alone leaves the old patches on screen
+// while the new grid is drawn, so the caller can tell it from a move.
+function vmdSurfKeyMatchesKey(key,segs,ignoreGrid){
+    if(!key||segs.length!==key.segs.length)return false;
+    if(CX!==key.cx||CY!==key.cy||CZ!==key.cz)return false;
+    if(!ignoreGrid&&vmdSurfQuality!==key.quality)return false;
+    for(var s=0;s<segs.length;s++){
+        var ks=key.segs[s];
+        var seg=segs[s]||{};
+        var probe=typeof seg.probe==='number'?seg.probe:0;
+        if(probe!==ks.probe)return false;
+        var idx=seg.indices||[];
+        var j=0;
+        for(var i=0;i<idx.length;i++){
+            var a=MD.atoms[idx[i]];
+            if(!a)continue;
+            if(!vmdSurfSameNum(a.x,ks.xyz[j*3])||!vmdSurfSameNum(a.y,ks.xyz[j*3+1])||!vmdSurfSameNum(a.z,ks.xyz[j*3+2]))return false;
+            var v=typeof a.vdw==='number'?a.vdw:1.5;
+            if(!vmdSurfSameNum(v,ks.vdw[j]))return false;
+            j++;
+        }
+        if(j*3!==ks.xyz.length)return false;
+    }
+    return true;
+}
+function vmdSurfKeyMatches(segs){
+    return vmdSurfKeyMatchesKey(vmdSurfCacheKey,segs,false);
+}
+
+// ===== The Surf build job =====
+// A full re-extraction of every patch can take long enough to be felt - the
+// first Coarse surface is quick, but a Fine grid on a large selection is
+// hundreds of milliseconds - so it runs as a job that works in short slices
+// between displayed frames and reports its fraction. The job owns a snapshot
+// of the structure (the key), so an edit that lands mid-build replaces the job
+// instead of mixing old and new coordinates; every phase is the body of the
+// synchronous path, run in the same order, so the geometry is identical.
+var VMD_SURF_JOB_SLICE=10;
+var vmdSurfJob=null;
+var vmdSurfHidden=false;
+function vmdSurfNow(){
+    return (typeof performance!=='undefined'&&performance.now)?performance.now():Date.now();
+}
+function vmdSurfJobMake(key,factor,colors){
+    return {key:key,factor:factor,quality:key.quality,segs:key.segs,colors:colors||[],
+            si:0,st:null,out:[],done:false};
+}
+function vmdSurfJobSegBegin(job){
+    var ks=job.segs[job.si];
+    var probe0=typeof ks.probe==='number'?ks.probe:0;
+    var st={probe0:probe0,probeF:probe0>0?probe0*job.factor:0,
+            phase:'cache',cacheSplat:null,cache:null,spF:null,fieldSplat:null,
+            field:null,fieldFill:0,march:null,pos:null,norm:null,
+            nFace:0,nUnit:0,posDone:0,normDone:0,geo:null};
+    job.st=st;
+    var sp0=vmdSurfSpheresFromKey(ks,probe0,job.quality);
+    if(!sp0){st.phase='done';return}
+    st.cacheSplat=vmdSurfCacheSplatInit(sp0,probe0);
+    if(!st.cacheSplat){
+        // Too large to keep: the patch is splatted at its own probe on the
+        // grid a plain rebuild uses, and the slider rebuilds the old way.
+        st.spF=vmdSurfSpheresFromKey(ks,probe0>0?probe0*job.factor:0,job.quality);
+        if(!st.spF){st.phase='done';return}
+        st.fieldSplat=vmdSurfFieldSplatInit(st.spF.cx,st.spF.cy,st.spF.cz,st.spF.cr,
+            st.spF.nx,st.spF.ny,st.spF.nz,st.spF.cell,st.spF.minx,st.spF.miny,st.spF.minz);
+        st.phase='field';
+    }
+}
+// Works on the job until its budget runs out; true while work remains. The
+// clock is a parameter so a test can drive the whole job synchronously.
+function vmdSurfJobRun(job,budgetMs,clock){
+    if(!job||job.done)return false;
+    clock=clock||vmdSurfNow;
+    var deadline=clock()+budgetMs;
+    for(;;){
+        if(job.si>=job.segs.length){job.done=true;return false}
+        if(!job.st)vmdSurfJobSegBegin(job);
+        var st=job.st;
+        var phase=st.phase;
+        if(phase==='done'){
+            job.out[job.si]={geo:st.geo,cache:st.cache};
+            job.si++;
+            job.st=null;
+            continue;
+        }
+        if(phase==='cache'){
+            var cs=st.cacheSplat;
+            var cn=cs.sp.cx.length;
+            while(cs.k<cn){
+                vmdSurfCacheSplatStep(cs);
+                if(clock()>=deadline)return true;
+            }
+            st.cache=vmdSurfCacheFinish(cs);
+            st.cacheSplat=null;
+            st.field=new Float32Array(st.cache.n);
+            st.fieldFill=0;
+            st.phase='field';
+            continue;
+        }
+        if(phase==='field'){
+            if(st.cache){
+                var n=st.cache.n;
+                while(st.fieldFill<n){
+                    var to=st.fieldFill+8192;
+                    if(to>n)to=n;
+                    vmdSurfCacheFieldRange(st.field,st.cache,st.probeF,st.fieldFill,to);
+                    st.fieldFill=to;
+                    if(clock()>=deadline)return true;
+                }
+                st.march=vmdSurfMarchState(st.field,st.cache.nx,st.cache.ny,st.cache.nz,
+                    st.cache.cell,st.cache.minx,st.cache.miny,st.cache.minz,
+                    st.cache.ext,st.cache.ext,st.cache.ext,vmdSurfMargin(st.cache,st.probeF));
+            }else{
+                var fs=st.fieldSplat;
+                var fn=fs.cx.length;
+                while(fs.k<fn){
+                    vmdSurfFieldSplatStep(fs);
+                    if(clock()>=deadline)return true;
+                }
+                st.field=fs.field;
+                st.fieldSplat=null;
+                var sp=st.spF;
+                st.march=vmdSurfMarchState(st.field,sp.nx,sp.ny,sp.nz,sp.cell,sp.minx,sp.miny,sp.minz,0,0,0,0);
+            }
+            st.phase='march';
+            continue;
+        }
+        if(phase==='march'){
+            var ms=st.march;
+            while(ms.kz<ms.kz1){
+                vmdSurfMarchSlice(ms);
+                if(clock()>=deadline)return true;
+            }
+            vmdSurfEmitHint=Math.max(1<<16,ms.at+(ms.at>>2));
+            st.pos=ms.buf.subarray(0,ms.at);
+            st.march=null;
+            if(st.pos.length===0){st.geo=null;st.phase='done';continue}
+            st.norm=new Float32Array(st.pos.length);
+            st.nFace=0;
+            st.phase='normals';
+            continue;
+        }
+        if(phase==='normals'){
+            var plen=st.pos.length;
+            while(st.nFace<plen){
+                var fe=st.nFace+41472;
+                if(fe>plen)fe=plen;
+                vmdSurfNormalsFaces(st.pos,st.norm,st.nFace,fe);
+                st.nFace=fe;
+                if(clock()>=deadline)return true;
+            }
+            st.nUnit=0;
+            st.phase='unit';
+            continue;
+        }
+        if(phase==='unit'){
+            var nlen=st.norm.length;
+            while(st.nUnit<nlen){
+                // A block must end on a triple boundary: 65532 = 3 * 21844.
+                var ue=st.nUnit+65532;
+                if(ue>nlen)ue=nlen;
+                vmdSurfNormalsUnit(st.norm,st.nUnit,ue);
+                st.nUnit=ue;
+                if(clock()>=deadline)return true;
+            }
+            st.posDone=0;
+            st.phase='center';
+            continue;
+        }
+        if(phase==='center'){
+            var key=job.key;
+            var clen=st.pos.length;
+            while(st.posDone<clen){
+                var pe=st.posDone+65532;
+                if(pe>clen)pe=clen;
+                vmdSurfCenterPositions(st.pos,key.cx,key.cy,key.cz,st.posDone,pe);
+                st.posDone=pe;
+                if(clock()>=deadline)return true;
+            }
+            st.normDone=0;
+            st.phase='reunit';
+            continue;
+        }
+        if(phase==='reunit'){
+            var rlen=st.norm.length;
+            while(st.normDone<rlen){
+                var re=st.normDone+65532;
+                if(re>rlen)re=rlen;
+                vmdSurfCenterNormals(st.norm,st.normDone,re);
+                st.normDone=re;
+                if(clock()>=deadline)return true;
+            }
+            var geo=new THREE.BufferGeometry();
+            geo.setAttribute('position',new THREE.BufferAttribute(st.pos,3));
+            geo.setAttribute('normal',new THREE.BufferAttribute(st.norm,3));
+            st.geo=geo;
+            st.pos=null;
+            st.norm=null;
+            st.phase='done';
+            continue;
+        }
+        st.phase='done';
+    }
+}
+// The fraction of the build the job has finished, 0..1, monotone. The phases
+// are weighted by the share of a patch's work they carry (the splat and the
+// march dominate), and the segments divide the total equally.
+function vmdSurfSegFraction(st){
+    if(!st)return 0;
+    var p=st.phase;
+    if(p==='cache'){
+        var cs=st.cacheSplat;
+        return 0.40*(cs?(cs.sp.cx.length>0?cs.k/cs.sp.cx.length:1):1);
+    }
+    if(p==='field'){
+        if(st.cache)return 0.40+0.12*(st.cache.n>0?st.fieldFill/st.cache.n:1);
+        var fs=st.fieldSplat;
+        return 0.40+0.12*(fs?(fs.cx.length>0?fs.k/fs.cx.length:1):1);
+    }
+    if(p==='march'){
+        var m=st.march;
+        var span=m?m.kz1-m.kz0:0;
+        return 0.52+0.30*(span>0?(m.kz-m.kz0)/span:1);
+    }
+    if(p==='normals')return 0.82+0.10*(st.pos.length>0?st.nFace/st.pos.length:1);
+    if(p==='unit')return 0.92+0.04*(st.norm.length>0?st.nUnit/st.norm.length:1);
+    if(p==='center')return 0.96+0.02*(st.pos.length>0?st.posDone/st.pos.length:1);
+    if(p==='reunit')return 0.98+0.02*(st.norm.length>0?st.normDone/st.norm.length:1);
+    return 1;
+}
+function vmdSurfJobFraction(job){
+    if(!job)return 0;
+    if(job.si>=job.segs.length)return 1;
+    var n=job.segs.length||1;
+    var f=(job.si+vmdSurfSegFraction(job.st))/n;
+    return f>1?1:f;
+}
+// The one progress readout the page owns: a line inside the View card, under
+// the Surf grid picker, that names the work and its percentage, shown only
+// while a job outlives its first slice. Showing or hiding it changes the
+// card's height, so the panel layout is refreshed once per state change, not
+// per progress tick.
+function vmdSurfProgressSync(job){
+    var el=document.getElementById('surf-draw');
+    if(!el)return;
+    if(!job){
+        if(el.classList.contains('on')){el.classList.remove('on');layoutPanels()}
         return;
     }
-    vmdSurfaceSignature=sig;
+    var pct=Math.round(vmdSurfJobFraction(job)*100);
+    if(pct>100)pct=100;
+    if(pct<0)pct=0;
+    var bar=document.getElementById('surf-draw-bar');
+    var lab=document.getElementById('surf-draw-label');
+    if(bar)bar.style.width=pct+'%';
+    if(lab)lab.textContent='Surf surface · '+pct+'%';
+    if(!el.classList.contains('on')){el.classList.add('on');layoutPanels()}
+}
+function vmdSurfCancelJob(){
+    if(!vmdSurfJob)return;
+    vmdSurfJob=null;
+    vmdSurfProgressSync(null);
+}
+// One more slice between displayed frames, then commit or book the next one.
+function vmdSurfPump(job){
+    if(vmdSurfJob!==job)return;
+    var more=vmdSurfJobRun(job,VMD_SURF_JOB_SLICE);
+    if(vmdSurfJob!==job)return;
+    if(!more){
+        vmdSurfJob=null;
+        vmdSurfProgressSync(null);
+        vmdSurfJobCommit(job);
+        return;
+    }
+    vmdSurfProgressSync(job);
+    if(typeof requestAnimationFrame==='function')requestAnimationFrame(function(){vmdSurfPump(job)});
+    else setTimeout(function(){vmdSurfPump(job)},16);
+}
+// The job answered: swap its geometry and caches in, and apply a probe factor
+// a drag may have stated while it ran.
+function vmdSurfJobCommit(job){
+    var segs=(VMD&&VMD.activeSegments)||[];
+    if(!vmdSurfKeyMatchesKey(job.key,segs))return;
     clearVmdSurfaceMeshes();
-    for(s=0;s<segs.length;s++){
-        var geo=null;
-        try{geo=buildVmdSurfaceGeometry(segs[s].indices,vmdSurfProbe(segs[s]))}catch(e){geo=null}
-        if(!geo)continue;
-        geo.translate(-CX,-CY,-CZ);
-        var mat=new THREE.MeshPhongMaterial({color:new THREE.Color(segs[s].color),transparent:true,opacity:VMD_SURF_OPACITY,depthWrite:false,side:THREE.DoubleSide,shininess:30,specular:0x222222});
-        var mesh=new THREE.Mesh(geo,mat);
+    vmdSurfCaches.length=0;
+    for(var s=0;s<job.segs.length;s++){
+        var out=job.out[s]||{};
+        vmdSurfCaches.push(out.cache||null);
+        if(!out.geo)continue;
+        var mat=new THREE.MeshPhongMaterial({color:new THREE.Color(job.colors[s]),transparent:true,opacity:VMD_SURF_OPACITY,depthWrite:false,side:THREE.DoubleSide,shininess:30,specular:0x222222});
+        var mesh=new THREE.Mesh(out.geo,mat);
         mesh.renderOrder=4;
         mesh.userData.vmdSurface=true;
         mesh.userData.segmentIndex=s;
         vmdSurfaceGroup.add(mesh);
         vmdSurfaceMeshes.push(mesh);
     }
-    vmdSurfaceGroup.visible=vmdSurfaceMeshes.length>0;
-    // The egg panel mirrors the patches: rebuild its rows for the new segment
+    vmdSurfAppliedFactor=job.factor;
+    vmdSurfaceGroup.visible=!vmdSurfHidden&&vmdSurfaceMeshes.length>0;
+    // The egg panel mirrors the patches: rebuild its rows for the segment
     // list, then put the panel's shown/hidden choices on the fresh meshes.
     rebuildEggPanel();
     applyVmdSegmentVisibility();
     needsRender=true;
+    // A drag may have stated a newer factor while the job ran. A patch whose
+    // cache was too large to keep has no live-resize path, so the next tick
+    // rebuilds it rather than reusing a cache that does not exist.
+    if(vmdSurfFactor!==vmdSurfAppliedFactor&&vmdSurfCachesReady(segs)&&vmdSurfKeyMatches(segs))vmdSurfApplyFactorChange(segs);
+}
+
+// Rebuild the surface patches so they match what is on screen. A structure
+// change rebuilds them from the atoms (and retires the slider's cache); a
+// change of the Surf probe scale alone resizes the existing patches from that
+// cache, which is why a drag of the slider does not pay for a full extraction.
+// A build already in flight owns the next surface: a refresh that still
+// describes the same structure and grid lets it finish (and its completion
+// applies whatever probe factor the slider states by then).
+function refreshVmdSurfaces(){
+    if(!vmdSurfaceGroup)return;
+    vmdSurfHidden=false;
+    var segs=(VMD&&VMD.activeSegments)||[];
+    if(vmdSurfJob){
+        if(vmdSurfKeyMatchesKey(vmdSurfJob.key,segs))return;
+        vmdSurfCancelJob();
+    }
+    var same=(vmdSurfaceMeshes.length>0||segs.length===0)&&vmdSurfKeyMatches(segs);
+    if(same&&vmdSurfAppliedFactor===vmdSurfFactor){
+        vmdSurfaceGroup.visible=vmdSurfaceMeshes.length>0;
+        return;
+    }
+    if(same&&vmdSurfApplyFactorChange(segs)){vmdSurfaceGroup.visible=!vmdSurfHidden&&vmdSurfaceMeshes.length>0;return}
+    // A quality change alone is not a structure change: the old patches stay
+    // on screen until the new grid is ready. A moved structure clears them now.
+    var keep=!same&&vmdSurfaceMeshes.length>0&&vmdSurfKeyMatchesKey(vmdSurfCacheKey,segs,true);
+    vmdSurfRebuildAll(segs,keep);
+}
+
+// The full extraction: every patch at the current probe and grid, from the
+// snapshot as it is now, run as the build job. The first slice is synchronous,
+// so a patch small enough still appears in the same frame; the rest continues
+// between frames with the progress chip on screen.
+function vmdSurfRebuildAll(segs,keepShown){
+    vmdSurfCancelJob();
+    vmdSurfCaches.length=0;
+    vmdSurfCacheKey=vmdSurfKeyCapture(segs);
+    if(!keepShown)clearVmdSurfaceMeshes();
+    var colors=[];
+    for(var s=0;s<segs.length;s++)colors.push((segs[s]||{}).color);
+    var job=vmdSurfJobMake(vmdSurfCacheKey,vmdSurfFactor,colors);
+    vmdSurfJob=job;
+    if(!vmdSurfJobRun(job,VMD_SURF_JOB_SLICE)){
+        vmdSurfJob=null;
+        vmdSurfJobCommit(job);
+        return;
+    }
+    vmdSurfProgressSync(job);
+    if(typeof requestAnimationFrame==='function')requestAnimationFrame(function(){vmdSurfPump(job)});
+    else setTimeout(function(){vmdSurfPump(job)},16);
+}
+
+// Every patch's live-resize cache is built by the same job that draws it, so
+// a drag never pays for a cache on top of the surface it is resizing; a patch
+// whose cache was too large to keep simply has no live-resize path.
+function vmdSurfCachesReady(segs){
+    if(vmdSurfCaches.length!==segs.length)return false;
+    for(var s=0;s<segs.length;s++)if(!vmdSurfCaches[s])return false;
+    return true;
+}
+
+// Resize the patches to the current factor from the cache, swapping each
+// mesh's geometry in place: the meshes, their materials, the egg panel and the
+// per-segment visibility all stay exactly as they are, and only the triangles
+// are new. When the cache cannot serve every patch the caller does the full
+// rebuild instead.
+function vmdSurfApplyFactorChange(segs){
+    if(vmdSurfaceMeshes.length!==segs.length)return false;
+    if(!vmdSurfCachesReady(segs))return false;
+    var geos=[],s,t;
+    for(s=0;s<segs.length;s++){
+        var geo=null;
+        try{geo=vmdSurfCacheGeometry(vmdSurfCaches[s],vmdSurfProbe(segs[s]))}catch(e){geo=null}
+        if(geo)vmdSurfCenterGeometry(geo);
+        if(!geo){
+            for(t=0;t<geos.length;t++)geos[t].dispose();
+            return false;
+        }
+        geos.push(geo);
+    }
+    for(s=0;s<segs.length;s++){
+        var old=vmdSurfaceMeshes[s].geometry;
+        vmdSurfaceMeshes[s].geometry=geos[s];
+        if(old&&old!==geos[s])old.dispose();
+    }
+    vmdSurfAppliedFactor=vmdSurfFactor;
+    vmdSurfaceGroup.visible=!vmdSurfHidden&&vmdSurfaceMeshes.length>0;
+    needsRender=true;
+    return true;
 }
 
 // Patches are hidden while a preview moves the atoms (a drag or a slider),
 // because rebuilding them on every preview frame would not stay interactive;
 // they are brought back by the next refreshVmdSurfaces() at the commit.
 function hideVmdSurfaces(){
+    vmdSurfHidden=true;
     if(vmdSurfaceMeshes.length>0&&vmdSurfaceGroup)vmdSurfaceGroup.visible=false;
 }
 
@@ -10614,7 +11379,8 @@ function switchMolecule(idx){
     }
     // 新分子的新补丁列表: 面板选择全部复位 (初始时所有 egg 都显示)。
     vmdHiddenSegments={};
-    vmdSurfaceSignature='';
+    vmdSurfCacheKey=null;
+    vmdSurfCaches.length=0;
     // A selection names atoms of the molecule being left; the same indices in
     // the new molecule would stay highlighted and Delete / Select / Rotate
     // would act on atoms nobody picked.
@@ -14162,6 +14928,12 @@ function layoutPanels(){
     defs.forEach(function(d){
         var el=document.getElementById(d.id);
         if(!el)return;
+        // The reader's place in a scrolled card is part of its state. Lifting
+        // the cap below makes the content fit for a moment, which lets the
+        // browser clamp scrollTop to the top, and re-capping does not bring it
+        // back: the offset is read before any style moves and put back after
+        // the final box is placed.
+        var keepTop=el.scrollTop,keepLeft=el.scrollLeft;
         // A cap from the previous layout belongs to the layout, not to the
         // panel (the Molecular Mechanics panel keeps a height the user
         // dragged): the original value goes back before measuring.
@@ -14169,7 +14941,7 @@ function layoutPanels(){
         el.style.top='';el.style.bottom='';el.style.left='';el.style.right='';
         el.style.transform='';el.style.maxWidth='';el.style.fontSize='';
         if(window.getComputedStyle(el).display==='none')return;
-        vis.push({d:d,el:el,sz:measure(el)});
+        vis.push({d:d,el:el,sz:measure(el),keepTop:keepTop,keepLeft:keepLeft});
     });
     vis.sort(function(a,b){return a.d.pr-b.d.pr;});
     var placed=[];
@@ -14422,6 +15194,15 @@ function layoutPanels(){
         var fr=el.getBoundingClientRect();
         placed.push({l:fr.left-cRect.left,t:fr.top-cRect.top,
                      r:fr.right-cRect.left,b:fr.bottom-cRect.top});
+    }
+    // A drag of a slider, a build's progress line appearing under it, a window
+    // reflow: each re-lays the card without the reader asking, so the scroll
+    // offset read at the start goes back on the final box (a browser clamps it
+    // to the new maximum when the content is shorter now).
+    for(var vi=0;vi<vis.length;vi++){
+        var v=vis[vi];
+        if(v.keepTop>0)v.el.scrollTop=v.keepTop;
+        if(v.keepLeft>0)v.el.scrollLeft=v.keepLeft;
     }
     // A reflow (a window resize, the panel being moved or restyled) changes the
     // box the curves are drawn into, and they are sized from that box — so they
@@ -18207,7 +18988,8 @@ function cavitySurfacePositions(cache,id){
             }
         }
     }
-    var pos=[];
+    var buf=new Float32Array(1<<12);
+    var at=0;
     var v=new Array(8),px=new Array(8),py=new Array(8),pz=new Array(8);
     var cidx=new Int32Array(8);
     cubes.forEach(function(cube){
@@ -18233,13 +19015,14 @@ function cavitySurfacePositions(cache,id){
             pz[k]=fx*lv[0][2]+fy*lv[1][2]+fz*lv[2][2];
         }
         if(!hasTarget||hasOther)return;
+        if(at+108>buf.length){var grown=new Float32Array(buf.length*2);grown.set(buf);buf=grown}
         for(var t=0;t<6;t++){
             var tet=VMD_TETRA[t];
             if(cidx[tet[0]]!==id&&cidx[tet[1]]!==id&&cidx[tet[2]]!==id&&cidx[tet[3]]!==id)continue;
-            vmdEmitTet(pos,px,py,pz,v,tet[0],tet[1],tet[2],tet[3]);
+            at=vmdSurfEmit(buf,at,px,py,pz,v,tet[0],tet[1],tet[2],tet[3]);
         }
     });
-    return pos;
+    return buf.subarray(0,at);
 }
 
 function cavityClearSurface(){
@@ -21978,9 +22761,11 @@ function setCpkFactor(f){
 // the probe is the length the surface sits beyond the van der Waals spheres, so
 // scaling it is what adjusting the drawn surface's radius means. The slider
 // multiplies every patch's own probe, 1 being exactly the surface the script
-// states. Extraction is far heavier than resizing a sphere, so the patches are
-// rebuilt when the slider is released, not on every tick of the drag; the value
-// itself follows live.
+// states, and the surface follows the drag: the extraction keeps the
+// probe-independent part of the field (which atom wins each sample, and its
+// exact distance), so a tick only re-materialises the field at the new probe
+// and marches it again — a fraction of a full rebuild, which is what keeps the
+// scale smooth even on a large surface.
 function vmdSurfOnScreen(){
     var segs=(VMD&&VMD.activeSegments)||[];
     for(var i=0;i<segs.length;i++){
@@ -21996,6 +22781,7 @@ function syncSurfControl(){
     syncViewRow(row,on);
     var slider=document.getElementById('surf-slider');
     var val=document.getElementById('surf-val');
+    var grid=document.getElementById('surf-q');
     if(slider){
         slider.value=String(vmdSurfFactor);
         slider.disabled=!on;
@@ -22003,11 +22789,28 @@ function syncSurfControl(){
             'The molecule on screen draws no Surf surface';
     }
     if(val)val.textContent='×'+vmdSurfFactor.toFixed(2);
+    // The grid picker redraws the patches on the level it names; the surface
+    // the script draws stays on screen while the new one is extracted.
+    if(grid){
+        grid.value=vmdSurfQuality;
+        grid.disabled=!on;
+        grid.title=on?'The grid a Surf patch is extracted on: Coarse opens a patch at once, Fine draws the finest':
+            'The molecule on screen draws no Surf surface';
+    }
+}
+// The grid level a patch is extracted on. It is a view setting like the probe
+// scale - the saved file and the payload never see it - and changing it while
+// patches are on screen redraws them at the new level in the background.
+function setSurfQuality(q,redraw){
+    var changed=q!==vmdSurfQuality;
+    vmdSurfQuality=q;
+    syncSurfControl();
+    if(changed&&redraw&&vmdSurfOnScreen())refreshVmdSurfaces();
 }
 function applySurfFactor(){
     if(!vmdSurfOnScreen())return false;
-    // The signature refreshVmdSurfaces compares includes the factor, so the
-    // patches are rebuilt at the new probe (and only when it really changed).
+    // refreshVmdSurfaces compares the factor it built at, so this resizes the
+    // patches only when the factor really moved.
     refreshVmdSurfaces();
     return true;
 }
@@ -22021,14 +22824,43 @@ function setSurfFactor(f,rebuild){
     // the factor it built at, and rebuilds only when those differ.
     if(rebuild)applySurfFactor();
 }
+// Input events of a drag arrive faster than a patch resize completes; they are
+// coalesced into one update per displayed frame, always at the newest factor,
+// so the surface follows the slider without queueing work it has left behind.
+var vmdSurfUpdatePending=false;
+function vmdSurfRunUpdate(){
+    vmdSurfUpdatePending=false;
+    if(vmdSurfFactor!==vmdSurfAppliedFactor)applySurfFactor();
+}
+function vmdSurfRequestUpdate(){
+    if(vmdSurfUpdatePending)return;
+    vmdSurfUpdatePending=true;
+    if(typeof requestAnimationFrame==='function')requestAnimationFrame(vmdSurfRunUpdate);
+    else setTimeout(vmdSurfRunUpdate,16);
+}
+// The release lands the newest factor immediately, so the picture never rests
+// on a frame the slider has already left.
+function vmdSurfFlushUpdate(){
+    vmdSurfUpdatePending=false;
+    if(vmdSurfFactor!==vmdSurfAppliedFactor)applySurfFactor();
+}
 (function(){
     var slider=document.getElementById('surf-slider');
     var val=document.getElementById('surf-val');
+    var grid=document.getElementById('surf-q');
     if(slider){
-        slider.addEventListener('input',function(){setSurfFactor(parseFloat(this.value),false)});
-        slider.addEventListener('change',function(){setSurfFactor(parseFloat(this.value),true);layoutPanels()});
+        slider.addEventListener('input',function(){
+            setSurfFactor(parseFloat(this.value),false);
+            vmdSurfRequestUpdate();
+        });
+        slider.addEventListener('change',function(){
+            setSurfFactor(parseFloat(this.value),false);
+            vmdSurfFlushUpdate();
+            layoutPanels();
+        });
     }
     if(val)val.addEventListener('click',function(){setSurfFactor(1,true);layoutPanels()});
+    if(grid)grid.addEventListener('change',function(){setSurfQuality(this.value,true)});
     syncSurfControl();
 })();
 
