@@ -346,6 +346,8 @@ export function buildVmdMoleculePayload(
         if (typeof a.occupancy === 'number') item.occupancy = a.occupancy;
         if (a.ghost === true) item.ghost = true;
         if (typeof resolved.atomScales[i] === 'number') item.vmdScale = resolved.atomScales[i] as number;
+        if (typeof resolved.atomRadii[i] === 'number') item.vmdRadius = resolved.atomRadii[i] as number;
+        if (resolved.atomCpk[i]) item.vmdCpk = true;
         return item;
     });
 

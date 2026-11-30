@@ -134,6 +134,22 @@ var VMD=MD.vmd||null;
 var vmdMolIdx=0;
 var vmdSurfaceGroup=null;
 var vmdSurfaceMeshes=[];
+// Extra multiplier the View card's CPK slider applies on top of the sphere
+// scale every CPK representation states. 1 draws the script's own size, which
+// is the normal ball-and-stick ball when the script writes CPK 1.0; the factor
+// is a view state, not part of the structure, so it never reaches Save or the
+// host's resolved payload.
+var vmdCpkFactor=1;
+var VMD_CPK_FACTOR_MIN=0.1;
+var VMD_CPK_FACTOR_MAX=3;
+// The same kind of multiplier for the Surf patches' probe radii: the surface
+// sits (van der Waals radius + probe) from each atom, and this factor scales
+// every patch's own probe. x1 is exactly the surface the script asked for. It
+// is a view state like the CPK factor, and a rebuild reads it through
+// refreshVmdSurfaces's signature.
+var vmdSurfFactor=1;
+var VMD_SURF_FACTOR_MIN=0.1;
+var VMD_SURF_FACTOR_MAX=3;
 // Which Surf patches the egg panel has hidden, keyed by the patch's segment
 // index (the patch order of the script). Declared here, above the first
 // rebuildScene: a var further down would still be undefined there.
@@ -731,15 +747,22 @@ if(MD.atoms.length>0){
 
 var CR={H:0.31,He:0.28,Li:1.28,Be:0.96,B:0.84,C:0.76,N:0.71,O:0.66,F:0.57,Na:1.66,Mg:1.41,Al:1.21,Si:1.11,P:1.07,S:1.05,Cl:1.02,K:2.03,Ca:1.76,Fe:1.32,Cu:1.32,Zn:1.22,Br:1.20,I:1.39};
 function getR(el){return(CR[el]||1.50)*0.5}
-// Sphere radius of one atom. A VMD script scales the viewer's own radius (so a
-// structure always keeps its ball-and-stick look, and 0 means "not drawn");
-// without a script the plain default applies. A ghost has no element to take a
-// radius from — it is drawn as the same small marker whatever it stands for, so
-// the picture says "point, not atom" before any label is read.
+// Sphere radius of one atom. A VDW representation states a physical sphere: the
+// element's van der Waals radius times its sphere scale, which arrives as
+// vmdRadius in Å. CPK and the other styles scale the viewer's own radius (so a
+// structure always keeps its ball-and-stick look, and 0 means "not drawn"), and
+// a CPK sphere further follows the View card's CPK slider — at x1 a CPK 1.0
+// ball is exactly the normal ball-and-stick size. Without a script the plain
+// default applies. A ghost has no element to take a radius from — it is drawn
+// as the same small marker whatever it stands for, so the picture says "point,
+// not atom" before any label is read, and a script's scale still sizes the
+// marker (the CPK slider sizes CPK spheres, not markers).
 function atomRadius(a){
     if(isGhostAtom(a))return typeof a.vmdScale==='number'?(GHOST_RADIUS*a.vmdScale):GHOST_RADIUS;
+    if(typeof a.vmdRadius==='number')return a.vmdRadius;
     var r=getR(a.element);
-    return typeof a.vmdScale==='number'?r*a.vmdScale:r;
+    if(typeof a.vmdScale==='number')r*=a.vmdScale;
+    return a.vmdCpk===true?r*vmdCpkFactor:r;
 }
 // Radius the *current display style* draws one atom with. 'ball' is exactly
 // atomRadius, so the default drawing cannot drift from what it always was, and
@@ -3208,6 +3231,12 @@ function buildVmdSurfaceGeometry(indices,probe){
     return geo;
 }
 
+// The probe a patch is actually built with: the script's own radius times the
+// View card's Surf probe scale (x1 = the script's surface).
+function vmdSurfProbe(seg){
+    var p=seg&&typeof seg.probe==='number'?seg.probe:0;
+    return p>0?p*vmdSurfFactor:0;
+}
 // Rebuild the surface patches so they match the current geometry. Cheap when
 // nothing moved (the atom coordinates the patches are built from are compared
 // with the ones they were built from).
@@ -3221,9 +3250,11 @@ function clearVmdSurfaceMeshes(){
 function refreshVmdSurfaces(){
     if(!vmdSurfaceGroup)return;
     var segs=(VMD&&VMD.activeSegments)||[];
-    var sig='';
+    // The probe factor is part of the signature: the patches are rebuilt when
+    // the View card's Surf slider moves, and not when nothing changed.
+    var sig=vmdSurfFactor.toFixed(4)+'|';
     for(var s=0;s<segs.length;s++){
-        sig+=segs[s].probe+';';
+        sig+=vmdSurfProbe(segs[s])+';';
         var idx=segs[s].indices;
         for(var k=0;k<idx.length;k++){
             var a=MD.atoms[idx[k]];
@@ -3240,7 +3271,7 @@ function refreshVmdSurfaces(){
     clearVmdSurfaceMeshes();
     for(s=0;s<segs.length;s++){
         var geo=null;
-        try{geo=buildVmdSurfaceGeometry(segs[s].indices,segs[s].probe)}catch(e){geo=null}
+        try{geo=buildVmdSurfaceGeometry(segs[s].indices,vmdSurfProbe(segs[s]))}catch(e){geo=null}
         if(!geo)continue;
         geo.translate(-CX,-CY,-CZ);
         var mat=new THREE.MeshPhongMaterial({color:new THREE.Color(segs[s].color),transparent:true,opacity:VMD_SURF_OPACITY,depthWrite:false,side:THREE.DoubleSide,shininess:30,specular:0x222222});
@@ -3542,6 +3573,14 @@ function rebuildScene(keepCenter){
     // atom to pick: an edit, an undo or an import can change both, so the card
     // is brought back in step with the structure that was just built.
     syncCenterControls();
+    // The CPK slider belongs to the molecule that draws CPK spheres and applies
+    // to the ball styles; an edit, a molecule switch or a style change can all
+    // change whether those are true.
+    syncCpkControl();
+    // The Surf radius slider belongs to the molecule whose script states Surf
+    // patches (a frame switch can clear them), so it is brought back in step
+    // with the same rebuild.
+    syncSurfControl();
 }
 function updateScenePositions(keepCenter){
     if(!keepCenter)recomputeRotationCentre();
@@ -21841,6 +21880,157 @@ if(styleSelectEl){
     syncStyleSelect();
     styleSelectEl.addEventListener('change',function(){setDisplayStyle(this.value)});
 }
+
+// ===== The CPK sphere scale =====
+// CPK's ball is the viewer's normal sphere at the script's scale (CPK 1.0 is
+// the size ball-and-stick draws); the host marks every atom whose winning rep
+// is CPK (vmdCpk). The View card's slider multiplies that ball after the
+// script was read, 1 being the script's own size, so the structure opens at
+// its ordinary size and can be puffed up or tightened without re-reading the
+// file. It is a view state — nothing it changes reaches Save or the resolved
+// payload — and it is only offered while the molecule on screen actually draws
+// a CPK sphere.
+// A row that comes or goes changes the View card's height, and the other cards
+// are laid out against it. The layout is taken on the next task (and only when
+// the row really changed), so a sync from inside a rebuild never lays the
+// panels out against a half-built scene.
+function syncViewRow(row,show){
+    if(!row)return;
+    var wasHidden=row.classList.contains('hidden');
+    row.classList.toggle('hidden',!show);
+    if(wasHidden!==!show&&typeof setTimeout==='function'){
+        setTimeout(function(){layoutPanels()},0);
+    }
+}
+function vmdCpkOnScreen(){
+    for(var i=0;i<MD.atoms.length;i++){
+        var a=MD.atoms[i];
+        // A ghost is drawn as its marker, which the slider does not size; the
+        // row exists for the balls a CPK rep draws.
+        if(a&&a.vmdCpk===true&&!isGhostAtom(a))return true;
+    }
+    return false;
+}
+function syncCpkControl(){
+    var row=document.getElementById('cpk-row');
+    if(!row)return;
+    var on=vmdCpkOnScreen();
+    syncViewRow(row,on);
+    var slider=document.getElementById('cpk-slider');
+    var val=document.getElementById('cpk-val');
+    // Only the styles that draw atoms as balls use a CPK sphere; space-filling
+    // and stick replace it with their own size, so the slider is held off. The
+    // factor itself is kept and returns with the ball style.
+    var ball=displayStyle==='ball'||displayStyle==='polyhedra';
+    if(slider){
+        slider.value=String(vmdCpkFactor);
+        slider.disabled=!on||!ball;
+        slider.title=!on?'The molecule on screen draws no CPK spheres':
+            !ball?'CPK sizes are drawn in Ball & Stick and Polyhedra styles':
+            'Multiplier on the ball every CPK representation draws';
+    }
+    row.classList.toggle('off',!ball);
+    if(val)val.textContent='×'+vmdCpkFactor.toFixed(2);
+}
+// Apply the factor to the spheres already on screen: their handles are what the
+// instanced layer draws from, so rewriting the radii and re-syncing one layer
+// resizes the surface live, without a rebuild or a lost selection.
+function applyCpkFactor(){
+    var changed=false;
+    for(var i=0;i<MD.atoms.length;i++){
+        var a=MD.atoms[i];
+        if(!a||a.vmdCpk!==true)continue;
+        var h=atomMeshes[i];
+        if(!h)continue;
+        var ud=h.userData;
+        var r=drawnRadius(a,0);
+        ud.radius=r>0.0005?r:0;
+        ud.drawn=r>0.0005;
+        h.visible=ud.drawn;
+        changed=true;
+    }
+    if(changed){sphereLayerSyncPositions(mainSphereLayer);needsRender=true}
+    return changed;
+}
+function setCpkFactor(f){
+    if(typeof f!=='number'||!isFinite(f))return;
+    f=Math.min(VMD_CPK_FACTOR_MAX,Math.max(VMD_CPK_FACTOR_MIN,f));
+    if(f===vmdCpkFactor){syncCpkControl();return}
+    vmdCpkFactor=f;
+    syncCpkControl();
+    applyCpkFactor();
+}
+(function(){
+    var slider=document.getElementById('cpk-slider');
+    var val=document.getElementById('cpk-val');
+    if(slider){
+        slider.addEventListener('input',function(){setCpkFactor(parseFloat(this.value))});
+        // The panel layout is measured against the drawn structure, so it is
+        // taken once the drag ends rather than on every tick of a moving size.
+        slider.addEventListener('change',function(){layoutPanels()});
+    }
+    if(val)val.addEventListener('click',function(){setCpkFactor(1);layoutPanels()});
+    syncCpkControl();
+})();
+
+// ===== The Surf probe scale =====
+// A Surf patch is the isosurface of f(p) = min_i(|p - c_i| - (R_vdw,i + probe)):
+// the probe is the length the surface sits beyond the van der Waals spheres, so
+// scaling it is what adjusting the drawn surface's radius means. The slider
+// multiplies every patch's own probe, 1 being exactly the surface the script
+// states. Extraction is far heavier than resizing a sphere, so the patches are
+// rebuilt when the slider is released, not on every tick of the drag; the value
+// itself follows live.
+function vmdSurfOnScreen(){
+    var segs=(VMD&&VMD.activeSegments)||[];
+    for(var i=0;i<segs.length;i++){
+        var s=segs[i];
+        if(s&&typeof s.probe==='number'&&s.probe>0)return true;
+    }
+    return false;
+}
+function syncSurfControl(){
+    var row=document.getElementById('surf-row');
+    if(!row)return;
+    var on=vmdSurfOnScreen();
+    syncViewRow(row,on);
+    var slider=document.getElementById('surf-slider');
+    var val=document.getElementById('surf-val');
+    if(slider){
+        slider.value=String(vmdSurfFactor);
+        slider.disabled=!on;
+        slider.title=on?'Multiplier on the probe radius every Surf representation states':
+            'The molecule on screen draws no Surf surface';
+    }
+    if(val)val.textContent='×'+vmdSurfFactor.toFixed(2);
+}
+function applySurfFactor(){
+    if(!vmdSurfOnScreen())return false;
+    // The signature refreshVmdSurfaces compares includes the factor, so the
+    // patches are rebuilt at the new probe (and only when it really changed).
+    refreshVmdSurfaces();
+    return true;
+}
+function setSurfFactor(f,rebuild){
+    if(typeof f!=='number'||!isFinite(f))return;
+    f=Math.min(VMD_SURF_FACTOR_MAX,Math.max(VMD_SURF_FACTOR_MIN,f));
+    vmdSurfFactor=f;
+    syncSurfControl();
+    // The input event has already stored the factor of a drag, so the release
+    // cannot compare it against what was stored: refreshVmdSurfaces compares
+    // the factor it built at, and rebuilds only when those differ.
+    if(rebuild)applySurfFactor();
+}
+(function(){
+    var slider=document.getElementById('surf-slider');
+    var val=document.getElementById('surf-val');
+    if(slider){
+        slider.addEventListener('input',function(){setSurfFactor(parseFloat(this.value),false)});
+        slider.addEventListener('change',function(){setSurfFactor(parseFloat(this.value),true);layoutPanels()});
+    }
+    if(val)val.addEventListener('click',function(){setSurfFactor(1,true);layoutPanels()});
+    syncSurfControl();
+})();
 
 // ===== Thermal ellipsoids: the View card's switch =====
 // The switch is offered only when the structure on screen states at least one

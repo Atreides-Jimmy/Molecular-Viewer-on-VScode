@@ -71,6 +71,15 @@ export interface VmdAtomPayload {
     ghost?: boolean;
     /** Sphere size as a multiplier on the viewer's own radius; 0 = not drawn. */
     vmdScale?: number;
+    /**
+     * Sphere radius in Å from a VDW representation (van der Waals radius times
+     * the script's sphere scale), already an absolute size. It takes
+     * precedence over `vmdScale`; undefined means the script's sphere is a
+     * relative style (or there is none).
+     */
+    vmdRadius?: number;
+    /** The winning rep is CPK: its ball is a normal-sized sphere the View card's CPK scale multiplies. */
+    vmdCpk?: boolean;
     /** van der Waals radius in Å — the reference length a `Surf` probe adds to. */
     vdw: number;
 }

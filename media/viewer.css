@@ -225,6 +225,17 @@ input,textarea{-webkit-user-select:text;user-select:text}
 #view-panel .vp-check{display:flex;align-items:center;gap:4px;margin-top:6px;font-size:11px;color:var(--vscode-editor-foreground,#ccc);cursor:pointer}
 #view-panel .vp-check input{margin:0}
 #view-panel .vp-check.off{opacity:.45;cursor:default}
+/* A CPK script's physical sphere size is adjustable under Display: the label
+   and the value double as a reset, and the range reads as the multiplier it is.
+   The row only exists while the molecule on screen draws CPK spheres. */
+#view-panel .vp-scale{margin-top:6px}
+#view-panel .vp-scale.hidden{display:none}
+#view-panel .vp-scale-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--vscode-editor-foreground,#ccc)}
+#view-panel .vp-scale-val{padding:0 2px;border:none;background:none;color:var(--vscode-textLink-foreground,#3794ff);font-size:11px;font-variant-numeric:tabular-nums;cursor:pointer}
+#view-panel .vp-scale-val:hover{text-decoration:underline}
+#view-panel .vp-scale input[type=range]{width:100%;margin:3px 0 0;accent-color:var(--vscode-button-background,#0e639c)}
+#view-panel .vp-scale.off .vp-scale-head{opacity:.45}
+#view-panel .vp-scale.off input[type=range]{opacity:.45;cursor:default}
 /* Center's two buttons share the card's width; the card itself sets a full
    width on plain .tbtn, which a two-button row must not inherit. */
 #view-panel .vp-btns{display:flex;gap:4px;margin-top:6px}

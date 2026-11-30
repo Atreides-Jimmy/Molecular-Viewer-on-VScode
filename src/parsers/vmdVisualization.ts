@@ -214,14 +214,22 @@ export interface VmdRepKind {
     /** Draws atoms and/or bonds at all (false for pure surface styles). */
     atomic: boolean;
     /**
-     * Sphere size as a multiplier on the viewer's own sphere radius (0 = the
-     * representation draws no spheres). The script's scale is relative to the
-     * reference renderer's default sphere scale, not an absolute radius: this
-     * viewer draws ball-and-stick, so the script's *relative* sizes are kept
-     * (`CPK 0.7` is smaller than `CPK 1.0`) without turning the structure into
-     * a space-filling model.
+     * Sphere size as a multiplier on the viewer's own ball radius (0 = the
+     * representation draws no spheres), which is what CPK and the relative
+     * styles state: `ball-and-stick 0.5` and `CPK 0.5` are both half the
+     * default ball. VDW instead multiplies the element's van der Waals radius,
+     * an absolute size, and says so through `physical`.
      */
     sphereScale: number | null;
+    /**
+     * VDW states a *physical* sphere: the element's van der Waals radius times
+     * `sphereScale`, an absolute size rather than a ratio of the viewer's ball
+     * radius. CPK is not physical here: it opens at the normal ball-and-stick
+     * size and `cpk` below marks it for the View card's CPK sphere scale.
+     */
+    physical: 'vdw' | null;
+    /** CPK's ball is the normal viewer sphere at the script's scale, adjustable in the View card. */
+    cpk: boolean;
     /** Bond cylinder radius in Å, rebased the same way (null = no bonds). */
     bondRadius: number | null;
     /** Surface probe radius in Å — absolute, because a probe is a physical size. */
@@ -304,25 +312,35 @@ export function resolveRep(rep: VmdRep): VmdRepKind {
     const args = rep.styleArgs || [];
 
     if (SURFACE_STYLES[style]) {
-        return { atomic: false, sphereScale: null, bondRadius: null, probe: Math.max(0.01, arg(args, 0, 1.4)) };
+        return { atomic: false, sphereScale: null, physical: null, cpk: false, bondRadius: null, probe: Math.max(0.01, arg(args, 0, 1.4)) };
     }
     if (style === 'vdw') {
-        // Spheres only, at the viewer's scale — no sticks.
-        return { atomic: true, sphereScale: Math.max(0, arg(args, 0, 1.0)), bondRadius: null, probe: null };
+        // Spheres only, at the element's van der Waals radius times the
+        // script's sphere scale — VDW's two numbers are a sphere scale and a
+        // resolution, so its spheres are the physical surface, and there are
+        // no sticks.
+        return {
+            atomic: true,
+            sphereScale: Math.max(0, arg(args, 0, 1.0)),
+            physical: 'vdw',
+            cpk: false,
+            bondRadius: null,
+            probe: null
+        };
     }
     if (style === 'licorice') {
-        return { atomic: true, sphereScale: 0, bondRadius: rebaseBondRadius(arg(args, 0, 0.3)), probe: null };
+        return { atomic: true, sphereScale: 0, physical: null, cpk: false, bondRadius: rebaseBondRadius(arg(args, 0, 0.3)), probe: null };
     }
     if (style === 'lines' || style === 'bonds') {
         // The argument of Lines/Bonds is a pixel width, not a radius.
-        return { atomic: true, sphereScale: 0, bondRadius: 0.03, probe: null };
+        return { atomic: true, sphereScale: 0, physical: null, cpk: false, bondRadius: 0.03, probe: null };
     }
     if (style === 'tube' || style === 'newtube') {
         // Tube's first argument is a radius in Å, which is exactly what the
         // viewer's bond cylinders take: the tube is drawn as the bonds at that
         // radius, with no spheres. Physical sizes are not rescaled (a 0.5 Å
         // tube is a 0.5 Å cylinder here too).
-        return { atomic: true, sphereScale: 0, bondRadius: Math.max(0.02, arg(args, 0, 0.5)), probe: null };
+        return { atomic: true, sphereScale: 0, physical: null, cpk: false, bondRadius: Math.max(0.02, arg(args, 0, 0.5)), probe: null };
     }
     if (style === 'dynamicbonds') {
         // DynamicBonds draws distance-derived bonds at a radius stated relative
@@ -331,6 +349,8 @@ export function resolveRep(rep: VmdRep): VmdRepKind {
         return {
             atomic: true,
             sphereScale: 0,
+            physical: null,
+            cpk: false,
             bondRadius: rebaseBondRadius(arg(args, 0, REFERENCE_BOND_RADIUS)),
             probe: null
         };
@@ -338,14 +358,33 @@ export function resolveRep(rep: VmdRep): VmdRepKind {
     if (style === 'points') {
         // Points draws pixel-sized dots: a small sphere on each atom, with no
         // bonds, is the analogue in a 3D ball-and-stick scene.
-        return { atomic: true, sphereScale: 0.2, bondRadius: null, probe: null };
+        return { atomic: true, sphereScale: 0.2, physical: null, cpk: false, bondRadius: null, probe: null };
     }
-    if (style === 'cpk' || style === 'ball-and-stick' || style === 'ballandstick' || style === '') {
+    if (style === 'cpk') {
         // CPK's two numbers are a sphere scale and a bond radius (the
-        // reference renderer's uniform representation arguments).
+        // reference renderer's uniform representation arguments). Its ball is
+        // the viewer's normal sphere at that scale, so CPK 1.0 opens at the
+        // same size ball-and-stick draws; the representation is marked CPK so
+        // the View card's CPK scale can adjust it without touching any other
+        // style. VDW is the family that states a physical surface.
         return {
             atomic: true,
             sphereScale: Math.max(0, arg(args, 0, 1.0)),
+            physical: null,
+            cpk: true,
+            bondRadius: rebaseBondRadius(arg(args, 1, REFERENCE_BOND_RADIUS)),
+            probe: null
+        };
+    }
+    if (style === 'ball-and-stick' || style === 'ballandstick' || style === '') {
+        // A ball-and-stick script (and the default recipe, which the reference
+        // renderer opens in this style) sizes its spheres relative to the
+        // viewer's own ball radius, not to the van der Waals surface.
+        return {
+            atomic: true,
+            sphereScale: Math.max(0, arg(args, 0, 1.0)),
+            physical: null,
+            cpk: false,
             bondRadius: rebaseBondRadius(arg(args, 1, REFERENCE_BOND_RADIUS)),
             probe: null
         };
@@ -355,7 +394,7 @@ export function resolveRep(rep: VmdRep): VmdRepKind {
     // resolutions, not a sphere scale and a bond radius. Reading those slots as
     // CPK's produced a wrong cylinder; a fixed default ball-and-stick is the
     // honest fallback (and `resolveVmdScene` reports the substitution).
-    return { atomic: true, sphereScale: 1.0, bondRadius: VIEWER_BOND_RADIUS, probe: null };
+    return { atomic: true, sphereScale: 1.0, physical: null, cpk: false, bondRadius: VIEWER_BOND_RADIUS, probe: null };
 }
 
 export interface SelectionResult {
@@ -490,6 +529,15 @@ export interface VmdResolvedScene {
     atomColors: (string | null)[];
     /** Per-atom sphere size as a multiplier on the viewer's own radius, null = viewer default, 0 = not drawn. */
     atomScales: (number | null)[];
+    /**
+     * Per-atom physical sphere radius in Å for a VDW representation — the
+     * element's van der Waals radius times the script's scale. Null means the
+     * atom's dominant sphere is a relative style (or none), and `atomScales`
+     * says what to draw.
+     */
+    atomRadii: (number | null)[];
+    /** Whether the atom's sphere is CPK's (the View card's CPK sphere scale applies). */
+    atomCpk: boolean[];
     /** Per-bond cylinder radius in Å, null = the viewer's own radius, 0 = not drawn. */
     bondRadii: (number | null)[];
     segments: VmdSurfaceSegment[];
@@ -631,6 +679,8 @@ export function resolveVmdScene(
     const n = atoms.length;
     const atomColors: (string | null)[] = new Array(n).fill(null);
     const atomScales: (number | null)[] = new Array(n).fill(null);
+    const atomRadii: (number | null)[] = new Array(n).fill(null);
+    const atomCpk: boolean[] = new Array(n).fill(false);
     const bondRadii: (number | null)[] = new Array(bonds.length).fill(null);
     const segments: VmdSurfaceSegment[] = [];
     const warnings: string[] = [];
@@ -709,6 +759,17 @@ export function resolveVmdScene(
                 if (scale >= dominantScale[idx]) {
                     dominantScale[idx] = scale;
                     atomScales[idx] = scale;
+                    // VDW states the physical surface: the element's van der
+                    // Waals radius times the scale, drawn as an absolute size.
+                    // CPK and the other styles keep their ratio of the viewer's
+                    // ball radius, so their atoms carry no physical radius; CPK
+                    // is marked so the View card's scale can adjust its ball.
+                    if (kind.physical === 'vdw') {
+                        atomRadii[idx] = vdwRadius(atoms[idx].element) * scale;
+                    } else {
+                        atomRadii[idx] = null;
+                    }
+                    atomCpk[idx] = kind.cpk;
                     if (resolver) atomColors[idx] = resolver(atoms[idx], idx);
                 }
             }
@@ -721,6 +782,8 @@ export function resolveVmdScene(
                 if (dominantScale[idx] <= 0) {
                     dominantScale[idx] = 0;
                     atomScales[idx] = 0;
+                    atomRadii[idx] = 0;
+                    atomCpk[idx] = false;
                     if (resolver) atomColors[idx] = resolver(atoms[idx], idx);
                 }
             }
@@ -769,6 +832,8 @@ export function resolveVmdScene(
             if (dominantScale[i] < 0) {
                 dominantScale[i] = 0;
                 atomScales[i] = 0;
+                atomRadii[i] = 0;
+                atomCpk[i] = false;
                 atomColors[i] = null;
             }
         }
@@ -780,6 +845,8 @@ export function resolveVmdScene(
     return {
         atomColors: atomColors,
         atomScales: atomScales,
+        atomRadii: atomRadii,
+        atomCpk: atomCpk,
         bondRadii: bondRadii,
         segments: segments,
         warnings: warnings
