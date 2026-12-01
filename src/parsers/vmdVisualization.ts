@@ -1,4 +1,7 @@
-import { AtomGroup, VmdFrameFile, VmdMolecule, VmdRep, VmdScene } from '../types';
+import {
+    AtomGroup, VmdFrameFile, VmdMolecule, VmdRep, VmdScalarLegend, VmdScene,
+    VmdWarning, VmdWarningKind
+} from '../types';
 import { atomicMassOf } from '../tools/periodicTable';
 
 /**
@@ -175,7 +178,14 @@ export function scalarColor(value: number, min: number, max: number, method?: st
  * 'OTHER' and drawn with the RGB ramp (with a warning) rather than drawn as if
  * it had been honoured.
  */
-function scaleMethodOf(name: string | undefined): 'RGB' | 'BGR' | 'OTHER' {
+/**
+ * The colour-scale method a script names, as the resolver reports it: 'RGB' and
+ * 'BGR' are drawn exactly, anything else is drawn with the RGB ramp and said so.
+ */
+export type VmdScaleMethodDrawn = 'RGB' | 'BGR' | 'OTHER';
+
+/** The colour-scale method a `color scale method <name>` names. */
+function scaleMethodOf(name: string | undefined): VmdScaleMethodDrawn {
     const text = (name || '').trim().toUpperCase();
     if (text === '' || text === 'RGB') return 'RGB';
     if (text === 'BGR') return 'BGR';
@@ -522,6 +532,8 @@ export interface VmdSurfaceSegment {
     /** Probe radius in Å: the surface sits this far outside the van der Waals surface. */
     probe: number;
     label: string;
+    /** 0-based index of the representation that asks for the patch. */
+    rep: number;
 }
 
 export interface VmdResolvedScene {
@@ -541,7 +553,15 @@ export interface VmdResolvedScene {
     /** Per-bond cylinder radius in Å, null = the viewer's own radius, 0 = not drawn. */
     bondRadii: (number | null)[];
     segments: VmdSurfaceSegment[];
-    warnings: string[];
+    /** What was substituted or dropped, grouped by the family of statement. */
+    warnings: VmdWarning[];
+    /**
+     * The scalar colour ramp the picture uses, when any representation paints
+     * atoms from a scalar channel: which mode, which two values the ends of the
+     * ramp stand for and where that range came from. Null when nothing on
+     * screen is coloured by a scalar.
+     */
+    legend: VmdScalarLegend | null;
 }
 
 interface AtomLike {
@@ -570,6 +590,10 @@ interface ResolvedColorMode {
     scalar?: {
         valueOf: (atom: AtomLike, index: number) => number | undefined;
         colorOf: (value: number) => string;
+        /** The two values the ends of the ramp stand for, and where they came from. */
+        min: number;
+        max: number;
+        source: 'script' | 'data';
     };
 }
 
@@ -647,6 +671,10 @@ function makeColorResolver(rep: VmdRep, indices: number[], atoms: AtomLike[], sc
     const colorOf = function (value: number): string {
         return scalarColor(value, min, max, scene.colorScaleMethod);
     };
+    // Where the range in use came from: a script that wrote both ends with
+    // `mol scaleminmax` owns it, anything else is the selection's own data.
+    const rangeSource: 'script' | 'data' =
+        hasExplicitRange && writtenMin !== null && writtenMax !== null ? 'script' : 'data';
     return {
         color: function (atom: AtomLike, index: number) {
             const v = readValue(atom, index);
@@ -657,7 +685,10 @@ function makeColorResolver(rep: VmdRep, indices: number[], atoms: AtomLike[], sc
             // and scalarColor then paints the low end).
             return colorOf(v);
         },
-        scalar: { valueOf: readValue, colorOf: colorOf }
+        scalar: {
+            valueOf: readValue, colorOf: colorOf,
+            min: min, max: max, source: rangeSource
+        }
     };
 }
 
@@ -683,15 +714,26 @@ export function resolveVmdScene(
     const atomCpk: boolean[] = new Array(n).fill(false);
     const bondRadii: (number | null)[] = new Array(bonds.length).fill(null);
     const segments: VmdSurfaceSegment[] = [];
-    const warnings: string[] = [];
+    const warnings: VmdWarning[] = [];
 
     const dominantScale: number[] = new Array(n).fill(-1);
     // One statement per script, not one per representation: a script that
-    // colours four reps by Beta does not have four problems.
+    // colours four reps by Beta does not have four problems. The first rep that
+    // triggered a report is the one it points at, so the panel can jump there.
     let reportedScaleMethod = false;
     const reportedMaterials: { [name: string]: boolean } = {};
     const reportedStyles: { [style: string]: boolean } = {};
     const reportedColorModes: { [mode: string]: boolean } = {};
+    // The scalar ramp the picture actually uses: whichever representation last
+    // wrote a scalar colour into the atom table owns the ramp on screen, which
+    // is exactly the rep whose spheres are drawn on top (the dominance rule
+    // below decides the same thing for the colours themselves).
+    let legendRep = -1;
+    let legendMode = '';
+    // A single mutable record rather than a nullable binding: the value is
+    // written from a closure inside the loop, and a `null`-initialised binding
+    // would be narrowed to `null` at the point below where it is read.
+    const legendRange = { min: 0, max: 0, source: 'data' as 'script' | 'data', ready: false };
 
     const wholeMolecule: number[] = [];
     for (let i = 0; i < n; i++) wholeMolecule.push(i);
@@ -707,18 +749,28 @@ export function resolveVmdScene(
         const styleKey = (rep.style || '').trim().toLowerCase();
         if (!KNOWN_STYLES[styleKey] && !reportedStyles[styleKey]) {
             reportedStyles[styleKey] = true;
-            warnings.push('representation style "' + rep.style +
-                '" is not implemented: it is drawn as ball-and-stick');
+            warnings.push({
+                text: 'representation style "' + rep.style +
+                    '" is not implemented: it is drawn as ball-and-stick',
+                kind: 'style',
+                rep: ri
+            });
         }
         const colorKey = (rep.colorMode || '').trim().toLowerCase();
         if (!KNOWN_COLOR_MODES[colorKey] && !reportedColorModes[colorKey]) {
             reportedColorModes[colorKey] = true;
-            warnings.push('colour mode "' + rep.colorMode +
-                '" is not implemented: atoms keep their element colours');
+            warnings.push({
+                text: 'colour mode "' + rep.colorMode +
+                    '" is not implemented: atoms keep their element colours',
+                kind: 'color',
+                rep: ri
+            });
         }
         const kind = resolveRep(rep);
         const selection = resolveSelection(rep.selection, atoms);
-        if (selection.warning) warnings.push('rep ' + ri + ': ' + selection.warning);
+        if (selection.warning) {
+            warnings.push({ text: 'rep ' + ri + ': ' + selection.warning, kind: 'selection', rep: ri });
+        }
         const indices = selection.indices === null ? wholeMolecule : selection.indices;
         // `mol material` is part of the recipe the script states. The viewer has
         // no per-representation shading model, so a material that means
@@ -729,8 +781,12 @@ export function resolveVmdScene(
         const materialKey = material.toLowerCase();
         if (material && TRANSPARENT_MATERIALS[materialKey] && !reportedMaterials[materialKey]) {
             reportedMaterials[materialKey] = true;
-            warnings.push('rep ' + ri + ' asks for material "' + material +
-                '": every material is drawn opaque by this viewer');
+            warnings.push({
+                text: 'rep ' + ri + ' asks for material "' + material +
+                    '": every material is drawn opaque by this viewer',
+                kind: 'material',
+                rep: ri
+            });
         }
         // A script that writes an explicit colour-scale range is stating that
         // the file's temperature-factor column is a scalar channel, even when
@@ -747,9 +803,24 @@ export function resolveVmdScene(
         if (built && built.scalar && !reportedScaleMethod &&
             scaleMethodOf(scene.colorScaleMethod) === 'OTHER') {
             reportedScaleMethod = true;
-            warnings.push('color scale method ' + (scene.colorScaleMethod || '').trim() +
-                ' is not implemented: the scalar colours use the RGB ramp');
+            warnings.push({
+                text: 'color scale method ' + (scene.colorScaleMethod || '').trim() +
+                    ' is not implemented: the scalar colours use the RGB ramp',
+                kind: 'color',
+                rep: ri
+            });
         }
+        // A scalar colour written into the atom table is the ramp the picture is
+        // painted with; the last rep that writes one is the one on top.
+        const noteScalar = function (): void {
+            if (!built || !built.scalar) return;
+            legendRep = ri;
+            legendMode = rep.colorMode || '';
+            legendRange.min = built.scalar.min;
+            legendRange.max = built.scalar.max;
+            legendRange.source = built.scalar.source;
+            legendRange.ready = true;
+        };
 
         if (kind.atomic && kind.sphereScale !== null && kind.sphereScale > 0) {
             for (let k = 0; k < indices.length; k++) {
@@ -770,7 +841,10 @@ export function resolveVmdScene(
                         atomRadii[idx] = null;
                     }
                     atomCpk[idx] = kind.cpk;
-                    if (resolver) atomColors[idx] = resolver(atoms[idx], idx);
+                    if (resolver) {
+                        atomColors[idx] = resolver(atoms[idx], idx);
+                        if (atomColors[idx] !== null) noteScalar();
+                    }
                 }
             }
         } else if (kind.atomic && kind.sphereScale !== null) {
@@ -784,7 +858,10 @@ export function resolveVmdScene(
                     atomScales[idx] = 0;
                     atomRadii[idx] = 0;
                     atomCpk[idx] = false;
-                    if (resolver) atomColors[idx] = resolver(atoms[idx], idx);
+                    if (resolver) {
+                        atomColors[idx] = resolver(atoms[idx], idx);
+                        if (atomColors[idx] !== null) noteScalar();
+                    }
                 }
             }
         }
@@ -818,7 +895,7 @@ export function resolveVmdScene(
             } else if (built && n > 0) {
                 color = built.color(atoms[0], 0) || color;
             }
-            segments.push({ color: color, indices: indices, probe: kind.probe, label: rep.style + ' ' + (ri + 1) });
+            segments.push({ color: color, indices: indices, probe: kind.probe, label: rep.style + ' ' + (ri + 1), rep: ri });
         }
     }
 
@@ -842,6 +919,23 @@ export function resolveVmdScene(
         }
     }
 
+    // The legend describes the ramp the spheres on screen are painted with. A
+    // scalar rep whose atoms were all hidden (or that draws only a surface) is
+    // not the picture's ramp, so nothing is claimed for it.
+    let legend: VmdScalarLegend | null = null;
+    if (legendRep >= 0 && legendRange.ready) {
+        const method = scaleMethodOf(scene.colorScaleMethod);
+        legend = {
+            mode: legendMode,
+            min: legendRange.min,
+            max: legendRange.max,
+            source: legendRange.source,
+            method: method,
+            rep: legendRep
+        };
+        if (method === 'OTHER') legend.writtenMethod = (scene.colorScaleMethod || '').trim();
+    }
+
     return {
         atomColors: atomColors,
         atomScales: atomScales,
@@ -849,7 +943,8 @@ export function resolveVmdScene(
         atomCpk: atomCpk,
         bondRadii: bondRadii,
         segments: segments,
-        warnings: warnings
+        warnings: warnings,
+        legend: legend
     };
 }
 
@@ -1124,6 +1219,179 @@ function parseRep(rep: VmdRep, tokens: string[], from: number): void {
     rep.styleArgs = args;
 }
 
+/**
+ * The `mol` subcommands this reader implements. Anything outside this list is
+ * reported: either through `UNSUPPORTED_MOL_OPS` (a known display operation the
+ * picture loses) or as an unknown operation, so no `mol …` line is ever dropped
+ * without a word.
+ */
+const KNOWN_MOL_OPS: { [op: string]: boolean } = {
+    new: true, addfile: true, addrep: true, delrep: true, delete: true,
+    top: true, showrep: true, rename: true,
+    representation: true, rep: true, default: true,
+    color: true, selection: true, material: true, scaleminmax: true,
+    modstyle: true, modcolor: true, modselect: true, modmaterial: true
+};
+
+/**
+ * Top-level Tcl commands a visualization script may carry that this reader does
+ * not interpret, and the sentence the panel shows for each.
+ *
+ * These used to be dropped in silence: the reader returned on anything that was
+ * not `mol` or `color`, so a script whose labels, axes, graphics or measurement
+ * commands were a real part of the picture opened looking complete while those
+ * parts were missing. The project's rule is to report a substitution rather
+ * than perform one, so every such verb is named once per script.
+ *
+ * The table is deliberately about *display* commands. Tcl's own control flow
+ * (`if`, `proc`, `foreach` …) is a different case and is reported by
+ * `CONTROL_BLOCKS`, because what is lost there is a whole branch rather than
+ * one statement.
+ */
+const UNSUPPORTED_VERBS: { [verb: string]: string } = {
+    display: 'the "display" command is not supported: the projection, depth cueing and ' +
+        'rendering settings it states are not applied',
+    graphics: 'the "graphics" command is not supported: primitive shapes drawn with it are not shown',
+    label: 'the "label" command is not supported: atom, bond and angle labels drawn with it are not shown',
+    axes: 'the "axes" command is not supported: the axes locator is not drawn',
+    pbc: 'the "pbc" command is not supported: periodic images are not drawn',
+    source: 'the "source" command is not supported: only this script is read, the file it ' +
+        'would have executed is not',
+    play: 'the "play" command is not supported: the trajectory is navigated with the frame stepper',
+    animate: 'the "animate" command is not supported: the trajectory is navigated with the frame stepper',
+    measure: 'the "measure" command is not supported: the geometry it would have printed is ' +
+        'available from the measurement tools',
+    material: 'the top-level "material" command is not supported: only the material a ' +
+        'representation names is read',
+    render: 'the "render" command is not supported: use Save Image for a snapshot',
+    stage: 'the "stage" command is not supported: the scene is lit and framed by this viewer',
+    light: 'the "light" command is not supported: the scene is lit by this viewer',
+    mouse: 'the "mouse" command is not supported: mouse bindings are this viewer\'s own',
+    colorcategory: 'the "color category" command is not supported: category colours are not applied',
+    imd: 'the "imd" command is not supported: interactive MD connections are not drawn',
+    menu: 'the "menu" command is not supported: menus are this viewer\'s own'
+};
+
+/**
+ * `mol` subcommands the reader recognises as display operations but does not
+ * implement. Each is reported once per script, naming what the picture loses.
+ *
+ * The list is the reference renderer's own `mol` command set minus what this
+ * reader does implement (`new`, `addfile`, `addrep`, `delrep`, `delete`, `top`,
+ * `showrep`, `rename`, `representation`/`rep`, `default`, `color`, `selection`,
+ * `material`, `scaleminmax`, `modstyle`, `modcolor`, `modselect`,
+ * `modmaterial`). Anything not listed here at all is reported as an unknown
+ * operation rather than ignored.
+ */
+const UNSUPPORTED_MOL_OPS: { [op: string]: string } = {
+    on: 'mol on/off is not supported: every loaded molecule stays visible in the selector',
+    off: 'mol on/off is not supported: every loaded molecule stays visible in the selector',
+    drawframes: 'mol drawframes is not supported: every representation uses the loaded frame',
+    smoothrep: 'mol smoothrep is not supported: representations are not smoothed',
+    showperiodic: 'mol showperiodic is not supported: periodic images are not drawn',
+    clipplane: 'mol clipplane is not supported: clipping planes are not drawn',
+    addvol: 'mol addvol is not supported: volumetric data is not drawn',
+    delvol: 'mol delvol is not supported: volumetric data is not drawn',
+    reanalyze: 'mol reanalyze is not supported: the bonds are the ones the structure states',
+    bondsrecalc: 'mol bondsrecalc is not supported: bonds are perceived once when the file loads',
+    ssrecache: 'mol ssrecache is not supported: secondary structure is not computed',
+    fixatomorder: 'mol fixatomorder is not supported: the atom order is the file\'s own',
+    modforce: 'mol modforce is not supported: forces are not read',
+    modvel: 'mol modvel is not supported: velocities are not read',
+    modmass: 'mol modmass is not supported: masses come from the element table',
+    modcharge: 'mol modcharge is not supported: charges come from the file',
+    modradius: 'mol modradius is not supported: radii come from the representation',
+    modoccupancy: 'mol modoccupancy is not supported: occupancies come from the file',
+    modbeta: 'mol modbeta is not supported: the scalar column comes from the file',
+    addvolsets: 'mol addvolsets is not supported: volumetric data is not drawn',
+    listvol: 'mol listvol is not supported: volumetric data is not drawn'
+};
+
+/** The source-file options `mol new` and `mol addfile` share. */
+interface MolSourceOptions {
+    type: string;
+    /** `first` frame (0-based); -1 when the script states none. */
+    first: number;
+    /** `last` frame (0-based, -1 = the last one); -1 when the script states none. */
+    last: number;
+    /** `step` frame stride; 1 when the script states none. */
+    step: number;
+    /** `filebonds 0|1`; null when the script states none. */
+    fileBonds: boolean | null;
+    /** `autobonds 0|1`; null when the script states none. */
+    autoBonds: boolean | null;
+    /** A trailing molecule/molid token, when one is written. */
+    target: string | undefined;
+}
+
+/**
+ * Read the options both `mol new` and `mol addfile` accept.
+ *
+ * They are one grammar in the reference renderer — `type`, `first`, `last`,
+ * `step`, `filebonds`, `autobonds`, `waitfor`, `volsets`, `molid` — so they are
+ * read by one function. `mol new` used to look only for `type`, which is why a
+ * script asking for a frame range or `autobonds 0` silently got neither while
+ * the same options on `mol addfile` worked.
+ *
+ * A value that does not parse is left at its default rather than turning the
+ * whole command into a malformed one: the reference renderer would raise an
+ * error, but a viewer that opens the structure is more useful than one that
+ * refuses the file, and the picture it draws is the one the rest of the line
+ * asked for.
+ */
+function parseMolSourceOptions(tokens: string[], from: number): MolSourceOptions {
+    const out: MolSourceOptions = {
+        type: '', first: -1, last: -1, step: 1, fileBonds: null, autoBonds: null,
+        target: undefined
+    };
+    const flag = function (token: string): boolean | null {
+        if (/^(0|no|off|false)$/i.test(token)) return false;
+        if (/^(1|yes|on|true)$/i.test(token)) return true;
+        return null;
+    };
+    let i = from;
+    while (i < tokens.length) {
+        const key = tokens[i].toLowerCase();
+        if (key === 'type' && i + 1 < tokens.length) {
+            out.type = tokens[i + 1];
+            i += 2;
+            continue;
+        }
+        if ((key === 'first' || key === 'last' || key === 'step') && i + 1 < tokens.length) {
+            const value = parseInt(tokens[i + 1], 10);
+            if (!isNaN(value)) {
+                if (key === 'first') out.first = value;
+                else if (key === 'last') out.last = value;
+                else out.step = value;
+            }
+            i += 2;
+            continue;
+        }
+        if ((key === 'filebonds' || key === 'autobonds') && i + 1 < tokens.length) {
+            const state = flag(tokens[i + 1]);
+            if (state !== null) {
+                if (key === 'filebonds') out.fileBonds = state;
+                else out.autoBonds = state;
+            }
+            i += 2;
+            continue;
+        }
+        if ((key === 'waitfor' || key === 'volsets') && i + 1 < tokens.length) {
+            i += 2;
+            continue;
+        }
+        if (key === 'molid' && i + 1 < tokens.length) {
+            out.target = tokens[i + 1];
+            i += 2;
+            continue;
+        }
+        // A lone token after the options is the molecule, as in VMD.
+        out.target = tokens[i];
+        i++;
+    }
+    return out;
+}
+
 export function parseTcl(content: string): TclParseResult {
     // The script is split into commands, not lines: a `;` separates two commands
     // on one line, a backslash continues one on the next, and `{…}` may span
@@ -1131,7 +1399,19 @@ export function parseTcl(content: string): TclParseResult {
     const commands = splitTclCommands(content);
     const scene: VmdScene = { molecules: [], colorScaleMethod: 'RGB' };
     const groups: AtomGroup[] = [];
-    const scriptWarnings: string[] = [];
+    const scriptWarnings: VmdWarning[] = [];
+    // One report per statement, whatever the kind: the same verb repeated for
+    // four molecules is one thing the script asked for and one thing the user
+    // needs to read.
+    const reportedCommands: { [key: string]: boolean } = {};
+    /** Report one statement the picture cannot honour, once per key. */
+    const note = function (key: string, text: string, kind: VmdWarningKind, molecule?: number): void {
+        if (reportedCommands[key]) return;
+        reportedCommands[key] = true;
+        const item: VmdWarning = { text: text, kind: kind };
+        if (typeof molecule === 'number' && molecule >= 0) item.molecule = molecule;
+        scriptWarnings.push(item);
+    };
 
     let sourceFile = '';
     let sourceType = '';
@@ -1174,7 +1454,6 @@ export function parseTcl(content: string): TclParseResult {
     // again must not make the script look like one that only names a structure:
     // the default rep the reference renderer keeps drawing is still there.
     const repsAdded: boolean[] = [];
-    const reportedOps: { [note: string]: boolean } = {};
     const reportedBlocks: { [verb: string]: boolean } = {};
     const repIndex = function (molIndex: number, vmdIndex: number): number {
         return defaultReps[molIndex] ? vmdIndex - 1 : vmdIndex;
@@ -1203,14 +1482,6 @@ export function parseTcl(content: string): TclParseResult {
     const touchDefault = function (molIndex: number, written: number): void {
         if (written === 0 && defaultReps[molIndex]) defaultTouched[molIndex] = true;
     };
-    /** Operations whose effect on the picture this viewer does not implement. */
-    const UNSUPPORTED_OPS: { [op: string]: string } = {
-        on: 'mol on/off is not supported: every loaded molecule stays visible in the selector',
-        off: 'mol on/off is not supported: every loaded molecule stays visible in the selector',
-        drawframes: 'mol drawframes is not supported: every representation uses the loaded frame',
-        smoothrep: 'mol smoothrep is not supported: representations are not smoothed',
-        showperiodic: 'mol showperiodic is not supported: periodic images are not drawn'
-    };
 
     for (let ci = 0; ci < commands.length; ci++) {
         const tokens = tokenize(commands[ci], variables);
@@ -1232,13 +1503,16 @@ export function parseTcl(content: string): TclParseResult {
         // that the body was not read rather than drawing nothing in silence.
         if (CONTROL_BLOCKS[verb] && /\b(?:mol|color)\s+/i.test(commands[ci]) && !reportedBlocks[verb]) {
             reportedBlocks[verb] = true;
-            scriptWarnings.push('a "' + verb + '" block contains mol/color commands that were not read: ' +
-                'Tcl control flow is not interpreted');
+            note('block|' + verb,
+                'a "' + verb + '" block contains mol/color commands that were not read: ' +
+                'Tcl control flow is not interpreted', 'command');
         }
 
         if (verb === 'color') {
             const sub = (tokens[1] || '').toLowerCase();
+            let handled = false;
             if (sub === 'display' && (tokens[2] || '').toLowerCase() === 'background') {
+                handled = true;
                 const written = tokens[3] || '';
                 const name = written.toLowerCase();
                 if (Object.prototype.hasOwnProperty.call(VMD_COLOR_NAMES, name)) {
@@ -1259,8 +1533,10 @@ export function parseTcl(content: string): TclParseResult {
                     }
                 }
             } else if (sub === 'scale' && (tokens[2] || '').toLowerCase() === 'method') {
+                handled = true;
                 scene.colorScaleMethod = tokens[3] || 'RGB';
             } else if (sub === 'change' && (tokens[2] || '').toLowerCase() === 'rgb') {
+                handled = true;
                 const id = parseInt(tokens[3], 10);
                 const r = parseFloat(tokens[4]), g = parseFloat(tokens[5]), b = parseFloat(tokens[6]);
                 if (!isNaN(id) && !isNaN(r) && !isNaN(g) && !isNaN(b)) {
@@ -1269,10 +1545,34 @@ export function parseTcl(content: string): TclParseResult {
                     scene.colorOverrides[((id % size) + size) % size] = '#' + toHexByte(r) + toHexByte(g) + toHexByte(b);
                 }
             }
+            if (!handled) {
+                // `color category`, `color Name <element> <rgb>` and the rest of
+                // the renderer's colour command set change the picture and are
+                // not applied; naming them is better than a script that looks
+                // honoured.
+                note('color|' + sub,
+                    'color ' + (sub || '(empty)') + ' is not supported: only Display Background, ' +
+                    'scale method and change rgb are applied', 'color');
+            }
             continue;
         }
 
-        if (verb !== 'mol') continue;
+        if (verb !== 'mol') {
+            // A display command this reader does not interpret used to be
+            // dropped without a word — `display`, `graphics`, `label`, `axes`,
+            // `pbc`, `measure`, `animate` and their like simply vanished, which
+            // reads exactly like a script that never asked for them. Every such
+            // verb is now named once per script. `set` and the control blocks
+            // were handled above.
+            const unsupportedVerb = UNSUPPORTED_VERBS[verb];
+            if (unsupportedVerb) note('verb|' + verb, unsupportedVerb, 'command');
+            else if (verb !== 'set') {
+                note('verb|' + verb,
+                    'the "' + verb + '" command is not a display command this reader implements: ' +
+                    'it was ignored', 'command');
+            }
+            continue;
+        }
         const op = (tokens[1] || '').toLowerCase();
 
         if (op === 'new') {
@@ -1281,19 +1581,33 @@ export function parseTcl(content: string): TclParseResult {
             // structure that does not exist.
             const writtenFile = tokens[2] || '';
             const file = /^atoms$/i.test(writtenFile) ? '' : writtenFile;
-            let type = '';
-            for (let i = 3; i < tokens.length - 1; i++) {
-                if (tokens[i].toLowerCase() === 'type') { type = tokens[i + 1]; break; }
-            }
+            // `mol new <file> [type t] [first n] [last n] [step n]
+            // [filebonds 0|1] [autobonds 0|1] [waitfor all] [molid]` — the same
+            // option set `mol addfile` carries, and the one the toolchain's own
+            // scripts write (`type pdb first 0 last -1 step 1 filebonds 1
+            // autobonds 1 waitfor all`). Only `type` used to be read, so a
+            // script that asked for a frame range or turned bond perception off
+            // got neither; the options are now recorded on the molecule and the
+            // host applies them when it loads the structure.
+            const options = parseMolSourceOptions(tokens, 3);
             if (file && (file.indexOf('$') >= 0 || file.indexOf('[') >= 0)) {
                 // An undefined variable or a command substitution is kept as
                 // written, and the path it stands for cannot be opened; say so
                 // instead of reporting that a file with that odd name is
                 // missing.
-                scriptWarnings.push('mol new names "' + file + '", which still contains a Tcl variable ' +
-                    'or command substitution: only a literal path is read');
+                note('molnew|var|' + file,
+                    'mol new names "' + file + '", which still contains a Tcl variable ' +
+                    'or command substitution: only a literal path is read',
+                    'file', scene.molecules.length);
             }
-            const molecule: VmdMolecule = { sourceFile: file, sourceType: type, label: file, reps: [] };
+            const molecule: VmdMolecule = {
+                sourceFile: file, sourceType: options.type, label: file, reps: []
+            };
+            if (options.first >= 0) molecule.firstFrame = options.first;
+            if (options.last >= 0) molecule.lastFrame = options.last;
+            if (options.step > 0 && options.step !== 1) molecule.frameStep = options.step;
+            if (options.fileBonds !== null) molecule.fileBonds = options.fileBonds;
+            if (options.autoBonds !== null) molecule.autoBonds = options.autoBonds;
             scene.molecules.push(molecule);
             moleculeIds.push(nextMoleculeId++);
             currentIndex = scene.molecules.length - 1;
@@ -1302,7 +1616,7 @@ export function parseTcl(content: string): TclParseResult {
             repsAdded.push(false);
             if (!sourceFile && file) {
                 sourceFile = file;
-                sourceType = type;
+                sourceType = options.type;
             }
             pending = null;
             continue;
@@ -1316,51 +1630,15 @@ export function parseTcl(content: string): TclParseResult {
             // frame exactly as it does to the structure.
             const file = tokens[2] || '';
             if (!file) continue;
-            let type = '';
-            let first = -1;
-            let last = -1;
-            let stride = 1;
-            let target: string | undefined;
-            let i = 3;
-            while (i < tokens.length) {
-                const key = tokens[i].toLowerCase();
-                if (key === 'type' && i + 1 < tokens.length) {
-                    type = tokens[i + 1];
-                    i += 2;
-                    continue;
-                }
-                if ((key === 'first' || key === 'last' || key === 'step') && i + 1 < tokens.length) {
-                    const value = parseInt(tokens[i + 1], 10);
-                    if (!isNaN(value)) {
-                        if (key === 'first') first = value;
-                        else if (key === 'last') last = value;
-                        else stride = value;
-                    }
-                    i += 2;
-                    continue;
-                }
-                if ((key === 'waitfor' || key === 'filebonds' || key === 'autobonds' ||
-                    key === 'volsets') && i + 1 < tokens.length) {
-                    i += 2;
-                    continue;
-                }
-                if (key === 'molid' && i + 1 < tokens.length) {
-                    target = tokens[i + 1];
-                    i += 2;
-                    continue;
-                }
-                // A lone token after the options is the molecule, as in VMD.
-                target = tokens[i];
-                i++;
-            }
-            const molIndex = targetMolecule(target);
+            const options = parseMolSourceOptions(tokens, 3);
+            const molIndex = targetMolecule(options.target);
             if (molIndex < 0) continue;
             const molecule = scene.molecules[molIndex];
             if (!molecule.frameFiles) molecule.frameFiles = [];
-            const spec: VmdFrameFile = { file: file, type: type };
-            if (first >= 0) spec.first = first;
-            if (last >= 0) spec.last = last;
-            if (stride > 0) spec.step = stride;
+            const spec: VmdFrameFile = { file: file, type: options.type };
+            if (options.first >= 0) spec.first = options.first;
+            if (options.last >= 0) spec.last = options.last;
+            if (options.step > 0) spec.step = options.step;
             molecule.frameFiles.push(spec);
             continue;
         }
@@ -1597,11 +1875,20 @@ export function parseTcl(content: string): TclParseResult {
         }
 
         // A molecule command the picture would change and this viewer does not
-        // implement is reported once, instead of being dropped in silence.
-        const unsupported = UNSUPPORTED_OPS[op];
-        if (unsupported && !reportedOps[unsupported]) {
-            reportedOps[unsupported] = true;
-            scriptWarnings.push(unsupported);
+        // implement is reported once, instead of being dropped in silence. An
+        // operation the tables do not know at all is reported too: a script
+        // that asks for something this reader has never heard of is exactly the
+        // case where silence would look like success.
+        const unsupported = UNSUPPORTED_MOL_OPS[op];
+        if (unsupported) {
+            // Keyed by the sentence, not by the verb: `mol on` and `mol off`
+            // are one limitation of the picture and are stated once, exactly as
+            // they were before the table was split up.
+            note('molop|' + unsupported, unsupported, 'command', currentIndex);
+        } else if (!KNOWN_MOL_OPS[op]) {
+            note('molop|' + op,
+                'mol ' + (op || '(empty)') + ' is not a command this reader implements: it was ignored',
+                'command', currentIndex);
         }
     }
 

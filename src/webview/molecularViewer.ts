@@ -10,12 +10,12 @@ import {
     readFchkColumn, FchkOrbitals, detectBinaryTrajectory, isTrajectoryFileName,
     looksLikeBinaryTrajectory, parseStructuredProgramOutput
 } from '../parsers/index';
-import { ensureBonds } from '../tools/bondDetector';
+import { ensureBonds, detectBonds } from '../tools/bondDetector';
 import { addHydrogens } from '../tools/addHydrogens';
 import { beginOptimization, MmHistoryPoint, MmOptimizeResult, MmSession } from '../tools/mmOptimizer';
 import { smilesTo3dSafe, validateSmiles } from '../tools/smilesTo3d';
 import { CavitySurfaceTask, GridQuality, OrbitalSurfaceTask, SurfaceTask } from '../tools/orbitalMesh';
-import { MolecularData, AtomGroup, OptStep, NormalMode, OptThresholds, VmdScene, OrbitalLevels, SolventCavity, LogPathways } from '../types';
+import { MolecularData, AtomGroup, OptStep, NormalMode, OptThresholds, VmdScene, VmdMolecule, OrbitalLevels, SolventCavity, LogPathways } from '../types';
 import {
     LoadProgress, decodeText, readFileWithProgress, LOAD_PROGRESS_MIN_BYTES,
     VIEW_PROGRESS_MIN_ATOMS, fileSize, wantsLoadProgress, yieldToHost, progressRange,
@@ -163,6 +163,71 @@ const SAVE_AS_FORMATS: { [extension: string]: string } = {
     '.in': 'qe',
     '.inp': 'orca'
 };
+
+/**
+ * Apply a `mol new` line's bond policy to a loaded structure.
+ *
+ * The reference renderer reads bonds from two sources: the file's own bond
+ * records (`filebonds`) and a distance-based perception pass (`autobonds`).
+ * This viewer's loader always did both — `ensureBonds` keeps a file's authored
+ * bonds and perceives the rest — which is the renderer's default and the
+ * behaviour every script that says nothing expects. A script that turns either
+ * one off gets it turned off here:
+ *
+ *   * `filebonds 0` drops the file's bond records, so the bonds are perceived
+ *     from the geometry instead (`hasExplicitBonds` cleared);
+ *   * `autobonds 0` keeps exactly the bonds the file states and perceives
+ *     nothing, so a file that states none ends up unbonded;
+ *   * both off is unbonded, which is what the renderer draws.
+ *
+ * The `statedBonds` merge (`SSBOND`) follows the file's bond records, because
+ * that is what it is: a bond the file states.
+ */
+function applyMolBondPolicy(data: MolecularData, molecule: VmdMolecule): void {
+    const fileBonds = molecule.fileBonds;
+    const autoBonds = molecule.autoBonds;
+    if (fileBonds === undefined && autoBonds === undefined) return;
+    const keepFile = fileBonds !== false;
+    const perceive = autoBonds !== false;
+    if (keepFile && perceive) return;
+    if (!keepFile) {
+        // The file's records go first: what is left is the geometry.
+        data.bonds = [];
+        data.hasExplicitBonds = false;
+        data.statedBonds = undefined;
+        if (data.crystal) data.crystal.fileBonds = undefined;
+        if (!perceive) return;
+        data.bonds = detectBonds(data.atoms, data.charge);
+        return;
+    }
+    // `autobonds 0`: only what the file stated survives. A file that states no
+    // bond records has nothing to keep, so the structure is drawn unbonded.
+    if (!data.hasExplicitBonds) {
+        data.bonds = [];
+    }
+    data.statedBonds = undefined;
+    if (data.crystal && !data.crystal.fileBonds) data.crystal.baseBonds = [];
+}
+
+/**
+ * The frame range `mol new … first/last/step` names inside a file that holds
+ * `count` frames.
+ *
+ * The numbers are 0-based and `last` may be -1 for "the last frame", which is
+ * what the toolchain's own scripts write. A range outside the file is clamped
+ * rather than rejected: the frames that do exist are the ones that can be shown,
+ * and the caller reports when the range selects none of them.
+ */
+function frameRangeOf(molecule: VmdMolecule, count: number): { first: number; last: number; step: number } {
+    let first = typeof molecule.firstFrame === 'number' && molecule.firstFrame >= 0 ? molecule.firstFrame : 0;
+    let last = typeof molecule.lastFrame === 'number' && molecule.lastFrame >= 0
+        ? molecule.lastFrame : count - 1;
+    if (first >= count) first = count - 1;
+    if (last >= count) last = count - 1;
+    if (last < first) last = first;
+    const step = typeof molecule.frameStep === 'number' && molecule.frameStep > 0 ? molecule.frameStep : 1;
+    return { first: Math.max(0, first), last: Math.max(0, last), step: step };
+}
 
 export class MolecularViewerProvider implements vscode.CustomEditorProvider<MolecularDocument> {
     /** The panel showing each open document (one, see the registration). */
@@ -783,8 +848,7 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
      * are skipped with a warning instead of failing the whole script, and the
      * first one that does load becomes the document's structure.
      */
-    private async loadTclScene(scene: VmdScene, scriptUri: vscode.Uri, reportFraction?: (fraction: number, message?: string) => void): Promise<{
-        payload: VmdPayload;
+    private async loadTclScene(scene: VmdScene, scriptUri: vscode.Uri, reportFraction?: (fraction: number, message?: string) => void): Promise<{        payload: VmdPayload;
         data: MolecularData;
         frames: (LogFrame | OrcaFrame)[];
         optSteps?: OptStep[];
@@ -824,21 +888,42 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             }
             const sourceUri = resolveVmdSource(scriptUri, molecule.sourceFile);
             if (!sourceUri) {
-                payload.warnings.push('mol new without a structure file was skipped');
+                payload.warnings.push({
+                    text: 'mol new without a structure file was skipped',
+                    kind: 'file', molecule: i
+                });
                 continue;
             }
             let loaded: LoadedStructure;
             try {
-                loaded = await loadStructureFile(sourceUri);
+                // The `type` the script stated is a hint: a format this loader
+                // knows selects its reader whatever the extension says, and an
+                // unknown one is reported on the structure while the file is
+                // still detected from its extension and content.
+                loaded = await loadStructureFile(sourceUri, molecule.sourceType);
             } catch (e) {
                 const msg = e instanceof Error ? e.message : String(e);
-                payload.warnings.push('could not read ' + molecule.sourceFile + ': ' + msg);
+                payload.warnings.push({
+                    text: 'could not read ' + molecule.sourceFile + ': ' + msg,
+                    kind: 'file', molecule: i
+                });
                 continue;
             }
             if (loaded.error || loaded.data.atoms.length === 0) {
-                payload.warnings.push('no structure found in ' + molecule.sourceFile);
+                payload.warnings.push({
+                    text: 'no structure found in ' + molecule.sourceFile,
+                    kind: 'file', molecule: i
+                });
                 continue;
             }
+            // `mol new … filebonds 0|1` and `autobonds 0|1` decide how the
+            // bonds of this molecule are read: filebonds off drops the file's
+            // own bond records (a PDB `CONECT` table, a MOL2 bond block), and
+            // autobonds off refuses to perceive the ones the file does not
+            // state. Absent means the reference renderer's default — use the
+            // file's bonds, then perceive the rest — which is what the loader
+            // already did.
+            applyMolBondPolicy(loaded.data, molecule);
             if (!first) first = loaded;
             // The frames the molecule can navigate: the geometry of a structure
             // file that itself states several (a log opened through a script),
@@ -848,17 +933,28 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             const frames: TrajectoryFramePayload[] = [];
             const frameSources: string[] = [];
             if (loaded.frames.length > 1) {
-                for (const frame of loaded.frames) {
+                // `mol new … first/last/step` names the frames of the structure
+                // file itself. A single-frame file ignores the range, exactly as
+                // the reference renderer does; a multi-frame one is read through
+                // it, and a range that keeps one frame still keeps that frame.
+                const range = frameRangeOf(molecule, loaded.frames.length);
+                let kept = 0;
+                for (let fi = range.first; fi <= range.last; fi += range.step) {
+                    const frame = loaded.frames[fi];
+                    if (!frame) continue;
                     if (frame.atoms.length !== loaded.data.atoms.length) {
-                        payload.warnings.push(molecule.sourceFile + ' has a frame with ' +
-                            frame.atoms.length + ' atoms where the structure has ' +
-                            loaded.data.atoms.length + ': that frame was skipped');
+                        payload.warnings.push({
+                            text: molecule.sourceFile + ' has a frame with ' +
+                                frame.atoms.length + ' atoms where the structure has ' +
+                                loaded.data.atoms.length + ': that frame was skipped',
+                            kind: 'file', molecule: i
+                        });
                         continue;
                     }
                     const xyz: number[] = [];
                     for (const atom of frame.atoms) xyz.push(atom.x, atom.y, atom.z);
                     const item: TrajectoryFramePayload = {
-                        stepLabel: frame.stepLabel || ('Frame ' + (frames.length + 1)),
+                        stepLabel: frame.stepLabel || ('Frame ' + (kept + 1)),
                         xyz: xyz
                     };
                     const meta = frame as {
@@ -869,12 +965,27 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                     if (typeof meta.optStep === 'number') item.optStep = meta.optStep;
                     if (typeof meta.scanPoint === 'number') item.scanPoint = meta.scanPoint;
                     frames.push(item);
+                    kept++;
                 }
                 if (frames.length > 0) frameSources.push(molecule.sourceFile);
+            } else if (loaded.frames.length === 1 && molecule.firstFrame !== undefined &&
+                (molecule.firstFrame > 0 || (molecule.lastFrame !== undefined && molecule.lastFrame === 0))) {
+                // A single-frame structure with a range that excludes frame 0
+                // names no frame at all. The structure is still on screen — it
+                // is the only geometry the file holds — and the range is
+                // reported rather than silently applied to nothing.
+                payload.warnings.push({
+                    text: 'mol new first ' + molecule.firstFrame +
+                        ' selects no frame of ' + molecule.sourceFile + ', which holds one: ' +
+                        'its only structure is shown',
+                    kind: 'file', molecule: i
+                });
             }
             for (const spec of molecule.frameFiles || []) {
                 const result = await loadVmdFrames(scriptUri, spec, loaded.data.atoms.length);
-                payload.warnings.push(...result.warnings);
+                for (const note of result.warnings) {
+                    payload.warnings.push({ text: note, kind: 'file', molecule: i });
+                }
                 if (result.frames.length === 0) continue;
                 frames.push(...result.frames);
                 frameSources.push(spec.file);

@@ -78,20 +78,82 @@ export async function loadFchkStructure(
     return data;
 }
 
-/** Load and parse one structure file (any supported format). */
-export async function loadStructureFile(uri: vscode.Uri): Promise<LoadedStructure> {
+/**
+ * The file formats a VMD script's `mol new â€?type <t>` can name, mapped to the
+ * extension this loader already dispatches on.
+ *
+ * The reference renderer's type names are its own (`pdb`, `mol2`, `xyz`,
+ * `lammps`, `cube`, `dcd` â€? and mostly match the extension, but not always:
+ * `gromacs` is a `.gro`, `lammpstrj` is a LAMMPS dump, `parm7`/`parm` are
+ * Amber topologies this viewer does not read at all. The table is what turns a
+ * stated type into the extension the readers below recognise.
+ */
+const TYPE_EXTENSIONS: { [type: string]: string } = {
+    pdb: 'pdb', ent: 'pdb',
+    mol2: 'mol2', mol: 'mol', sdf: 'mol',
+    xyz: 'xyz', trr: 'trr', xtc: 'xtc', dcd: 'dcd', trj: 'trj',
+    gro: 'gro', gromacs: 'gro',
+    cube: 'cube', cub: 'cube',
+    cif: 'cif',
+    vasp: 'vasp', poscar: 'vasp', contcar: 'vasp',
+    fchk: 'fchk', fch: 'fchk',
+    coord: 'coord', turbomole: 'coord',
+    vesta: 'vesta',
+    lammps: 'lammpstrj', lammpstrj: 'lammpstrj', dump: 'lammpstrj',
+    outcar: 'outcar', xdatcar: 'xdatcar', vasprun: 'xml',
+    gjf: 'gjf', com: 'gjf', gaussian: 'gjf',
+    inp: 'inp', orca: 'inp',
+    pwi: 'pwi', pwo: 'pwo',
+    stru: 'stru', abacus: 'stru',
+    abi: 'abi', abo: 'abo',
+    mop: 'mop', mopac: 'mop',
+    molden: 'molden', npy: 'npy', raw: 'raw',
+    extxyz: 'extxyz'
+};
+
+/**
+ * The extension a `mol new â€?type <t>` should be read as, or '' when the type
+ * names no format this loader knows.
+ *
+ * An empty answer is not a failure: the loader then falls back to the file's
+ * own extension and, failing that, to content detection â€?which is what every
+ * path did before the type was read at all.
+ */
+export function extensionForType(type: string): string {
+    const key = (type || '').trim().toLowerCase();
+    if (key === '') return '';
+    return TYPE_EXTENSIONS[key] || '';
+}
+
+/**
+ * Load and parse one structure file (any supported format).
+ *
+ * `formatHint` is the `type` a VMD script's `mol new` stated for this file. It
+ * is a *hint*: a type this loader knows selects the reader for that format even
+ * when the file's extension says something else (`mol new run.out type pdb`
+ * reads it as a PDB), and a type it does not know is reported and the file is
+ * detected by its extension and content exactly as before. That is the
+ * reference renderer's own precedence â€?the stated type wins â€?without letting a
+ * mistyped script turn a readable file into an empty canvas.
+ */
+export async function loadStructureFile(uri: vscode.Uri, formatHint?: string): Promise<LoadedStructure> {
+    const hinted = extensionForType(formatHint || '');
+    const unknownHint = !!(formatHint || '').trim() && hinted === '';
     const fileName = uri.path.split('/').pop() || 'unknown.xyz';
     const ext = fileName.toLowerCase().split('.').pop() || '';
+    // The extension every dispatch below reads: the hinted one when the script
+    // named a format this loader knows, the file's own otherwise.
+    const readExt = hinted || ext;
     // A formatted checkpoint is streamed by its own reader, not read as text:
     // it is what keeps a VMD script naming a large `.fchk` from allocating it
     // twice before the parser sees it.
-    if (ext === 'fchk' || ext === 'fch') {
+    if (readExt === 'fchk' || readExt === 'fch') {
         return { data: await loadFchkStructure(uri, fileName), frames: [] };
     }
     const content = await vscode.workspace.fs.readFile(uri);
     const binaryFormat = detectBinaryTrajectory(content);
     const binaryUnsupported = !binaryFormat &&
-        (isTrajectoryFileName(fileName) || ext === 'trj') &&
+        (isTrajectoryFileName(fileName) || readExt === 'trj') &&
         looksLikeBinaryTrajectory(content);
     if (binaryUnsupported) {
         return {
@@ -118,10 +180,10 @@ export async function loadStructureFile(uri: vscode.Uri): Promise<LoadedStructur
     // structured result is kept and used below instead of being probed here
     // and parsed again by `parseFile`.
     let structuredData: MolecularData | undefined;
-    if (ext === 'log' || ext === 'out') {
+    if (readExt === 'log' || readExt === 'out') {
         structuredData = parseStructuredProgramOutput(text, options) || undefined;
     }
-    if ((ext === 'log' || ext === 'out') && !structuredData) {
+    if ((readExt === 'log' || readExt === 'out') && !structuredData) {
         const logResult = parseLogFile(text, fileName);
         if (logResult.frames.length === 0) {
             return { data: { atoms: [], bonds: [], title: 'No structures found', hasExplicitBonds: false,
@@ -156,7 +218,7 @@ export async function loadStructureFile(uri: vscode.Uri): Promise<LoadedStructur
     // it: the first frame is the structure and every frame travels with it, so
     // `mol new traj.xyz` (and a script naming one) gets the same frame stepper
     // an appended `mol addfile` gets.
-    if ((ext === 'xyz' || ext === 'trj') && !isExtXyz(parsedText)) {
+    if ((readExt === 'xyz' || readExt === 'trj') && !isExtXyz(parsedText)) {
         const trajectory = parseXyzTrajectory(parsedText);
         if (trajectory.frames.length > 1) {
             const frames: LogFrame[] = trajectory.frames.map(function (frame, k) {
@@ -177,10 +239,14 @@ export async function loadStructureFile(uri: vscode.Uri): Promise<LoadedStructur
                 hasExplicitBonds: false
             });
             data.filePath = uri.fsPath;
-            return { data: data, frames: frames };
+            const result: LoadedStructure = { data: data, frames: frames };
+            if (unknownHint) {
+                data.warnings = (data.warnings || []).concat(hintWarning(formatHint || ''));
+            }
+            return result;
         }
     }
-    const parsed = structuredData || parseFile(parsedText, fileName, options);
+    const parsed = structuredData || parseFile(parsedText, parseNameFor(fileName, readExt, ext), options);
     let data: MolecularData;
     if (parsed.crystal) {
         parsed.bonds = [];
@@ -190,6 +256,33 @@ export async function loadStructureFile(uri: vscode.Uri): Promise<LoadedStructur
         data = ensureBonds(parsed);
     }
     applySetupWarnings(data, setup);
+    // A `type` this loader does not know is reported on the structure it names:
+    // the file was still read (by extension and content), so the picture is
+    // there, but the user has to be able to see that the script's own statement
+    // was not honoured.
+    if (unknownHint) data.warnings = (data.warnings || []).concat(hintWarning(formatHint || ''));
     data.filePath = setup && setup.reference ? setup.reference.uri.fsPath : uri.fsPath;
     return { data: data, frames: [] };
+}
+
+/** The sentence a `mol new â€?type <t>` this loader cannot read produces. */
+function hintWarning(type: string): string {
+    return 'mol new states type "' + String(type).trim() + '", which is not a format this viewer ' +
+        'reads: the file was detected from its extension and content instead';
+}
+
+/**
+ * The name `parseFile` dispatches on when a `type` was stated.
+ *
+ * `parseFile` picks its reader from the extension of the name it is given, so a
+ * hinted format reaches the right reader by handing it a name carrying that
+ * extension. The rest of the name is kept (a `.pdb` read as `mol2` still says
+ * which file it came from in its title and its warnings), and a file whose
+ * extension already matches keeps its own name to the character, so nothing
+ * about the unhinted path changes.
+ */
+function parseNameFor(fileName: string, readExt: string, ownExt: string): string {
+    if (readExt === ownExt || readExt === '') return fileName;
+    const stem = ownExt === '' ? fileName : fileName.slice(0, -(ownExt.length + 1));
+    return stem + '.' + readExt;
 }

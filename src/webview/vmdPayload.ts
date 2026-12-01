@@ -369,7 +369,9 @@ export function buildVmdMoleculePayload(
     });
 
     const segments: VmdSegmentPayload[] = resolved.segments.map(function (s, i) {
-        const item: VmdSegmentPayload = { color: s.color, indices: s.indices.slice(), probe: s.probe, label: s.label };
+        const item: VmdSegmentPayload = {
+            color: s.color, indices: s.indices.slice(), probe: s.probe, label: s.label, rep: s.rep
+        };
         const egg = eggs ? eggs[i] : null;
         if (egg) {
             item.egg = { name: egg.name, units: egg.units.slice() };
@@ -383,6 +385,7 @@ export function buildVmdMoleculePayload(
         const selection = resolveSelection(rep.selection, data.atoms);
         const item: VmdRepPayload = {
             style: rep.style,
+            styleArgs: rep.styleArgs ? rep.styleArgs.slice() : [],
             colorMode: rep.colorMode,
             material: rep.material,
             selection: rep.selection,
@@ -391,6 +394,12 @@ export function buildVmdMoleculePayload(
         if (typeof rep.colorArg === 'number') item.colorArg = rep.colorArg;
         if (typeof rep.scaleMin === 'number') item.scaleMin = rep.scaleMin;
         if (typeof rep.scaleMax === 'number') item.scaleMax = rep.scaleMax;
+        // A rep that selects a proper subset ships the indices, so the card can
+        // highlight exactly the atoms it draws; one that selects everything
+        // leaves them out and the page highlights the whole structure.
+        if (selection.indices !== null && selection.indices.length !== total) {
+            item.indices = selection.indices.slice();
+        }
         if (rep.hidden === true) item.hidden = true;
         return item;
     });
@@ -412,6 +421,7 @@ export function buildVmdMoleculePayload(
         gjfMeta: data.gjfMeta,
         parseWarnings: data.warnings && data.warnings.length > 0 ? data.warnings.slice() : undefined
     };
+    if (resolved.legend) payload.legend = resolved.legend;
     if (frames && frames.length > 0) {
         payload.frames = frames;
         if (frameSource) payload.frameSource = frameSource;

@@ -171,6 +171,25 @@ function vmdCopyRecords(list){
     }
     return out;
 }
+// A script's warnings are structured records ({text, kind, rep?, molecule?}),
+// not sentences: the kind is what the panel groups them by and the indices are
+// what let a report jump to the representation or molecule it is about. Every
+// place that only wants the words goes through here, so a warning added later
+// can never print as "[object Object]".
+function vmdWarningText(w){
+    if(w==null)return '';
+    if(typeof w==='string')return w;
+    return (typeof w.text==='string')?w.text:String(w);
+}
+function vmdWarningList(list){
+    var out=[];
+    if(!list)return out;
+    for(var i=0;i<list.length;i++){
+        var t=vmdWarningText(list[i]);
+        if(t!=='')out.push(t);
+    }
+    return out;
+}
 if(VMD){
     VMD.activeSegments=(VMD.molecules[0]&&VMD.molecules[0].segments)||[];
     MD.atoms=vmdCopyRecords(VMD.molecules[0]&&VMD.molecules[0].atoms);
@@ -601,7 +620,11 @@ function updateMolInfo(){
         var hiddenReps=0;
         vm.reps.forEach(function(r){if(r.hidden)hiddenReps++});
         var styleText=Object.keys(styles).map(function(k){return k+'×'+styles[k]}).join(', ');
-        html+='<br>VMD script: '+vm.reps.length+' rep'+(vm.reps.length===1?'':'s')+(styleText?' ('+styleText+')':'')+(hiddenReps?' ('+hiddenReps+' hidden)':'');
+        // The count and the style histogram stay (they are the one-line answer
+        // "what is this script made of"); the card behind the Reps button is
+        // where each representation is read in full, so this line points at it.
+        var repHint=vm.reps.length?' — open Reps for each one':'';
+        html+='<br>VMD script: '+vm.reps.length+' rep'+(vm.reps.length===1?'':'s')+(styleText?' ('+styleText+')':'')+(hiddenReps?' ('+hiddenReps+' hidden)':'')+repHint;
         html+='<br>Colour: '+VMD.colorScaleMethod;
         // The material a representation names is part of the recipe the script
         // states. Nothing is drawn differently for it (every material is opaque
@@ -613,7 +636,11 @@ function updateMolInfo(){
         if(matText)html+='<br>Material: '+escapeHtml(matText);
         if(vm.segments.length)html+='<br>Surfaces: '+vm.segments.length;
         if(vm.frames&&vm.frames.length)html+='<br>Trajectory: '+vm.frames.length+' frame'+(vm.frames.length===1?'':'s')+(vm.frameSource?' ('+escapeHtml(vm.frameSource)+')':'');
-        var warns=(VMD.warnings||[]).concat(vm.warnings||[]);
+        // The scalar ramp the spheres are painted with, drawn right here: the
+        // colours are meaningless without the numbers at the two ends.
+        var legendHtml=scalarLegendHtml(vm.legend);
+        if(legendHtml)html+='<br>'+legendHtml;
+        var warns=vmdWarningList((VMD.warnings||[]).concat(vm.warnings||[]));
         // The count alone says something was not drawn as written; the list is
         // what says what, so it rides in the tooltip of the same line.
         if(warns.length)html+='<br><span style="color:#e8a33d" title="'+escapeHtml(warns.join('\n'))+'">⚠ '+warns.length+' script warning'+(warns.length===1?'':'s')+'</span>';
@@ -4241,6 +4268,432 @@ function wireSurfaceButton(){
     btn.addEventListener('click',function(){openSurfacePanel()});
 }
 
+// ===== Scalar colour legend =====
+// A representation coloured by a scalar channel (Beta, Occupancy, Index,
+// Position, Mass) paints every atom from one number, and the host resolves the
+// two values the ends of the ramp stand for. Without them the picture says
+// "some atoms are more blue than others" and nothing else — the reference
+// renderer's own Color Scale card is what a user reads those numbers off, and a
+// script that writes `mol scaleminmax … 0.0 100.0` is stating them explicitly.
+//
+// The strip is drawn with the same `scalarColor()` the atoms were painted with,
+// so what it shows is the ramp on screen rather than a second, hand-written
+// gradient that could drift from it. It appears only while the molecule on
+// screen is painted by a scalar: a legend over a picture it does not describe
+// would be worse than none.
+var SCALAR_LEGEND_STOPS=32;
+// The two ends and the middle of the ramp, at the precision the values deserve:
+// a unit index is an integer, a force error is a fraction of a kcal/mol.
+function formatScalarValue(v){
+    if(typeof v!=='number'||!isFinite(v))return '-';
+    var a=Math.abs(v);
+    if(a!==0&&a<0.01)return v.toExponential(2);
+    if(a>=10000)return v.toFixed(0);
+    if(Number.isInteger(v))return String(v);
+    if(a>=100)return v.toFixed(1);
+    return v.toFixed(3);
+}
+function scalarLegendHtml(legend){
+    if(!legend)return '';
+    var method=String(legend.method||'RGB').toUpperCase();
+    var replaced=method==='OTHER';
+    // The ramp is sampled with the shipping scalarColor, so the strip is the
+    // atoms' own gradient. BGR is that same ramp with red and blue exchanged,
+    // which is exactly what scalarColor does for it.
+    var cssMethod=replaced?'RGB':method;
+    var stops=[];
+    for(var i=0;i<SCALAR_LEGEND_STOPS;i++){
+        var t=i/(SCALAR_LEGEND_STOPS-1);
+        var v=legend.min+(legend.max-legend.min)*t;
+        stops.push(scalarColor(v,legend.min,legend.max,cssMethod)+' '+Math.round(t*100)+'%');
+    }
+    var mid=(legend.min+legend.max)/2;
+    var source=legend.source==='script'?'script range':'data range';
+    var title=escapeHtml((legend.mode||'scalar')+' colour · '+source+
+        (replaced?' · drawn as RGB (script asked for '+(legend.writtenMethod||'?')+')':' · '+method));
+    // "script range" and "data range" are different claims and are coloured
+    // differently: the first is what the script wrote, the second is what the
+    // selection happens to hold, and a reader who mistakes one for the other
+    // reads the wrong numbers off the picture.
+    var badgeClass='sl-badge'+(legend.source==='script'?' sl-script':' sl-data')+(replaced?' sl-replaced':'');
+    var badgeText=legend.source==='script'?'script range':'data range';
+    var methodText=replaced
+        ? 'RGB (script: '+(legend.writtenMethod||'?')+')'
+        : method;
+    return '<div class="sl-legend" title="'+title+'">'+
+        '<div class="sl-head"><span class="'+badgeClass+'">'+escapeHtml(badgeText)+'</span>'+
+        '<span class="sl-mode">'+escapeHtml(legend.mode||'scalar')+'</span>'+
+        '<span class="sl-method'+(replaced?' sl-method-replaced':'')+'">'+escapeHtml(methodText)+'</span></div>'+
+        '<div class="sl-bar" style="background:linear-gradient(to right,'+stops.join(',')+')"></div>'+
+        '<div class="sl-scale"><span>'+escapeHtml(formatScalarValue(legend.min))+'</span>'+
+        '<span class="sl-mid">'+escapeHtml(formatScalarValue(mid))+'</span>'+
+        '<span>'+escapeHtml(formatScalarValue(legend.max))+'</span></div>'+
+        '</div>';
+}
+// ===== Representations card =====
+// A script's representations are the whole recipe: which atoms are drawn, in
+// which style and size, in which colour, from which selection. The molecule
+// info box used to reduce all of them to one line ("VMD script: 15 reps
+// (Surf×14, CPK×1)"), which says how many there are and nothing about what any
+// of them does.
+//
+// The card lists them, one row each: a visibility checkbox (= `mol showrep`), the
+// style with its numeric arguments, a colour swatch with the colour mode, the
+// selection expression (truncated, with the whole text in the tooltip) and the
+// atom count. Hovering a row highlights the atoms that rep draws; clicking a row
+// selects them; Solo hides every other rep so the one row can be read on its
+// own.
+//
+// It is read-only with respect to the script: nothing here is written back to
+// the document, and the visibility choices live in the page (a view state, like
+// the CPK scale), not in the payload.
+var vmdRepHidden={};        // rep index -> true when the user hid it here
+var vmdRepSolo=-1;          // rep index the Solo button isolated, -1 = none
+var vmdRepHover=-1;         // rep index under the pointer, -1 = none
+// Which atoms a row's rep draws. The payload ships the indices for a rep that
+// selects a proper subset and leaves them out for "all", so the whole structure
+// is the answer in the second case.
+function vmdRepAtoms(rep){
+    if(!rep)return [];
+    if(rep.indices&&rep.indices.length)return rep.indices;
+    var out=[];
+    for(var i=0;i<MD.atoms.length;i++)out.push(i);
+    return out;
+}
+// Whether a rep is drawn at all: the script's own `mol showrep off`, the card's
+// checkbox, or a Solo elsewhere. A surface patch follows its rep's visibility
+// through the segment it belongs to (see applyVmdRepVisibility).
+function vmdRepShown(idx,rep){
+    if(!rep)return false;
+    if(rep.hidden)return false;
+    if(vmdRepSolo>=0&&vmdRepSolo!==idx)return false;
+    return !vmdRepHidden[idx];
+}
+// The colour a row shows as a swatch. A ColorID rep resolves to the palette
+// entry the host already applied to the atoms (the script's `color change rgb`
+// overrides included); every other mode is per atom, so the first atom's colour
+// is what the row can honestly show, and a rep with no atoms shows the mode's
+// own marker instead of an invented colour.
+function vmdRepSwatch(rep){
+    if(!rep)return '#888';
+    if(rep.indices&&rep.indices.length&&MD.atoms[rep.indices[0]]){
+        var a=MD.atoms[rep.indices[0]];
+        if(a&&a.color)return a.color;
+    }
+    if(MD.atoms&&MD.atoms.length){
+        var first=MD.atoms[0];
+        if(first&&first.color)return first.color;
+    }
+    return '#888';
+}
+function vmdRepColorLabel(rep){
+    if(!rep)return '';
+    var mode=rep.colorMode||'Name';
+    if(typeof rep.colorArg==='number'&&/^colorid$/i.test(mode))return mode+' '+rep.colorArg;
+    return mode;
+}
+// The style plus its numeric arguments, as the script wrote them ("CPK 0.700
+// 0.300 12 12" → "CPK 0.70 0.30"). Trailing resolution arguments that change
+// nothing this viewer draws are kept: the row is a record of the recipe, and
+// trimming it would make two different scripts look alike.
+function vmdRepStyleLabel(rep){
+    if(!rep)return '';
+    var style=rep.style||'';
+    var args=rep.styleArgs||[];
+    if(!args.length)return style;
+    var parts=[];
+    for(var i=0;i<args.length;i++){
+        var v=args[i];
+        if(typeof v!=='number'||!isFinite(v))continue;
+        parts.push(Number.isInteger(v)?String(v):String(Math.round(v*1000)/1000));
+    }
+    return parts.length?style+' '+parts.join(' '):style;
+}
+function vmdRepSelectionLabel(sel){
+    var text=String(sel==null?'':sel).replace(/\s+/g,' ').trim();
+    if(text==='')return 'all';
+    return text;
+}
+function truncateText(text,max){
+    if(text.length<=max)return text;
+    return text.substring(0,max-1)+'…';
+}
+function rebuildRepPanel(){
+    var panel=document.getElementById('rep-panel');
+    var btn=document.getElementById('rep-btn');
+    if(!panel||!btn)return;
+    var m=(VMD&&VMD.molecules[vmdMolIdx])||null;
+    var reps=(m&&m.reps)||[];
+    // A structure that is not a script has no representations to list, and a
+    // script that adds none keeps the viewer's own default drawing: neither
+    // gets a card, a chip or a toolbar button.
+    var listable=!!(m&&reps.length>0);
+    btn.style.display=listable?'inline-block':'none';
+    if(!listable){
+        panel.classList.remove('show');
+        var chip0=document.getElementById('rep-reopen');
+        if(chip0)chip0.classList.remove('show');
+        vmdRepHidden={};
+        vmdRepSolo=-1;
+        return;
+    }
+    // A Solo that no longer names a rep (the molecule changed under it) ends.
+    if(vmdRepSolo>=reps.length)vmdRepSolo=-1;
+    var shownCount=0;
+    for(var s=0;s<reps.length;s++)if(vmdRepShown(s,reps[s]))shownCount++;
+    var anySolo=vmdRepSolo>=0;
+    var html='<div class="ep-head"><span>Representations <span id="rep-count">'+
+             shownCount+'/'+reps.length+' shown</span></span>'+
+             '<span class="ep-actions">'+
+             '<button id="rep-toggle-all">'+(shownCount===0?'Show all':'Hide all')+'</button>'+
+             (anySolo?'<button id="rep-solo-off" title="Stop isolating one representation">Unsolo</button>':'')+
+             '<span id="rep-close" class="ep-close" title="Hide the list">×</span></span></div>';
+    html+='<div class="rp-body">';
+    for(var i=0;i<reps.length;i++){
+        var rep=reps[i];
+        var shown=vmdRepShown(i,rep);
+        var sel=vmdRepSelectionLabel(rep.selection);
+        var full=(i+1)+'. '+vmdRepStyleLabel(rep)+' — '+vmdRepColorLabel(rep)+
+            ' — '+sel+' ('+(rep.atoms|0)+' atom'+((rep.atoms|0)===1?'':'s')+')';
+        var styleArgs=vmdRepStyleLabel(rep);
+        var colour=vmdRepSwatch(rep);
+        html+='<div class="ep-row rp-row'+(shown?'':' ep-hidden')+(anySolo&&vmdRepSolo===i?' rp-solo':'')+'"'+
+              ' data-rep="'+i+'" title="'+escapeHtml(full)+'"'+
+              ' style="border-left-color:'+escapeHtml(colour)+'">'+
+              '<input type="checkbox" data-rep="'+i+'"'+(shown?' checked':'')+
+              ' aria-label="Show representation '+(i+1)+'">'+
+              '<span class="rp-idx">'+(i+1)+'</span>'+
+              '<span class="rp-style">'+escapeHtml(truncateText(styleArgs,26))+'</span>'+
+              '<span class="rp-swatch" style="background:'+escapeHtml(colour)+'"></span>'+
+              '<span class="rp-color">'+escapeHtml(truncateText(vmdRepColorLabel(rep),16))+'</span>'+
+              '<span class="rp-sel">'+escapeHtml(truncateText(sel,18))+'</span>'+
+              '<span class="rp-atoms">'+(rep.atoms|0)+'</span>'+
+              '<button class="rp-solo" data-rep="'+i+'" title="Show only this representation">Solo</button>'+
+              '</div>';
+    }
+    html+='</div>';
+    panel.innerHTML=html;
+    var chip=document.getElementById('rep-reopen');
+    if(chip){
+        chip.textContent='Reps';
+        chip.title='Open the representation list ('+reps.length+')';
+    }
+    panel.classList.toggle('show',!panelMinState.rep);
+    // The checkbox hides or shows exactly its own representation. It is the
+    // page's own view state: `mol showrep` already ran on the host, and nothing
+    // here writes back to the document.
+    var boxes=panel.querySelectorAll('input[type=checkbox]');
+    for(var b=0;b<boxes.length;b++){
+        boxes[b].addEventListener('change',function(ev){
+            ev.stopPropagation();
+            var idx=parseInt(this.getAttribute('data-rep'),10);
+            if(isNaN(idx))return;
+            vmdRepHidden[idx]=!this.checked;
+            // Un-hiding a rep while a Solo hides everything else is the user
+            // saying they want the picture back, so the Solo ends.
+            if(this.checked&&vmdRepSolo>=0)vmdRepSolo=-1;
+            applyVmdRepVisibility();
+            rebuildRepPanel();
+        });
+        // A click on the checkbox must not also select the row's atoms.
+        boxes[b].addEventListener('click',function(ev){ev.stopPropagation()});
+    }
+    var rows=panel.querySelectorAll('.rp-row');
+    for(var r=0;r<rows.length;r++){
+        var row=rows[r];
+        row.addEventListener('mouseenter',function(){
+            var idx=parseInt(this.getAttribute('data-rep'),10);
+            if(!isNaN(idx))vmdRepHover=idx;
+            highlightRepAtoms();
+        });
+        row.addEventListener('mouseleave',function(){
+            vmdRepHover=-1;
+            highlightRepAtoms();
+        });
+        row.addEventListener('click',function(ev){
+            if(ev&&ev.target&&ev.target.tagName==='INPUT')return;
+            if(ev&&ev.target&&ev.target.classList&&ev.target.classList.contains('rp-solo'))return;
+            var idx=parseInt(this.getAttribute('data-rep'),10);
+            if(isNaN(idx))return;
+            selectRepAtoms(idx);
+        });
+    }
+    var soloBtns=panel.querySelectorAll('.rp-solo');
+    for(var sb=0;sb<soloBtns.length;sb++){
+        soloBtns[sb].addEventListener('click',function(ev){
+            ev.stopPropagation();
+            var idx=parseInt(this.getAttribute('data-rep'),10);
+            if(isNaN(idx))return;
+            vmdRepSolo=(vmdRepSolo===idx)?-1:idx;
+            // Solo is about what is drawn: a rep the user hid stays hidden, so
+            // isolating a row also un-hides it.
+            if(vmdRepSolo===idx)delete vmdRepHidden[idx];
+            applyVmdRepVisibility();
+            rebuildRepPanel();
+        });
+    }
+    var toggleAll=document.getElementById('rep-toggle-all');
+    if(toggleAll){
+        toggleAll.addEventListener('click',function(){
+            var hide=shownCount>0;
+            vmdRepHidden={};
+            vmdRepSolo=-1;
+            for(var k=0;k<reps.length;k++){
+                if(hide)vmdRepHidden[k]=true;
+                // A rep the script itself turned off stays off: "Show all"
+                // restores the card's own choices, it does not overrule the
+                // script.
+                else if(reps[k].hidden)vmdRepHidden[k]=true;
+            }
+            applyVmdRepVisibility();
+            rebuildRepPanel();
+        });
+    }
+    var soloOff=document.getElementById('rep-solo-off');
+    if(soloOff){
+        soloOff.addEventListener('click',function(){
+            vmdRepSolo=-1;
+            applyVmdRepVisibility();
+            rebuildRepPanel();
+        });
+    }
+    var close=document.getElementById('rep-close');
+    if(close)close.addEventListener('click',function(){
+        panelMinState.rep=true;
+        panel.classList.remove('show');
+        syncPanelChips();
+        layoutPanels();
+    });
+    syncPanelChips();
+    layoutPanels();
+}
+function openRepPanel(){
+    panelMinState.rep=false;
+    rebuildRepPanel();
+    layoutPanels();
+}
+// The picture follows the card: a hidden rep contributes nothing (its atoms
+// lose their sphere and its patches are hidden), which is what `mol showrep
+// off` means in the reference renderer.
+//
+// The payload is the record of what the script asked for, and the atoms on
+// screen are a copy of it (see vmdCopyRecords). Hiding a rep therefore writes
+// into that copy and never into the payload: the drawing properties of every
+// atom are re-derived from the payload's own records on each pass, so a rep
+// hidden and shown again comes back at exactly the size and colour the script
+// gave it. An atom no shown rep covers is not drawn; an atom whose rep is
+// hidden but which another shown rep also covers keeps the drawing that rep
+// gives it, which is what the composed picture looks like there.
+function applyVmdRepVisibility(){
+    if(!VMD||!VMD.molecules[vmdMolIdx])return;
+    var m=VMD.molecules[vmdMolIdx];
+    var reps=m.reps||[];
+    var payloadAtoms=m.atoms||[];
+    // Which atoms any shown rep covers.
+    var covered={};
+    for(var i=0;i<reps.length;i++){
+        if(!vmdRepShown(i,reps[i]))continue;
+        var idxs=vmdRepAtoms(reps[i]);
+        for(var k=0;k<idxs.length;k++)covered[idxs[k]]=true;
+    }
+    // Every atom's drawing is re-read from the payload; the atoms a shown rep
+    // covers keep it, the others are collapsed to nothing.
+    for(var a=0;a<MD.atoms.length;a++){
+        var src=payloadAtoms[a];
+        if(!src)continue;
+        if(covered[a]){
+            if(typeof src.vmdScale==='number')MD.atoms[a].vmdScale=src.vmdScale;
+            else delete MD.atoms[a].vmdScale;
+            if(typeof src.vmdRadius==='number')MD.atoms[a].vmdRadius=src.vmdRadius;
+            else delete MD.atoms[a].vmdRadius;
+            if(src.vmdCpk===true)MD.atoms[a].vmdCpk=true;
+            else delete MD.atoms[a].vmdCpk;
+            MD.atoms[a].color=src.color;
+        }else{
+            MD.atoms[a].vmdScale=0;
+            MD.atoms[a].vmdRadius=0;
+            delete MD.atoms[a].vmdCpk;
+        }
+    }
+    // A surface patch follows the rep that asks for it: the segment payload
+    // carries the rep index, so a hidden Surf rep hides its own patch and only
+    // its own.
+    var segs=VMD.activeSegments||[];
+    var hiddenSegs={};
+    for(var sgi=0;sgi<segs.length;sgi++){
+        var repIdx=segs[sgi].rep;
+        if(typeof repIdx==='number'&&!vmdRepShown(repIdx,reps[repIdx]))hiddenSegs[sgi]=true;
+    }
+    vmdHiddenSegments=hiddenSegs;
+    rebuildScene(!!TRAJ_FRAMES);
+    // The rebuilt patches were made from the new hidden set; the surface list's
+    // own checkboxes have to show the same state.
+    rebuildSurfacePanel();
+}
+// Hovering a row lights up the atoms it draws, without touching the selection:
+// the highlight is the same "selected" state the picking tools use, so it reads
+// as the same kind of mark and disappears when the pointer leaves.
+var vmdRepHoverAtoms=null;
+function highlightRepAtoms(){
+    var m=(VMD&&VMD.molecules[vmdMolIdx])||null;
+    var reps=(m&&m.reps)||[];
+    var idx=vmdRepHover;
+    if(idx<0||!reps[idx]||!vmdRepShown(idx,reps[idx])){
+        if(vmdRepHoverAtoms){
+            vmdRepHoverAtoms=null;
+            highlightSelected();
+        }
+        return;
+    }
+    var atoms=vmdRepAtoms(reps[idx]);
+    vmdRepHoverAtoms=atoms;
+    var set={};
+    for(var i=0;i<atoms.length;i++)set[atoms[i]]=true;
+    // The user's own selection keeps its mark; the hover adds to it rather than
+    // replacing it, so hovering a row never loses a selection being built.
+    var sel={};
+    for(var j=0;j<selectedAtoms.length;j++)sel[selectedAtoms[j]]=true;
+    atomMeshes.forEach(function(mesh,i){
+        var on=sel[i]===true||set[i]===true;
+        setAtomHighlight(mesh,on?1:(mesh.userData.diffHi?2:0));
+    });
+    needsRender=true;
+}
+// Clicking a row selects exactly the atoms it draws — the selection the
+// measurement tools and Delete then act on.
+function selectRepAtoms(idx){
+    var m=(VMD&&VMD.molecules[vmdMolIdx])||null;
+    var reps=(m&&m.reps)||[];
+    if(!reps[idx])return;
+    if(diffMode){
+        modeInfoEl.textContent='Representation selection is not available in diff mode';
+        return;
+    }
+    selectedAtoms=vmdRepAtoms(reps[idx]).slice();
+    originalCoords=null;
+    highlightSelected();
+    var n=selectedAtoms.length;
+    selInfoEl.textContent='Rep '+(idx+1)+': '+n+' atom'+(n===1?'':'s')+' selected';
+    modeInfoEl.textContent='Selected the atoms of representation '+(idx+1)+
+        ' ('+vmdRepStyleLabel(reps[idx])+')';
+}
+var repBtnWired=false;
+function wireRepButton(){
+    if(repBtnWired)return;
+    var btn=document.getElementById('rep-btn');
+    if(!btn)return;
+    repBtnWired=true;
+    btn.addEventListener('click',function(){openRepPanel()});
+}
+// The card is part of what a molecule switch replaces: the rows, the Solo and
+// the hidden set all describe the molecule that was on screen.
+function resetRepPanelState(){
+    vmdRepHidden={};
+    vmdRepSolo=-1;
+    vmdRepHover=-1;
+    vmdRepHoverAtoms=null;
+}
+
 function rebuildScene(keepCenter){
     // Every structural change passes through here; the interaction cache is a
     // reading of that structure, so it is retired with it. View-only updates
@@ -5246,7 +5699,7 @@ var currentMode='view';
 // it, and syncPanelChips() is the one place that turns the flags (plus the
 // mode and the loaded data) into display, so a panel and its chip can never
 // both be visible and neither can be lost.
-var panelMinState={crystal:false,egg:false,view:false,bake:false,select:false,neigh:false,rotate:false,xrd:false,cav:false};
+var panelMinState={crystal:false,egg:false,rep:false,view:false,bake:false,select:false,neigh:false,rotate:false,xrd:false,cav:false};
 var selectedAtoms=[];
 var originalCoords=null;
 // The snapshot a measurement dialog pushed when it opened. Its Cancel and its
@@ -11106,7 +11559,7 @@ syncFrameNav();
 if(VMD){
     setVmdNavEnabled(VMD.molecules.length>1&&!CRY);
     updateMolLabel();
-    var vmdWarn=(VMD.warnings||[]).concat((VMD.molecules[vmdMolIdx]&&VMD.molecules[vmdMolIdx].warnings)||[]);
+    var vmdWarn=vmdWarningList((VMD.warnings||[]).concat((VMD.molecules[vmdMolIdx]&&VMD.molecules[vmdMolIdx].warnings)||[]));
     if(vmdWarn.length>0){
         modeInfoEl.textContent='TCL: '+vmdWarn[0]+(vmdWarn.length>1?' (+'+(vmdWarn.length-1)+' more)':'');
     }
@@ -11318,6 +11771,12 @@ function switchFrame(idx){
 // at a time rather than superimposed, because that is what makes them
 // comparable — the coordinates are of the same system at different stages.
 //
+// How much the framing distance may change between two molecules while the view
+// is still called "the same picture". The distance is the farthest atom plus
+// margin, so two rounds of one optimisation differ by a few percent at most,
+// while a molecule of another size differs by much more.
+var KEEP_VIEW_SLACK=0.25;
+//
 // A molecule may also carry its own trajectory (`mol addfile`). Its frames are
 // the same xyz-only table a trajectory document has, so the page's frame
 // machinery is reused: every frame is built from the molecule's own atom
@@ -11416,6 +11875,9 @@ function switchMolecule(idx){
     vmdHiddenSegments={};
     vmdSurfCacheKey=null;
     vmdSurfCaches.length=0;
+    // The representation card and the scalar legend describe the molecule that
+    // was on screen; both are rebuilt for the new one below.
+    resetRepPanelState();
     // A selection names atoms of the molecule being left; the same indices in
     // the new molecule would stay highlighted and Delete / Select / Rotate
     // would act on atoms nobody picked.
@@ -11427,19 +11889,53 @@ function switchMolecule(idx){
     resetRotAxisState();
     if(currentMode==='mmOpt'){mmLastResult=null;refreshMmPanel()}
     // A different molecule is a different structure: a pivot picked on the old
-    // one names a point that has no meaning here (and the view is reframed
-    // below anyway).
+    // one names a point that has no meaning here.
     clearViewPivot();
     rebuildScene();
     updateMolLabel();
     syncFrameNav();
-    // Frame the new structure: it may sit at a very different position or size.
+    // The card lists the new molecule's own representations. The scalar legend
+    // is drawn by updateMolInfo (which rebuildScene already called) from the
+    // same payload, so it follows without a second path to keep in step.
+    rebuildRepPanel();
+    // The view survives the switch.
+    //
+    // A script's molecules are usually the same system at successive stages —
+    // `force_error.tcl` is four rounds of one structure, `show_units.tcl` one
+    // structure drawn four ways — and the whole point of the selector is to
+    // compare them. Reframing on every switch threw away the orientation and
+    // the zoom the user had just lined up, so each comparison had to be set up
+    // again from scratch; the picture also jumped, which made a difference
+    // between two rounds read as a camera move.
+    //
+    // Orientation and pan are kept as they are. The distance is kept too,
+    // *unless* the new structure is a different size: a molecule that fills a
+    // very different fraction of the viewport would otherwise be a dot or spill
+    // past the edges. The test is the framing distance each structure asks for
+    // (the farthest atom plus margin), and a change within KEEP_VIEW_SLACK of
+    // the old one is a match — the same structure re-written with slightly
+    // different coordinates, or one round of an optimisation.
     var d=computeInitialCamDist();
-    initCam=d;camDist=d;
-    camera.position.set(0,0,d);
-    rotQuat.identity();panX=0;panY=0;
+    var keepView=initCam>0&&d>0&&Math.abs(d-initCam)<=KEEP_VIEW_SLACK*Math.max(d,initCam);
+    // The framing distance of this molecule is what Reset View returns to,
+    // whichever branch is taken: a reset must frame the structure on screen.
+    initCam=d;
+    if(keepView){
+        camDist=Math.max(1,Math.min(500,camDist));
+        camera.position.set(0,0,camDist);
+        modeInfoEl.textContent=(MODE_INFO[currentMode]||currentMode)+
+            ' · view kept across the molecule switch · Reset View reframes it';
+    }else{
+        // A structure of a different size: frame it, but keep the orientation
+        // the user is looking from — only the distance and the pan are reset,
+        // because the pan is measured in a viewport the new framing fills.
+        camDist=d;
+        camera.position.set(0,0,d);
+        panX=0;panY=0;
+        modeInfoEl.textContent=(MODE_INFO[currentMode]||currentMode)+
+            ' · reframed for a structure of a different size';
+    }
     updateTransform();
-    modeInfoEl.textContent=MODE_INFO[currentMode]||currentMode;
     provReset();
 }
 
@@ -14811,6 +15307,17 @@ function syncPanelChips(){
         else ep.classList.toggle('show',!st.egg);
     }
     panelChip('egg-reopen',surfaces>0&&st.egg);
+    // The representation card exists while the molecule on screen is a script
+    // that states representations: without rows there is neither a panel nor a
+    // chip to fold it into.
+    var repRows=!!(VMD&&VMD.molecules[vmdMolIdx]&&VMD.molecules[vmdMolIdx].reps&&
+        VMD.molecules[vmdMolIdx].reps.length>0);
+    var rp=document.getElementById('rep-panel');
+    if(rp){
+        if(!repRows)rp.classList.remove('show');
+        else rp.classList.toggle('show',!st.rep);
+    }
+    panelChip('rep-reopen',repRows&&st.rep);
     var inView=currentMode==='view';
     var vp=document.getElementById('view-panel');
     if(vp)vp.style.display=(inView&&!st.view)?'block':'none';
@@ -14871,6 +15378,8 @@ function syncPanelChips(){
     on('xrd-reopen',function(){xrdOpenPanel()});
     on('cav-reopen',function(){cavityOpenPanel()});
     on('egg-reopen',function(){openSurfacePanel()});
+    on('rep-close',function(){panelMinimize('rep')});
+    on('rep-reopen',function(){openRepPanel()});
 })();
 /**
  * Place every visible panel without letting two of them (or a panel and a
@@ -14915,10 +15424,14 @@ function layoutPanels(){
         // View cards; both used to be absent from this list, so a panel laid
         // out over them covered them instead of giving way.
         {id:'egg-panel',pr:1,anc:'tr'},
+        // The representation list shares the same top-right stack; it is a
+        // reading of the script's recipe, so it sits beside the surface list.
+        {id:'rep-panel',pr:1,anc:'tr'},
         {id:'diff-panel',pr:2,anc:'br'},
         {id:'diff-reopen',pr:2,anc:'br',chip:true},
         {id:'crystal-reopen',pr:2,anc:'tr',chip:true},
         {id:'egg-reopen',pr:2,anc:'tr',chip:true},
+        {id:'rep-reopen',pr:2,anc:'tr',chip:true},
         // Auto Rotate and Edit Coordinates are two cards, each with its own
         // collision box, stacked bottom-up in that reading order.
         {id:'bake-panel',pr:3,anc:'br'},

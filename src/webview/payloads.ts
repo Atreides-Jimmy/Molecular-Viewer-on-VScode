@@ -1,6 +1,8 @@
 // Payload shapes exchanged between the host and the webview page, and the
 // element colours both sides use.
-import { MolecularData, NormalMode, OptStep, OptThresholds, LogPathways } from '../types';
+import {
+    MolecularData, NormalMode, OptStep, OptThresholds, LogPathways, VmdScalarLegend, VmdWarning
+} from '../types';
 import { LogFrame, OrcaFrame, RouteSection, LogChargeSet, LogSummary } from '../parsers/index';
 
 export const ATOM_COLORS: { [key: string]: string } = {
@@ -100,12 +102,16 @@ export interface VmdSegmentPayload {
     /** The representation that draws the patch ("Surf 3"), the row name the
      *  list falls back to when the patch matches no egg. */
     label?: string;
+    /** 0-based index of the representation in the molecule's `reps` list. */
+    rep?: number;
     /** The egg this patch draws, when the structure sits next to an egg/unit file. */
     egg?: { name: string; units: number[]; level?: string };
 }
 
 export interface VmdRepPayload {
     style: string;
+    /** Numeric arguments of the style (`CPK 0.7 0.3 12 12` → [0.7, 0.3, 12, 12]). */
+    styleArgs: number[];
     colorMode: string;
     colorArg?: number;
     scaleMin?: number;
@@ -114,6 +120,13 @@ export interface VmdRepPayload {
     selection: string;
     /** Number of atoms this representation selects. */
     atoms: number;
+    /**
+     * The atoms this representation selects, when it is a proper subset of the
+     * molecule. Absent means "every atom", which is what a rep that selects all
+     * of them does; the page then highlights the whole structure instead of
+     * shipping a list that repeats the atom count.
+     */
+    indices?: number[];
     /** `mol showrep … off`: kept in the recipe, not drawn. */
     hidden?: boolean;
 }
@@ -126,7 +139,15 @@ export interface VmdMoleculePayload {
     bonds: VmdBondPayload[];
     segments: VmdSegmentPayload[];
     reps: VmdRepPayload[];
-    warnings: string[];
+    /** What the script asked for that this viewer substituted or dropped. */
+    warnings: VmdWarning[];
+    /**
+     * The scalar colour ramp the molecule's spheres are painted with, when a
+     * representation colours them from a scalar channel. The page draws the
+     * ramp from it, so the numbers the two ends of the gradient stand for are
+     * visible instead of being implied by the colours.
+     */
+    legend?: VmdScalarLegend;
     /** The molecule's own electronic state, as its file states it. */
     charge?: number;
     multiplicity?: number;
@@ -150,7 +171,8 @@ export interface VmdMoleculePayload {
 export interface VmdPayload {
     molecules: VmdMoleculePayload[];
     colorScaleMethod: string;
-    warnings: string[];
+    /** What the script itself asked for that this viewer substituted or dropped. */
+    warnings: VmdWarning[];
 }
 
 /** Everything one structure file contributes, whichever way it was reached. */
