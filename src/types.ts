@@ -70,6 +70,30 @@ export interface Atom {
      * on every atom whose site the file lists no aniso record for.
      */
     uAniso?: number[];
+    /**
+     * The topology fields a residue-aware selection needs: the atom name as the
+     * file writes it (`CA`, `H1`, `SG`), the residue name (`ALA`, `HOH`, `LIG`),
+     * the residue sequence number (`42`), the chain id (`A`) and the segment
+     * name (a MOL2 `SUBSTRUCTURE` name, a PDB segment when one is stated).
+     *
+     * These are all *optional* and are filled only by the formats that state
+     * them — a PDB `ATOM`/`HETATM` record, a MOL2 atom row plus its
+     * `SUBSTRUCTURE` block, a CIF `_atom_site_label` / `_atom_site_label_comp_id`
+     * / `_atom_site_label_seq_id` / `_atom_site_label_asym_id` columns. A format
+     * without residue structure (XYZ, Gaussian output, POSCAR) leaves them
+     * undefined, and the payload carries them only when present, so nothing
+     * downstream pays for a field the file never stated.
+     *
+     * `resSeq` is a number because VMD's `resid` compares it as one (`resid 42`
+     * and `resid 42 to 50`); a PDB's blank or hybrid-36 sequence number is left
+     * undefined rather than read as 0, which would make every unnumbered atom
+     * answer `resid 0`.
+     */
+    atomName?: string;
+    resName?: string;
+    resSeq?: number;
+    chain?: string;
+    segName?: string;
 }
 
 export interface Bond {
@@ -126,6 +150,16 @@ export interface AsymAtom {
     symmetryOps: number[];
     /** `_atom_site_disorder_group` for this site, when the file states one. */
     disorderGroup?: string;
+    /**
+     * The site's residue topology as the file lists it (`label_comp_id`,
+     * `label_seq_id`, `label_asym_id`), when it states one. Kept on the
+     * asymmetric unit as well as on every image, so a save-back writes the
+     * residue a selection names and the switch between expansions does not
+     * lose it.
+     */
+    resName?: string;
+    resSeq?: number;
+    chain?: string;
     /**
      * The site's anisotropic displacement tensor as the file lists it
      * (`[U11, U22, U33, U12, U13, U23]`, Cartesian Angstrom squared), before
@@ -397,6 +431,27 @@ export interface VmdScene {
     colorScaleMethod: string;
     /** `color change rgb <id> <r> <g> <b>` overrides, keyed by colour id. */
     colorOverrides?: { [id: number]: string };
+    /**
+     * `display projection Perspective|Orthographic` — the camera the script
+     * opened its scene in. Absent when the script never states one, in which
+     * case the viewer's own default (perspective) stands and the View card's
+     * control starts there.
+     */
+    projection?: 'perspective' | 'orthographic';
+    /**
+     * `display depthcueing <0|1>` (and the `display depthcue <0|1>` spelling some
+     * scripts use) — whether the reference renderer fades distant geometry
+     * toward the background. Absent when the script states none.
+     */
+    depthCue?: boolean;
+    /**
+     * `display depthcue start <f>` / `end <f>`: the near and far fractions of
+     * the view distance where the fade begins and completes. Absent when the
+     * script states neither, in which case the reference renderer's own defaults
+     * (0.5 and 1.0) are used.
+     */
+    depthCueStart?: number;
+    depthCueEnd?: number;
     /**
      * Statements in the script this viewer cannot honour (a trajectory appended
      * with `mol addfile`, a molecule hidden with `mol off`, an unresolved Tcl

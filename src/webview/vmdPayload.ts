@@ -11,7 +11,7 @@ import {
 } from '../parsers/index';
 import {
     VmdAtomPayload, VmdBondPayload, VmdSegmentPayload, VmdRepPayload, VmdMoleculePayload,
-    TrajectoryFramePayload
+    VmdShellPayload, TrajectoryFramePayload
 } from './payloads';
 import { decodeText } from './loading';
 
@@ -348,6 +348,25 @@ export function buildVmdMoleculePayload(
         if (typeof resolved.atomScales[i] === 'number') item.vmdScale = resolved.atomScales[i] as number;
         if (typeof resolved.atomRadii[i] === 'number') item.vmdRadius = resolved.atomRadii[i] as number;
         if (resolved.atomCpk[i]) item.vmdCpk = true;
+        // The material's opacity, only for an atom whose winning rep asks for
+        // one: an opaque structure ships no key at all, exactly as before.
+        if (typeof resolved.atomOpacity[i] === 'number') item.vmdOpacity = resolved.atomOpacity[i] as number;
+        // A translucent shell around the atom's own ball, for the stacked
+        // "solid core inside glass" picture a material comparison is read from.
+        const shell = resolved.atomShell[i];
+        if (shell) {
+            const shellItem: VmdShellPayload = { opacity: shell.opacity, color: shell.color };
+            if (typeof shell.scale === 'number') shellItem.scale = shell.scale;
+            if (typeof shell.radius === 'number') shellItem.radius = shell.radius;
+            item.vmdShell = shellItem;
+        }
+        // The residue topology, present only when the file states it. The page
+        // needs it for the atom tooltip and for a selection it re-resolves.
+        if (a.atomName !== undefined) item.atomName = a.atomName;
+        if (a.resName !== undefined) item.resName = a.resName;
+        if (a.resSeq !== undefined) item.resSeq = a.resSeq;
+        if (a.chain !== undefined) item.chain = a.chain;
+        if (a.segName !== undefined) item.segName = a.segName;
         return item;
     });
 
@@ -365,6 +384,7 @@ export function buildVmdMoleculePayload(
     const bonds: VmdBondPayload[] = data.bonds.map(function (b, i) {
         const item: VmdBondPayload = { atom1: b.atom1, atom2: b.atom2, order: b.order };
         if (typeof resolved.bondRadii[i] === 'number') item.vmdR = resolved.bondRadii[i] as number;
+        if (typeof resolved.bondOpacity[i] === 'number') item.vmdOpacity = resolved.bondOpacity[i] as number;
         return item;
     });
 

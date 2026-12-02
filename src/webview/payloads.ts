@@ -84,6 +84,35 @@ export interface VmdAtomPayload {
     vmdCpk?: boolean;
     /** van der Waals radius in Å — the reference length a `Surf` probe adds to. */
     vdw: number;
+    /**
+     * Opacity the winning representation's material states: `Opaque` = 1,
+     * `Transparent` ≈ 0.45, `Glass` ≈ 0.3. Absent means fully opaque, which is
+     * what every material the viewer does not model means.
+     */
+    vmdOpacity?: number;
+    /**
+     * A translucent shell drawn around this atom's own opaque sphere, when the
+     * script stacks a smaller solid rep under a larger see-through one. Absent
+     * on every atom no such pair covers.
+     */
+    vmdShell?: VmdShellPayload;
+    /** The residue topology of the atom, present only when the file states it. */
+    atomName?: string;
+    resName?: string;
+    resSeq?: number;
+    chain?: string;
+    segName?: string;
+}
+
+/** A translucent shell the page draws around an atom's own opaque sphere. */
+export interface VmdShellPayload {
+    /** Opacity the shell is drawn at (0.30 for Glass, 0.45 for Transparent). */
+    opacity: number;
+    color: string;
+    /** Sphere size as a multiplier on the viewer's own radius (relative styles). */
+    scale?: number;
+    /** Sphere radius in Å for a VDW shell (an absolute size). */
+    radius?: number;
 }
 
 export interface VmdBondPayload {
@@ -92,6 +121,8 @@ export interface VmdBondPayload {
     order: number;
     /** Cylinder radius in Å from the script; undefined = the viewer's own. */
     vmdR?: number;
+    /** Opacity the bond's own material states (see `VmdAtomPayload.vmdOpacity`). */
+    vmdOpacity?: number;
 }
 
 /** One translucent surface patch (a `Surf` representation). */
@@ -171,6 +202,16 @@ export interface VmdMoleculePayload {
 export interface VmdPayload {
     molecules: VmdMoleculePayload[];
     colorScaleMethod: string;
+    /**
+     * The camera and depth settings the script states, so the page opens on the
+     * projection and the depth cue the script wrote instead of on this viewer's
+     * own default. Both are only a starting value: the View card's controls
+     * change them afterwards and the script is never re-read.
+     */
+    projection?: 'perspective' | 'orthographic';
+    depthCue?: boolean;
+    depthCueStart?: number;
+    depthCueEnd?: number;
     /** What the script itself asked for that this viewer substituted or dropped. */
     warnings: VmdWarning[];
 }

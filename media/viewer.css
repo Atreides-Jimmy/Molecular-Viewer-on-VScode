@@ -103,6 +103,22 @@ input,textarea{-webkit-user-select:text;user-select:text}
 #egg-panel .ep-row.ep-hidden .ep-name,#egg-panel .ep-row.ep-hidden .ep-units{opacity:0.45;text-decoration:line-through}
 #egg-panel .ep-name{font-weight:600;max-width:170px;min-width:0;overflow:hidden;text-overflow:ellipsis}
 #egg-panel .ep-units{color:var(--vscode-descriptionForeground,#999);min-width:0;overflow:hidden;text-overflow:ellipsis}
+/* The list is a selector as well as a checklist: the row under the pointer is
+   the patch the view lights, the isolated one is marked, and the probe a patch
+   states has its own column so two Surf reps of one script can be told apart. */
+#egg-panel .ep-row.ep-solo{background:rgba(55,148,255,0.16)}
+#egg-panel .ep-probe{color:var(--vscode-textLink-foreground,#3794ff);font-size:10px;font-variant-numeric:tabular-nums;flex:0 0 auto;white-space:nowrap}
+/* The level groups: an egg's [levels] tag is what a reader scans for, so the
+   rows are grouped under it and a group head folds its own rows. The head is a
+   list state, never a drawing one — a folded group's patches keep their own
+   shown/hidden choice. */
+#egg-panel .ep-group{margin:2px 0 0}
+#egg-panel .ep-group-head{display:flex;align-items:center;gap:4px;font-size:10px;font-weight:600;color:var(--vscode-descriptionForeground,#999);cursor:pointer;padding:2px 4px;border-radius:2px;user-select:none}
+#egg-panel .ep-group-head:hover{background:rgba(255,255,255,0.06);color:var(--vscode-editor-foreground,#ccc)}
+#egg-panel .ep-group-arrow{width:9px;flex:0 0 9px;text-align:center;opacity:.8}
+#egg-panel .ep-group-count{margin-left:auto;font-weight:400;font-variant-numeric:tabular-nums}
+#egg-panel .ep-group.ep-folded .ep-row{display:none}
+#egg-panel #egg-solo-off{background:var(--vscode-button-background,#0e639c);border-color:var(--vscode-button-background,#0e639c)}
 /* The representation card. It reuses the surface list's .ep-* header and row
    shell (the same head, the same × and chip behaviour), and adds the columns a
    representation has: its number, style+arguments, colour swatch and mode, the
@@ -276,6 +292,14 @@ input,textarea{-webkit-user-select:text;user-select:text}
 #view-panel .vp-check{display:flex;align-items:center;gap:4px;margin-top:6px;font-size:11px;color:var(--vscode-editor-foreground,#ccc);cursor:pointer}
 #view-panel .vp-check input{margin:0}
 #view-panel .vp-check.off{opacity:.45;cursor:default}
+/* Projection and the depth cue sit beside the drawing style: they are the two
+   camera settings a script may state and a user may change. A row is a label
+   and its control on one line, so the card keeps the height it had. */
+#view-panel .vp-row{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;font-size:11px;color:var(--vscode-editor-foreground,#ccc)}
+#view-panel .vp-row>label:first-child{flex:0 0 auto}
+#view-panel .vp-row select{width:auto;flex:0 0 104px;padding:1px 3px;font-size:10px}
+#view-panel .vp-row .vp-check{margin-top:0;font-size:11px}
+#view-panel .vp-row .vp-check input{margin:0}
 /* A CPK script's physical sphere size is adjustable under Display: the label
    and the value double as a reset, and the range reads as the multiplier it is.
    The row only exists while the molecule on screen draws CPK spheres. */
@@ -340,9 +364,30 @@ canvas{display:block}
 #frame-num{width:40px;padding:2px 4px;background:var(--vscode-input-background,#3c3c3c);border:1px solid var(--vscode-input-border,#3c3c3c);color:var(--vscode-input-foreground,#ccc);border-radius:3px;font-size:11px;text-align:center}
 #frame-info{color:var(--vscode-statusBar-foreground,#fff);font-size:11px;padding:0 4px;white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis}
 #auto-play.playing{background:var(--vscode-button-background,#0e639c);border-color:var(--vscode-button-background,#0e639c)}
-#mol-nav{display:none;align-items:center;gap:2px;flex-shrink:0}
+/* The playback speed is a compact select beside Play: it names the multiplier
+   the fixed 250 ms frame hold is scaled by. */
+#play-speed{display:none;width:auto;padding:1px 2px;background:var(--vscode-input-background,#3c3c3c);border:1px solid var(--vscode-input-border,#3c3c3c);color:var(--vscode-input-foreground,#ccc);border-radius:3px;font-size:10px;cursor:pointer;flex-shrink:0}
+#frame-nav.show #play-speed{display:inline-block}
+#mol-nav{display:none;align-items:center;gap:2px;flex-shrink:0;position:relative}
 #mol-nav.show{display:flex}
-#mol-label{color:var(--vscode-statusBar-foreground,#fff);font-size:11px;padding:0 4px;white-space:nowrap;max-width:180px;overflow:hidden;text-overflow:ellipsis}
+/* The label is the selector's dropdown handle: the whole toolbar row is a
+   flex line with no room for a wide name, so the name truncates in place and a
+   click opens the list that spells it out. */
+#mol-label{color:var(--vscode-statusBar-foreground,#fff);font-size:11px;padding:0 4px;white-space:nowrap;max-width:180px;overflow:hidden;text-overflow:ellipsis;cursor:pointer;border-radius:3px}
+#mol-label:hover{background:rgba(255,255,255,0.12)}
+#mol-label:focus-visible{outline:1px solid var(--vscode-focusBorder,#007fd4);outline-offset:1px}
+#mol-label[aria-expanded="true"]{background:rgba(255,255,255,0.16)}
+/* The dropdown: one row per molecule, with what the row can say about it —
+   the file name, its atom count, its frame count, its representation count and
+   the first warning the script or the structure carries. */
+#mol-list{display:none;position:absolute;top:calc(100% + 4px);left:0;z-index:60;min-width:260px;max-width:min(420px,calc(100vw - 24px));max-height:320px;overflow-y:auto;background:var(--vscode-editor-background,#1e1e1e);border:1px solid var(--vscode-input-border,#3c3c3c);border-radius:4px;box-shadow:0 2px 10px rgba(0,0,0,0.4);padding:3px}
+#mol-list.show{display:block}
+#mol-list .ml-row{display:flex;flex-direction:column;gap:1px;padding:3px 6px;border-radius:3px;cursor:pointer;border-left:3px solid transparent}
+#mol-list .ml-row:hover{background:rgba(255,255,255,0.08)}
+#mol-list .ml-row.ml-active{background:rgba(55,148,255,0.18);border-left-color:var(--vscode-textLink-foreground,#3794ff)}
+#mol-list .ml-name{font-size:11px;color:var(--vscode-editor-foreground,#ccc);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+#mol-list .ml-meta{font-size:10px;color:var(--vscode-descriptionForeground,#999);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#mol-list .ml-warn{font-size:10px;color:var(--vscode-editorWarning-foreground,#cca700);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #beta-btn.active{background:var(--vscode-button-background,#0e639c);border-color:var(--vscode-button-background,#0e639c)}
 /* The controls below start hidden. They are hidden by this rule, not by a
    style attribute: the page's CSP allows style only through its nonce, so an

@@ -3,6 +3,11 @@ import {
     VmdWarning, VmdWarningKind
 } from '../types';
 import { atomicMassOf } from '../tools/periodicTable';
+import {
+    SelectionAtom, SelectionResult, resolveSelection as resolveSelectionExpression
+} from './selectionExpression';
+
+export { SelectionAtom, SelectionResult };
 
 /**
  * Everything about the visualization files this toolchain produces: the VMD
@@ -283,12 +288,33 @@ const CONTROL_BLOCKS: { [verb: string]: boolean } = {
 };
 
 /**
- * The reference renderer's materials whose meaning is "you can see through it".
- * The viewer draws every material opaque, so a representation that asks for one
- * of these is reported; the rest of the named materials (Opaque, Glossy,
- * Diffuse, AOShiny …) differ only in shading, which this viewer does not model
- * and which therefore changes nothing a user would notice.
+ * The reference renderer's materials whose meaning is "you can see through it",
+ * with the opacity each one is drawn at here.
+ *
+ * The page has always been able to draw translucent geometry (a Surf patch, a
+ * cavity, an orbital lobe, a ghost atom), but every atom and bond was drawn
+ * opaque, so a script asking for `Glass` got a solid ball and a warning. The
+ * opacity is now carried per atom and per bond: `Transparent` is the reference
+ * renderer's own 0.45, `Glass` its 0.3, and `EdgyGlass` — the same glass with a
+ * highlighted rim, which this viewer does not model — takes Glass's opacity.
+ *
+ * The rest of the named materials (Opaque, Glossy, Diffuse, AOShiny …) differ
+ * only in shading, which this viewer does not model and which therefore changes
+ * nothing a user would notice: they stay opaque and are not reported.
  */
+const MATERIAL_OPACITY: { [name: string]: number } = {
+    transparent: 0.45,
+    glass: 0.3,
+    edgyglass: 0.3
+};
+
+/** The opacity a material name stands for; 1 for everything this viewer draws opaque. */
+function materialOpacity(name: string): number {
+    const key = (name || '').trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(MATERIAL_OPACITY, key) ? MATERIAL_OPACITY[key] : 1;
+}
+
+/** The materials whose meaning is "you can see through it". */
 const TRANSPARENT_MATERIALS: { [name: string]: boolean } = {
     transparent: true, glass: true, edgyglass: true
 };
@@ -407,122 +433,80 @@ export function resolveRep(rep: VmdRep): VmdRepKind {
     return { atomic: true, sphereScale: 1.0, physical: null, cpk: false, bondRadius: VIEWER_BOND_RADIUS, probe: null };
 }
 
-export interface SelectionResult {
-    /** Atom indices, or null for "the whole molecule". */
-    indices: number[] | null;
-    /** Set when the expression could not be resolved and was widened to "all". */
-    warning: string | null;
+/**
+ * Resolve a `mol selection` expression to atom indices.
+ *
+ * The expression is parsed as the boolean grammar the reference renderer uses
+ * (`or` < `and` < `not` < `(...)` < an atom or geometric clause) rather than
+ * simplified to its first clause, and every clause reads the atom fields the
+ * parsers now carry (`atomName`, `resName`, `resSeq`, `chain`, `segName`). A
+ * keyword this viewer cannot resolve widens the representation to the whole
+ * molecule and says so, which is the project's rule for a substitution: report
+ * it, never present it as the script's own.
+ *
+ * The grammar itself lives in `selectionExpression.ts`; this is the entry point
+ * the rest of the parser uses, and it keeps the shape the payload builder
+ * already expects.
+ */
+export function resolveSelection(selection: string, atoms: SelectionAtom[]): SelectionResult {
+    return resolveSelectionExpression(selection, atoms);
 }
 
-function parseIndexList(list: string, atomCount: number): number[] | null {
-    const tokens = list.replace(/,/g, ' ').split(/\s+/).filter(function (t) { return t !== ''; });
-    const picked: number[] = [];
-    let i = 0;
-    while (i < tokens.length) {
-        const start = parseInt(tokens[i], 10);
-        if (isNaN(start)) return null;
-        if (i + 1 < tokens.length && /^to$/i.test(tokens[i + 1])) {
-            const end = i + 2 < tokens.length ? parseInt(tokens[i + 2], 10) : NaN;
-            if (isNaN(end)) return null;
-            // Expand only inside the structure: a typo like `index 0 to 1e9`
-            // must not build a billion-entry list before the range check below.
-            const lo = Math.max(0, Math.min(start, end));
-            const hi = Math.min(atomCount - 1, Math.max(start, end));
-            for (let k = lo; k <= hi; k++) picked.push(k);
-            i += 3;
-        } else {
-            picked.push(start);
-            i += 1;
-        }
-    }
-    const out: number[] = [];
-    for (let k = 0; k < picked.length; k++) {
-        const n = picked[k];
-        if (n >= 0 && n < atomCount && out.indexOf(n) < 0) out.push(n);
-    }
-    return out;
+/** A translucent sphere drawn around an atom's own opaque one. */
+export interface VmdShell {
+    /** Opacity of the shell (0.30 for Glass, 0.45 for Transparent). */
+    opacity: number;
+    /** Colour the shell is drawn in. */
+    color: string;
+    /** Shell sphere size as a multiplier on the viewer's own radius (relative styles). */
+    scale?: number;
+    /** Shell sphere radius in Å for a VDW shell (an absolute size). */
+    radius?: number;
 }
 
-function parseElementList(list: string, atoms: { element: string }[]): number[] | null {
-    const tokens = list.replace(/,/g, ' ').split(/\s+/).filter(function (t) { return t !== ''; });
-    if (tokens.length === 0) return null;
-    const wanted: { [name: string]: boolean } = {};
-    for (let i = 0; i < tokens.length; i++) {
-        const t = tokens[i];
-        if (!/^[A-Za-z]{1,2}$/.test(t)) return null;
-        wanted[t.toUpperCase()] = true;
-    }
-    const out: number[] = [];
-    for (let i = 0; i < atoms.length; i++) {
-        if (wanted[(atoms[i].element || '').toUpperCase()]) out.push(i);
-    }
-    return out;
+/** One sphere-drawing representation's claim on one atom. */
+interface BallCandidate {
+    /** The rep's sphere scale (relative styles rank on this). */
+    scale: number;
+    /**
+     * The radius the rep actually draws, in Å: a VDW rep's physical radius, or
+     * the viewer's own ball times a relative scale. The two styles are ranked
+     * on *this*, because `CPK 1.0` and `VDW 1.0` are the same number and very
+     * different spheres — comparing scales would draw a van der Waals shell
+     * inside the ball it is supposed to enclose.
+     */
+    drawRadius: number;
+    /** The rep's absolute sphere radius in Å, when it states one (VDW). */
+    radius: number | null;
+    /** Whether the winning sphere is CPK's. */
+    cpk: boolean;
+    /** The colour the rep paints this atom with. */
+    color: string | null;
+    /** The rep's material opacity: 1 for an opaque rep, less for a shell. */
+    opacity: number;
+    /** Position of the rep in the script, for the "later rep wins a tie" rule. */
+    order: number;
 }
 
 /**
- * Resolve a `mol selection` expression to atom indices. `null` means the whole
- * molecule. Selections that need residue or serial metadata the viewer does not
- * keep are widened to the whole molecule and reported as a warning instead of
- * silently drawing the wrong atoms.
+ * The radius the viewer's own ball has for an element, without any script
+ * scale: the number a relative representation's scale multiplies.
+ *
+ * It mirrors `getR` in the page (half the covalent radius, a 1.50 Å fallback),
+ * because the ranking here has to agree with the size the page will draw. The
+ * exact value matters only for choosing which of two spheres is outside the
+ * other, so a small disagreement shifts nothing a reader can see.
  */
-export function resolveSelection(selection: string, atoms: { element: string }[]): SelectionResult {
-    const raw = (selection || '').trim();
-    if (raw === '' || /^all$/i.test(raw)) return { indices: null, warning: null };
-    if (/^none$/i.test(raw)) return { indices: [], warning: null };
-
-    let body = raw;
-    let negate = false;
-    const notMatch = body.match(/^not\s+([\s\S]+)$/i);
-    if (notMatch) {
-        negate = true;
-        body = notMatch[1].trim();
-    }
-
-    // Only a single clause is resolved; a compound expression keeps its first
-    // clause (the widest one) and says so, rather than dropping the rep.
-    let warning: string | null = null;
-    const compound = body.match(/^([\s\S]*?)\s+(and|or)\s+[\s\S]+$/i);
-    if (compound) {
-        body = compound[1].trim();
-        warning = 'compound selection "' + raw + '" simplified to "' + body + '"';
-    }
-
-    const clause = body.match(/^([A-Za-z_]+)\s+([\s\S]+)$/);
-    if (!clause) {
-        return { indices: null, warning: 'selection "' + raw + '" is not understood — drawn as the whole molecule' };
-    }
-    const keyword = clause[1].toLowerCase();
-    const list = clause[2].trim();
-
-    let picked: number[] | null;
-    if (keyword === 'index') {
-        picked = parseIndexList(list, atoms.length);
-    } else if (keyword === 'element') {
-        picked = parseElementList(list, atoms);
-    } else if (keyword === 'name' || keyword === 'type') {
-        // `name CA` is a topology atom name, not the element calcium: resolving
-        // it through the element table gave an empty set (the representation
-        // silently drew nothing), while `name H1` widened to the whole molecule.
-        // The viewer keeps no atom names or types, so the honest answer is the
-        // same as any other metadata-dependent selection: widen it and say so.
-        const what = keyword === 'name' ? 'atom-name' : 'atom-type';
-        const missing = 'selection "' + raw + '" needs ' + what +
-            ' metadata the viewer does not keep — drawn as the whole molecule';
-        return { indices: null, warning: warning ? warning + '; ' + missing : missing };
-    } else {
-        picked = null;
-    }
-
-    if (picked === null) {
-        return { indices: null, warning: 'selection "' + raw + '" needs residue metadata the viewer does not keep — drawn as the whole molecule' };
-    }
-    if (!negate) return { indices: picked, warning: warning };
-
-    const excluded: { [index: number]: boolean } = {};
-    for (let i = 0; i < picked.length; i++) excluded[picked[i]] = true;
-    const rest: number[] = [];
-    for (let i = 0; i < atoms.length; i++) if (!excluded[i]) rest.push(i);
-    return { indices: rest, warning: warning };
+const VIEWER_BALL_RADII: { [element: string]: number } = {
+    H: 0.155, He: 0.14, Li: 0.64, Be: 0.48, B: 0.42, C: 0.38, N: 0.355, O: 0.33,
+    F: 0.285, Ne: 0.30, Na: 0.83, Mg: 0.705, Al: 0.605, Si: 0.555, P: 0.535,
+    S: 0.525, Cl: 0.51, Ar: 0.53, K: 1.015, Ca: 0.88, Fe: 0.66, Cu: 0.66,
+    Zn: 0.61, Br: 0.60, I: 0.695
+};
+function viewerBallRadius(element: string): number {
+    return Object.prototype.hasOwnProperty.call(VIEWER_BALL_RADII, element)
+        ? VIEWER_BALL_RADII[element]
+        : 0.75;
 }
 
 /** A translucent isosurface to build around a set of atoms. */
@@ -550,8 +534,24 @@ export interface VmdResolvedScene {
     atomRadii: (number | null)[];
     /** Whether the atom's sphere is CPK's (the View card's CPK sphere scale applies). */
     atomCpk: boolean[];
+    /**
+     * Per-atom opacity the winning representation's material states:
+     * `Opaque` = 1, `Transparent` ≈ 0.45, `Glass` ≈ 0.3. Null means the atom
+     * was not covered by any material that asks for translucency, which is the
+     * same drawing as before.
+     */
+    atomOpacity: (number | null)[];
+    /**
+     * A translucent shell drawn *around* the atom's own opaque sphere, when a
+     * script stacks a smaller solid rep under a larger see-through one — the
+     * "solid core inside a glass shell" picture a material comparison is made
+     * of. Null for every atom no such pair covers, which is the ordinary case.
+     */
+    atomShell: (VmdShell | null)[];
     /** Per-bond cylinder radius in Å, null = the viewer's own radius, 0 = not drawn. */
     bondRadii: (number | null)[];
+    /** Per-bond opacity, as `atomOpacity` (the last rep covering both ends wins). */
+    bondOpacity: (number | null)[];
     segments: VmdSurfaceSegment[];
     /** What was substituted or dropped, grouped by the family of statement. */
     warnings: VmdWarning[];
@@ -571,6 +571,11 @@ interface AtomLike {
     x?: number;
     y?: number;
     z?: number;
+    atomName?: string;
+    resName?: string;
+    resSeq?: number;
+    chain?: string;
+    segName?: string;
 }
 
 interface BondLike {
@@ -712,11 +717,23 @@ export function resolveVmdScene(
     const atomScales: (number | null)[] = new Array(n).fill(null);
     const atomRadii: (number | null)[] = new Array(n).fill(null);
     const atomCpk: boolean[] = new Array(n).fill(false);
+    const atomOpacity: (number | null)[] = new Array(n).fill(null);
+    const atomShell: (VmdShell | null)[] = new Array(n).fill(null);
     const bondRadii: (number | null)[] = new Array(bonds.length).fill(null);
+    const bondOpacity: (number | null)[] = new Array(bonds.length).fill(null);
     const segments: VmdSurfaceSegment[] = [];
     const warnings: VmdWarning[] = [];
 
     const dominantScale: number[] = new Array(n).fill(-1);
+    /**
+     * Every sphere-drawing representation that covers each atom, collected
+     * across the whole rep list and resolved into (ball, shell) afterwards. A
+     * rep's own order in the script must not decide whether a stack reads:
+     * `CPK … Opaque` followed by `VDW … Glass` and the same two lines the other
+     * way round describe the same picture in the reference renderer.
+     */
+    const ballCandidates: BallCandidate[][] = new Array(n);
+    for (let i = 0; i < n; i++) ballCandidates[i] = [];
     // One statement per script, not one per representation: a script that
     // colours four reps by Beta does not have four problems. The first rep that
     // triggered a report is the one it points at, so the panel can jump there.
@@ -772,18 +789,25 @@ export function resolveVmdScene(
             warnings.push({ text: 'rep ' + ri + ': ' + selection.warning, kind: 'selection', rep: ri });
         }
         const indices = selection.indices === null ? wholeMolecule : selection.indices;
-        // `mol material` is part of the recipe the script states. The viewer has
-        // no per-representation shading model, so a material that means
-        // "see-through" in the reference renderer is drawn opaque here — and
-        // said so, because a script that asks for Glass and gets Opaque is a
-        // difference the user has to be able to see in the panel.
+        // `mol material` is part of the recipe the script states. The page can
+        // draw translucent geometry, so a material that means "see-through" in
+        // the reference renderer is now drawn that way: its opacity rides the
+        // atom and bond tables below, and `matPool` keys on it so a
+        // translucent sphere is a material of its own. The named materials that
+        // differ only in shading (Glossy, Diffuse, AOShiny …) still mean
+        // nothing here and stay opaque without a report, because they change
+        // nothing a user would notice.
         const material = (rep.material || '').trim();
+        const opacity = materialOpacity(material);
         const materialKey = material.toLowerCase();
         if (material && TRANSPARENT_MATERIALS[materialKey] && !reportedMaterials[materialKey]) {
             reportedMaterials[materialKey] = true;
+            // One report per script, and it is not a complaint: it says what the
+            // material became, so a `Glass` sphere that reads as 0.30 instead of
+            // the reference renderer's own glass is still accounted for.
             warnings.push({
                 text: 'rep ' + ri + ' asks for material "' + material +
-                    '": every material is drawn opaque by this viewer',
+                    '": it is drawn at ' + opacity.toFixed(2) + ' opacity',
                 kind: 'material',
                 rep: ri
             });
@@ -827,25 +851,33 @@ export function resolveVmdScene(
                 const idx = indices[k];
                 if (idx < 0 || idx >= n) continue;
                 const scale = kind.sphereScale;
-                if (scale >= dominantScale[idx]) {
-                    dominantScale[idx] = scale;
-                    atomScales[idx] = scale;
-                    // VDW states the physical surface: the element's van der
-                    // Waals radius times the scale, drawn as an absolute size.
-                    // CPK and the other styles keep their ratio of the viewer's
-                    // ball radius, so their atoms carry no physical radius; CPK
-                    // is marked so the View card's scale can adjust its ball.
-                    if (kind.physical === 'vdw') {
-                        atomRadii[idx] = vdwRadius(atoms[idx].element) * scale;
-                    } else {
-                        atomRadii[idx] = null;
-                    }
-                    atomCpk[idx] = kind.cpk;
-                    if (resolver) {
-                        atomColors[idx] = resolver(atoms[idx], idx);
-                        if (atomColors[idx] !== null) noteScalar();
-                    }
-                }
+                const color = resolver ? resolver(atoms[idx], idx) : null;
+                if (color !== null && resolver) noteScalar();
+                // VDW states the physical surface: the element's van der Waals
+                // radius times the scale, drawn as an absolute size. CPK and the
+                // other styles keep their ratio of the viewer's ball radius, so
+                // their atoms carry no physical radius; CPK is marked so the
+                // View card's scale can adjust its ball.
+                const radius = kind.physical === 'vdw' ? vdwRadius(atoms[idx].element) * scale : null;
+                // The radius the sphere is actually drawn at, so two styles can
+                // be compared by size rather than by their scale numbers.
+                const drawRadius = radius !== null ? radius : viewerBallRadius(atoms[idx].element) * scale;
+                // Every sphere-drawing rep is recorded as a candidate for this
+                // atom, and the pair (the largest opaque ball, the largest
+                // translucent one above it) is chosen after the loop. Doing it
+                // inline would depend on the script's rep order: a script that
+                // states its Glass rep before its CPK rep would lose the shell,
+                // and the reference renderer draws the stack regardless of the
+                // order the reps were added in.
+                ballCandidates[idx].push({
+                    scale: scale,
+                    drawRadius: drawRadius,
+                    radius: radius,
+                    cpk: kind.cpk,
+                    color: color,
+                    opacity: opacity,
+                    order: ri
+                });
             }
         } else if (kind.atomic && kind.sphereScale !== null) {
             // Bond-only styles (Licorice, Lines): no spheres, but they still
@@ -858,6 +890,9 @@ export function resolveVmdScene(
                     atomScales[idx] = 0;
                     atomRadii[idx] = 0;
                     atomCpk[idx] = false;
+                    // A bond-only style still states its material, and its
+                    // sticks are what the material is drawn on.
+                    atomOpacity[idx] = opacity < 1 ? opacity : null;
                     if (resolver) {
                         atomColors[idx] = resolver(atoms[idx], idx);
                         if (atomColors[idx] !== null) noteScalar();
@@ -871,7 +906,10 @@ export function resolveVmdScene(
             for (let k = 0; k < indices.length; k++) inSelection[indices[k]] = true;
             for (let bi = 0; bi < bonds.length; bi++) {
                 const b = bonds[bi];
-                if (inSelection[b.atom1] && inSelection[b.atom2]) bondRadii[bi] = kind.bondRadius;
+                if (inSelection[b.atom1] && inSelection[b.atom2]) {
+                    bondRadii[bi] = kind.bondRadius;
+                    bondOpacity[bi] = opacity < 1 ? opacity : null;
+                }
             }
         }
 
@@ -899,6 +937,62 @@ export function resolveVmdScene(
         }
     }
 
+    // ----- the (ball, shell) pair every atom is drawn with -------------------
+    //
+    // The dominance rule that has always decided an atom's size is "the largest
+    // sphere wins". It is kept exactly for the ordinary case, and extended for a
+    // material stack: an atom covered by both a smaller opaque rep and a larger
+    // translucent one is drawn as that solid ball *inside* that see-through
+    // shell — the picture `mol representation CPK` + `mol representation VDW`
+    // + `mol material Glass` asks for, and the one a material comparison is
+    // read from.
+    for (let i = 0; i < n; i++) {
+        const list = ballCandidates[i];
+        if (list.length === 0) continue;
+        // The largest opaque ball, chosen by the rule this viewer has always
+        // used: the largest sphere *scale* wins, and a later rep wins a tie.
+        // The scale is the number the script wrote, so `VDW 1.0` and `CPK 1.0`
+        // tie and the rep written last takes the atom — which is what the
+        // reference renderer draws and what every existing script relies on.
+        let ball: BallCandidate | null = null;
+        for (const c of list) {
+            if (c.opacity < 1) continue;
+            if (!ball || c.scale > ball.scale || (c.scale === ball.scale && c.order >= ball.order)) {
+                ball = c;
+            }
+        }
+        // The largest translucent rep, by the same rule.
+        let shell: BallCandidate | null = null;
+        for (const c of list) {
+            if (c.opacity >= 1) continue;
+            if (!shell || c.scale > shell.scale || (c.scale === shell.scale && c.order >= shell.order)) {
+                shell = c;
+            }
+        }
+        // A translucent rep only becomes a *shell* when it is genuinely outside
+        // the solid ball: the comparison is by the radius actually drawn, not by
+        // the scale numbers. `CPK 1.0` (a 0.38 Å carbon ball) under `VDW 1.0`
+        // (a 1.70 Å sphere) is a shell; the same two reps the other way round
+        // are a solid ball with the translucent one hidden inside it.
+        if (shell && ball && shell.drawRadius <= ball.drawRadius + 1e-9) shell = null;
+        const winner = ball || shell;
+        if (!winner) continue;
+        dominantScale[i] = winner.scale;
+        atomScales[i] = winner.scale;
+        atomRadii[i] = winner.radius;
+        atomCpk[i] = winner.cpk;
+        atomColors[i] = winner.color;
+        atomOpacity[i] = ball ? null : (shell ? shell.opacity : null);
+        if (ball && shell) {
+            const item: VmdShell = {
+                opacity: shell.opacity,
+                color: shell.color || VMD_FALLBACK_COLOR
+            };
+            if (shell.radius !== null) item.radius = shell.radius;
+            else item.scale = shell.scale;
+            atomShell[i] = item;
+        }    }
+
     // What the script does not draw is not drawn: atoms no sphere-drawing
     // representation covers get scale 0 (hidden), bonds no bond-drawing
     // representation covers get radius 0 as well. A molecule without any
@@ -912,6 +1006,7 @@ export function resolveVmdScene(
                 atomRadii[i] = 0;
                 atomCpk[i] = false;
                 atomColors[i] = null;
+                atomShell[i] = null;
             }
         }
         for (let i = 0; i < bonds.length; i++) {
@@ -941,7 +1036,10 @@ export function resolveVmdScene(
         atomScales: atomScales,
         atomRadii: atomRadii,
         atomCpk: atomCpk,
+        atomOpacity: atomOpacity,
+        atomShell: atomShell,
         bondRadii: bondRadii,
+        bondOpacity: bondOpacity,
         segments: segments,
         warnings: warnings,
         legend: legend
@@ -1249,14 +1347,10 @@ const KNOWN_MOL_OPS: { [op: string]: boolean } = {
  * one statement.
  */
 const UNSUPPORTED_VERBS: { [verb: string]: string } = {
-    display: 'the "display" command is not supported: the projection, depth cueing and ' +
-        'rendering settings it states are not applied',
     graphics: 'the "graphics" command is not supported: primitive shapes drawn with it are not shown',
     label: 'the "label" command is not supported: atom, bond and angle labels drawn with it are not shown',
     axes: 'the "axes" command is not supported: the axes locator is not drawn',
     pbc: 'the "pbc" command is not supported: periodic images are not drawn',
-    source: 'the "source" command is not supported: only this script is read, the file it ' +
-        'would have executed is not',
     play: 'the "play" command is not supported: the trajectory is navigated with the frame stepper',
     animate: 'the "animate" command is not supported: the trajectory is navigated with the frame stepper',
     measure: 'the "measure" command is not supported: the geometry it would have printed is ' +
@@ -1553,6 +1647,53 @@ export function parseTcl(content: string): TclParseResult {
                 note('color|' + sub,
                     'color ' + (sub || '(empty)') + ' is not supported: only Display Background, ' +
                     'scale method and change rgb are applied', 'color');
+            }
+            continue;
+        }
+
+        // `display` states the camera and the depth cue. The two that change
+        // what the picture looks like here — `projection` and `depthcueing` —
+        // are read into the scene as *starting values*; the rest of the
+        // renderer's display set (fog density, culling, stereo, clipping) is
+        // named once so a script that asks for it is not presented as honoured.
+        if (verb === 'display') {
+            const sub = (tokens[1] || '').toLowerCase();
+            if (sub === 'projection') {
+                const written = (tokens[2] || '').toLowerCase();
+                if (written === 'orthographic') scene.projection = 'orthographic';
+                else if (written === 'perspective') scene.projection = 'perspective';
+                else {
+                    note('display|projection',
+                        'display projection "' + (tokens[2] || '') + '" is not a projection this ' +
+                        'viewer draws: Perspective and Orthographic are', 'command');
+                }
+            } else if (sub === 'depthcueing' || sub === 'depthcue') {
+                // `display depthcueing 0|1`, `display depthcue 0|1` and the
+                // three-word `display depthcue start <f>` / `end <f>` form all
+                // reach here: the second word decides which of the two the
+                // command states.
+                const third = (tokens[2] || '').toLowerCase();
+                if (third === 'start' || third === 'end') {
+                    const fraction = parseFloat(tokens[3]);
+                    if (isFinite(fraction)) {
+                        if (third === 'start') scene.depthCueStart = fraction;
+                        else scene.depthCueEnd = fraction;
+                    } else {
+                        note('display|depthcue|' + third,
+                            'display ' + sub + ' ' + third + ' "' + (tokens[3] || '') +
+                            '" is not a number: the depth cue keeps the viewer\'s own range', 'command');
+                    }
+                } else if (/^(1|on|yes|true)$/i.test(third)) scene.depthCue = true;
+                else if (/^(0|off|no|false)$/i.test(third)) scene.depthCue = false;
+                else {
+                    note('display|depthcue',
+                        'display ' + sub + ' "' + (tokens[2] || '') + '" is not a value this viewer ' +
+                        'understands: depth cueing takes 0 or 1', 'command');
+                }
+            } else {
+                note('display|' + sub,
+                    'display ' + (sub || '(empty)') + ' is not applied: only projection and ' +
+                    'depth cueing are read from this viewer', 'command');
             }
             continue;
         }

@@ -707,6 +707,113 @@ var scene=new THREE.Scene();
 // would clash with the editor theme and wash out white atoms.
 scene.background=new THREE.Color(0x1e1e1e);
 var camera=new THREE.PerspectiveCamera(60,cw/ch,0.1,1000);
+// ===== Projection and depth cue =====
+// Two camera settings a script may state (`display projection Orthographic`,
+// `display depthcueing 1`) and a user may change from the View card. The page
+// has one camera object whose `isPerspectiveCamera` decides which projection it
+// computes, so a switch rewrites its prototype-level behaviour by replacing the
+// object: the camera is referenced from the render passes, the ray caster and
+// the snapshot path, and every one of them reads whatever `camera` holds.
+//
+// The depth cue is a `FogExp2` whose colour follows the background: a fog in a
+// fixed colour would tint a white background grey and a script's own background
+// would fight it. Its density is derived from the camera distance so the fade is
+// the same fraction of the view whatever the structure's size — the reference
+// renderer's cue is stated in view-distance fractions, and a density that did
+// not scale with the distance would fade a small molecule completely and a large
+// one not at all.
+var projectionMode='perspective';
+var depthCueOn=false;
+var depthCueStart=0.5;
+var depthCueEnd=1.0;
+var FOG_DENSITY_SCALE=1.0;
+/** The colour a depth cue fades toward: the background, or the page's own. */
+function depthCueColor(){
+    var bg=scene.background;
+    if(bg&&bg.isColor)return bg;
+    return new THREE.Color(0x1e1e1e);
+}
+/**
+ * Set the view's aspect and re-derive the projection matrix.
+ *
+ * A perspective camera keeps its vertical field of view and takes the aspect as
+ * a property; an orthographic one stores four frustum bounds, so its horizontal
+ * extent has to be rewritten from the vertical one. One function serves both,
+ * so every pass that resizes the view (the frame, the Diff split, the snapshot,
+ * the window resize) keeps the structure's proportions in either projection.
+ */
+function setViewAspect(aspect){
+    if(!(aspect>0))aspect=1;
+    camera.aspect=aspect;
+    if(camera.isOrthographicCamera){
+        var halfH=(camera.top-camera.bottom)/2;
+        camera.left=-halfH*aspect;
+        camera.right=halfH*aspect;
+    }
+    camera.updateProjectionMatrix();
+}
+/**
+ * Rebuild the camera for the projection in force, keeping the pose it had.
+ *
+ * A perspective camera and an orthographic one are different objects in
+ * three.js, so the switch is a replacement rather than a flag. The frustum's
+ * half-height is chosen so the structure keeps the size it had on screen: an
+ * orthographic camera sees `2 * halfHeight` vertically at any distance, and
+ * matching the perspective camera's vertical extent at the rotation centre is
+ * what makes the switch read as a projection change instead of a zoom.
+ */
+function applyProjection(){
+    var aspect=camera.aspect||(cw/ch);
+    var old=camera;
+    var next;
+    if(projectionMode==='orthographic'){
+        var halfH=Math.max(0.5,Math.tan((old.fov||60)*Math.PI/360)*Math.max(1,camDist));
+        next=new THREE.OrthographicCamera(-halfH*aspect,halfH*aspect,halfH,-halfH,0.1,100000);
+    }else{
+        next=new THREE.PerspectiveCamera(old.fov||60,aspect,0.1,100000);
+    }
+    next.position.copy(old.position);
+    next.quaternion.copy(old.quaternion);
+    next.up.copy(old.up);
+    next.aspect=aspect;
+    next.updateProjectionMatrix();
+    next.updateMatrixWorld(true);
+    camera=next;
+    needsRender=true;
+}
+/**
+ * Turn the depth cue on or off, and keep its density in step with the view.
+ *
+ * The cue fades geometry toward the background over the far part of the view,
+ * from `depthCueStart` to `depthCueEnd` of the camera distance — the reference
+ * renderer's own fraction-of-view definition. `FogExp2` has one density rather
+ * than a range, so the density is the value that reaches ~95% of the background
+ * at the far end and is negligible at the near one for the current distance.
+ */
+function syncDepthCue(){
+    if(!depthCueOn){
+        if(scene.fog)scene.fog=null;
+        return;
+    }
+    var fog=scene.fog;
+    if(!fog||!fog.isFogExp2)fog=new THREE.FogExp2(0x1e1e1e,0.01);
+    fog.color.copy(depthCueColor());
+    // The fraction of the view the fade occupies, as a density over the camera
+    // distance. A start of 0.5 and an end of 1.0 is the reference renderer's
+    // default and gives a gentle fade over the far half of the view.
+    var span=Math.max(0.05,(depthCueEnd||1)-(depthCueStart||0.5));
+    // `camDist` is declared further down (var, so hoisted) and is the camera
+    // distance the view is framed at; a call before it is set uses the framing
+    // distance, which is what the first sync runs against.
+    var dist=Math.max(1,(typeof camDist==='number'&&camDist>0)?camDist:(typeof initCam==='number'&&initCam>0?initCam:10));
+    fog.density=FOG_DENSITY_SCALE/(dist*span);
+    scene.fog=fog;
+}
+// The fog colour belongs to the background: a script's `color Display
+// Background` (or the viewer's own) is what the far geometry fades into.
+function syncFogColor(){
+    if(scene.fog&&scene.fog.color)depthCueOn?scene.fog.color.copy(depthCueColor()):null;
+}
 var renderer=null;
 try{
     // alpha:true gives the drawing buffer an alpha channel, which is what lets a
@@ -2635,6 +2742,13 @@ function pooledMat(key,make){
 // A ghost is a fourth appearance: faint, and drawn without writing depth, so a
 // ghost standing exactly on a real atom (the usual counterpoise layout) reads as
 // a shadow *around* that atom instead of hiding it.
+//
+// The appearance key may now carry a script's material opacity as a `|t0.30`
+// suffix (see atomAppearanceOf). A translucent sphere is drawn transparent and
+// without writing depth — the same rule a ghost follows — because a depth-
+// writing translucent surface hides the geometry behind it, which is exactly
+// what makes a "solid inner ball inside a glass shell" stack fail to read as
+// one: the outer shell would occlude the inner ball even at 0.3 opacity.
 function atomInstanceMaterial(appearance,state){
     return pooledMat('ia|'+appearance+'|'+state,function(){
         var m;
@@ -2645,6 +2759,22 @@ function atomInstanceMaterial(appearance,state){
             m=new THREE.MeshPhongMaterial({color:0xffffff,map:getOccupancyTexture(bits[1],parseFloat(bits[2])),shininess:80,specular:0x444444});
         }else{
             m=new THREE.MeshPhongMaterial({color:0xffffff,shininess:80,specular:0x444444});
+        }
+        // A material opacity from the script (Transparent ≈ 0.45, Glass ≈ 0.30)
+        // rides the appearance key, so this branch is reached only for a class
+        // the resolver actually marked translucent.
+        var tint=/^[^|]*\|t(\d\.\d\d)/.exec(appearance);
+        if(tint&&appearance.charAt(0)!=='g'){
+            var op=parseFloat(tint[1]);
+            if(op<0.999){
+                m.transparent=true;
+                m.opacity=op;
+                m.depthWrite=false;
+                // A translucent ball is lit from both sides: without that, the
+                // inside of the shell is black and the inner sphere shows
+                // through a dark rim rather than through the glass.
+                m.side=THREE.DoubleSide;
+            }
         }
         if(state===1){m.emissive=new THREE.Color(0xffff00);m.emissiveIntensity=0.6}
         else if(state===2){m.emissive=new THREE.Color(0xff6600);m.emissiveIntensity=0.4}
@@ -2728,16 +2858,32 @@ var _bpCol=new THREE.Color(),_bpY=new THREE.Vector3(0,1,0);
 
 // One instanced cylinder pool: a unit cylinder (radius 1, height 1, centred),
 // its own material, and the piece list that fills it. The main structure draws
-// every bond from the single pool below; the comparison draws its bonds from
-// two, because a highlighted bond carries an orange glow in its material.
-function newBondPool(shininess,emiCol,emiInt,parent){
+// every bond from the pools below; the comparison draws its bonds from two,
+// because a highlighted bond carries an orange glow in its material.
+//
+// `opacity` is the script's material opacity for the pieces this pool draws: an
+// instanced mesh has one material, so a Glass bond and an Opaque bond cannot
+// share a pool any more than they could share a material. The main structure
+// therefore has one pool per opacity it actually draws (see bondPoolFor), and a
+// structure whose script states no material keeps exactly the single pool it
+// always had.
+function newBondPool(shininess,emiCol,emiInt,parent,opacity){
+    var op=(typeof opacity==='number'&&opacity<0.999)?opacity:1;
     return {
         pieces:[],
         inst:null,
         cap:0,
         parent:parent,
-        mat:pooledMat('bond|'+shininess+'|'+emiCol+'|'+emiInt,function(){
+        opacity:op,
+        mat:pooledMat('bond|'+shininess+'|'+emiCol+'|'+emiInt+'|'+op.toFixed(2),function(){
             var m=new THREE.MeshPhongMaterial({color:0xffffff,shininess:shininess,specular:0x222222});
+            if(op<0.999){
+                m.transparent=true;
+                m.opacity=op;
+                // A translucent stick must not write depth: the atom inside it
+                // is what a "solid core in a glass shell" script is showing.
+                m.depthWrite=false;
+            }
             if(emiCol){m.emissive=new THREE.Color(emiCol);m.emissiveIntensity=emiInt}
             return m;
         })
@@ -2818,8 +2964,32 @@ function poolClear(pool){
     pool.pieces.length=0;
 }
 
-// The main structure's bonds: one pool, one draw call, whatever the size.
+// The main structure's bonds: one pool per material opacity the script states,
+// one draw call each, whatever the size. A structure whose script states no
+// material has exactly the single pool it always had (opacity 1), so nothing
+// about the ordinary case changes — not the draw-call count, not the buffers,
+// not the material.
 var bondPool=newBondPool(40,0,0,moleculeGroup);
+// The pool a piece of a given opacity is drawn from. 1 (and anything ≥ 0.999,
+// or nothing stated) is the ordinary pool above; a translucent material gets its
+// own, created on first use and kept for the life of the page.
+var bondPoolsByOpacity={};
+function bondPoolFor(opacity){
+    var op=(typeof opacity==='number'&&opacity<0.999)?opacity:1;
+    if(op>=0.999)return bondPool;
+    var key=op.toFixed(2);
+    var pool=bondPoolsByOpacity[key];
+    if(!pool){pool=newBondPool(40,0,0,moleculeGroup,op);bondPoolsByOpacity[key]=pool}
+    return pool;
+}
+/** Every bond pool the main structure draws from, the ordinary one included. */
+function bondPools(){
+    var out=[bondPool];
+    for(var k in bondPoolsByOpacity){
+        if(Object.prototype.hasOwnProperty.call(bondPoolsByOpacity,k))out.push(bondPoolsByOpacity[k]);
+    }
+    return out;
+}
 
 // ===== Atoms: one instanced sphere per appearance and state =====
 // The bonds have been instanced for a long time; the atoms were not, so a
@@ -2849,6 +3019,14 @@ function atomHandle(){
 }
 var mainSphereLayer={kind:'main',parent:null,classes:{},count:0};
 var diffSphereLayer={kind:'diff',parent:null,classes:{},count:0};
+// The translucent shells a script's material stack asks for: a second sphere
+// drawn around an atom's own ball. They live in a layer of their own because a
+// shell is never highlighted (it is the shell, not the atom) and because an atom
+// without one must not pay for it: the layer holds exactly the handles that
+// carry a shell, so a structure whose script states no material has an empty
+// layer and one more empty array, nothing else.
+var shellSphereLayer={kind:'shell',parent:null,classes:{},count:0};
+var shellHandles=[];
 var atomColorCache={};
 var ATOM_WHITE=new THREE.Color(0xffffff);
 var ATOM_ORANGE=new THREE.Color(0xff6600);
@@ -2949,16 +3127,23 @@ function anisoEllipsoid(u){
     return res;
 }
 // What the atom's material must know: a ghost is translucent whatever its
-// element, an occupancy below 1 carries its own texture, everything else is an
-// ordinary element sphere whose colour rides the instance buffer. An atom drawn
-// as a thermal ellipsoid gets a suffix of its own, so the class it lands in is
+// element, an occupancy below 1 carries its own texture, a script's transparent
+// or glass material states an opacity, and everything else is an ordinary
+// element sphere whose colour rides the instance buffer. An atom drawn as a
+// thermal ellipsoid gets a suffix of its own, so the class it lands in is
 // rebuilt when the ellipsoid is switched on or off and no stale matrix from the
 // other mode can survive in a buffer.
+//
+// The opacity is part of the key because a material cannot vary inside one
+// instanced draw: an opaque ball and a 0.30 glass ball are two classes, and
+// that is exactly what lets a script's "solid inner sphere + translucent outer
+// shell" stack read as two nested balls rather than one blended one.
 function atomAppearanceOf(ud){
     var key;
     if(ud.ghost)key='g';
     else if(ud.occ!=null&&ud.occ<0.999)key='o|'+ud.baseColor+'|'+ud.occ.toFixed(3);
     else key='n';
+    if(ud.opacity!=null&&ud.opacity<0.999)key+='|t'+ud.opacity.toFixed(2);
     // A ghost is a marker, never a surface: even a tensor on it must not move
     // it into the ellipsoid class, whose matrix would then ignore the marker.
     if(ud.anisoM&&!ud.ghost)key+='|a';
@@ -3113,6 +3298,20 @@ function sphereLayerClear(layer){
         }
     });
     layer.classes={};layer.count=0;layer.parent=null;
+}
+// The translucent shells of a material stack: one instanced sphere layer, built
+// from the handles that carry one. The layer is the ordinary sphere layer with
+// two differences that fall out of what a shell is — it is never highlighted
+// (the atom's own ball carries the selection mark) and every one of its spheres
+// is translucent, so its material comes from the appearance key the opacity is
+// already part of.
+//
+// A structure with no shell empties the layer and builds nothing, which is the
+// case for every file that is not a script stating a transparent material.
+function buildShellLayer(segs){
+    if(!shellSphereLayer.parent)shellSphereLayer.parent=moleculeGroup;
+    if(shellHandles.length===0){sphereLayerClear(shellSphereLayer);return}
+    sphereLayerBuild(shellSphereLayer,shellHandles,moleculeGroup,segs,false);
 }
 
 // ===== VMD Surf patches =====
@@ -4137,6 +4336,36 @@ function surfaceShownCount(list){
     for(var i=0;i<list.length;i++){if(!vmdHiddenSegments[list[i].idx])n++}
     return n;
 }
+// ===== Surface list interaction state =====
+// The list is a selector as well as a checklist: hovering a row lights the
+// patch it names, clicking a row selects the atoms that patch was built from,
+// and a double-click (or a right-click) isolates it. The state is the list's
+// own view state, like the checkboxes: nothing here reaches Save or the payload.
+var surfaceHoverSeg=-1;      // segment index under the pointer, -1 = none
+var surfaceSoloSeg=-1;       // segment index a double/right-click isolated, -1 = none
+/** The level an egg carries, for grouping; unlevelled patches share one group. */
+function surfaceLevelOf(seg){
+    if(!seg)return '';
+    var e=seg.egg;
+    if(e&&e.level!==undefined&&e.level!==null&&String(e.level).trim()!=='')return String(e.level).trim();
+    return '';
+}
+/** Whether a patch is drawn: not hidden by the list, and not excluded by a Solo. */
+function surfaceSegShown(idx){
+    if(vmdHiddenSegments[idx])return false;
+    if(surfaceSoloSeg>=0&&surfaceSoloSeg!==idx)return false;
+    return true;
+}
+/** The probe a patch is drawn at, as the list states it. */
+function surfaceProbeText(seg){
+    // Read from the segment's own stated probe rather than through
+    // vmdSurfProbe: the list is a description of the recipe, so it says what
+    // the script wrote, and the Surf probe slider's multiplier is a view state
+    // that belongs on the slider, not in the row.
+    var p=seg&&typeof seg.probe==='number'?seg.probe:0;
+    if(!(p>0))return '';
+    return p.toFixed(2)+' \u00c5';
+}
 function surfaceAllHidden(list){
     return list.length>0&&surfaceShownCount(list)===0;
 }
@@ -4145,7 +4374,9 @@ function surfaceAllHidden(list){
 function applyVmdSegmentVisibility(){
     for(var i=0;i<vmdSurfaceMeshes.length;i++){
         var m=vmdSurfaceMeshes[i];
-        if(m&&m.userData&&typeof m.userData.segmentIndex==='number')m.visible=!vmdHiddenSegments[m.userData.segmentIndex];
+        if(m&&m.userData&&typeof m.userData.segmentIndex==='number'){
+            m.visible=surfaceSegShown(m.userData.segmentIndex);
+        }
     }
     needsRender=true;
 }
@@ -4166,15 +4397,19 @@ function updateSurfacePanelState(list){
     var rows=panel.querySelectorAll('.ep-row');
     for(var i=0;i<rows.length;i++){
         var idx=rows[i].getAttribute('data-seg');
-        var hidden=!!vmdHiddenSegments[idx];
+        var hidden=!surfaceSegShown(idx);
         rows[i].classList.toggle('ep-hidden',hidden);
+        rows[i].classList.toggle('ep-solo',surfaceSoloSeg>=0&&String(surfaceSoloSeg)===idx);
         var cb=rows[i].querySelector('input[type=checkbox]');
         if(cb)cb.checked=!hidden;
     }
     var head=document.getElementById('egg-count');
-    if(head)head.textContent=surfaceShownCount(list)+'/'+list.length+' shown';
+    if(head)head.textContent=surfaceShownCount(list)+'/'+list.length+' shown'+
+        (surfaceSoloSeg>=0?' · solo':'');
     var toggleAll=document.getElementById('egg-toggle-all');
     if(toggleAll)toggleAll.textContent=surfaceAllHidden(list)?'Show all':'Hide all';
+    var soloOff=document.getElementById('egg-solo-off');
+    if(soloOff)soloOff.style.display=surfaceSoloSeg>=0?'inline-block':'none';
 }
 function rebuildSurfacePanel(){
     var panel=document.getElementById('egg-panel');
@@ -4189,25 +4424,78 @@ function rebuildSurfacePanel(){
         var chip0=document.getElementById('egg-reopen');
         if(chip0)chip0.classList.remove('show');
         vmdHiddenSegments={};
+        surfaceSoloSeg=-1;
+        surfaceHoverSeg=-1;
         return;
     }
+    // A Solo that no longer names a listed patch ends: a structure change can
+    // leave it pointing at a segment that is gone.
+    if(surfaceSoloSeg>=0){
+        var still=false;
+        for(var si=0;si<list.length;si++)if(list[si].idx===surfaceSoloSeg)still=true;
+        if(!still)surfaceSoloSeg=-1;
+    }
     var name=surfaceListName(list);
-    var html='<div class="ep-head"><span>'+name+' <span id="egg-count">'+surfaceShownCount(list)+'/'+list.length+' shown</span></span>'+
-             '<span class="ep-actions"><button id="egg-toggle-all">'+(surfaceAllHidden(list)?'Show all':'Hide all')+'</button><span id="egg-close" class="ep-close" title="Hide list">×</span></span></div>';
-    for(var i=0;i<list.length;i++){
-        var seg=list[i].seg;
-        var e=seg.egg;
-        var hidden=!!vmdHiddenSegments[list[i].idx];
-        // An egg row names the egg; any other row names the representation
-        // that drew the patch. The detail line states what the patch spans:
-        // the egg's units, or the number of atoms the selection holds.
-        var rowName=e?e.name:((seg.label&&String(seg.label).trim())||('Surface '+(i+1)));
-        var detail=e?('units '+formatUnitList(e.units)):((seg.indices.length)+' atom'+(seg.indices.length===1?'':'s'));
-        var tip=e?(e.name+(e.level?(' (level '+e.level+')'):'')+' — units '+formatUnitList(e.units)):(rowName+' — '+detail);
-        html+='<label class="ep-row'+(hidden?' ep-hidden':'')+'" data-seg="'+list[i].idx+'" title="'+escapeHtml(tip)+'" style="border-left-color:'+escapeHtml(seg.color||'#888')+'">'+
-              '<input type="checkbox" data-seg="'+list[i].idx+'"'+(hidden?'':' checked')+'>'+
-              '<span class="ep-name">'+escapeHtml(rowName)+'</span>'+
-              '<span class="ep-units">'+escapeHtml(detail)+'</span></label>';
+    var html='<div class="ep-head"><span>'+name+' <span id="egg-count">'+surfaceShownCount(list)+'/'+list.length+' shown'+
+             (surfaceSoloSeg>=0?' · solo':'')+'</span></span>'+
+             '<span class="ep-actions"><button id="egg-toggle-all">'+(surfaceAllHidden(list)?'Show all':'Hide all')+'</button>'+
+             '<button id="egg-solo-off" style="display:'+(surfaceSoloSeg>=0?'inline-block':'none')+'" title="Stop isolating one patch">Unsolo</button>'+
+             '<span id="egg-close" class="ep-close" title="Hide list">×</span></span></div>';
+    // A script's eggs carry a `[levels]` tag, and the levels are what a reader
+    // scans for: "show me the H-level patches". The rows are therefore grouped
+    // under their level, each group collapsible, and a patch with no level
+    // shares one unlabelled group at the end. The grouping is the list's own
+    // view state (a group folded is not a patch hidden), so a collapsed group
+    // never changes what is drawn.
+    var groups=[],groupOf={};
+    for(var gi=0;gi<list.length;gi++){
+        var lvl=surfaceLevelOf(list[gi].seg);
+        if(!Object.prototype.hasOwnProperty.call(groupOf,lvl)){
+            groupOf[lvl]=groups.length;
+            groups.push({level:lvl,rows:[]});
+        }
+        groups[groupOf[lvl]].rows.push(gi);
+    }
+    // A list with a single level is not worth a group header: the rows are
+    // listed flat, exactly as they were before the levels existed.
+    var grouped=groups.length>1;
+    for(var g=0;g<groups.length;g++){
+        var grp=groups[g];
+        if(grouped){
+            var folded=!!surfaceGroupFolded[grp.level];
+            var shownInGroup=0;
+            for(var k=0;k<grp.rows.length;k++)if(surfaceSegShown(list[grp.rows[k]].idx))shownInGroup++;
+            html+='<div class="ep-group'+(folded?' ep-folded':'')+'" data-level="'+escapeHtml(grp.level)+'">'+
+                  '<span class="ep-group-head" data-level="'+escapeHtml(grp.level)+'" title="Click to fold or unfold this level">'+
+                  '<span class="ep-group-arrow">'+(folded?'▸':'▾')+'</span>'+
+                  escapeHtml(grp.level||'No level')+
+                  ' <span class="ep-group-count">'+shownInGroup+'/'+grp.rows.length+'</span></span>';
+        }
+        for(var r=0;r<grp.rows.length;r++){
+            var item=list[grp.rows[r]];
+            var seg=item.seg;
+            var e=seg.egg;
+            var shown=surfaceSegShown(item.idx);
+            // An egg row names the egg; any other row names the representation
+            // that drew the patch. The detail line states what the patch spans:
+            // the egg's units, or the number of atoms the selection holds, and
+            // the probe the patch itself states — two Surf reps of one script
+            // routinely sit at different probes, and the row that says which is
+            // which is the only place a reader can tell them apart.
+            var rowName=e?e.name:((seg.label&&String(seg.label).trim())||('Surface '+(grp.rows[r]+1)));
+            var detail=e?('units '+formatUnitList(e.units)):((seg.indices.length)+' atom'+(seg.indices.length===1?'':'s'));
+            var probe=surfaceProbeText(seg);
+            var tip=e?(e.name+(e.level?(' (level '+e.level+')'):'')+' — units '+formatUnitList(e.units)):(rowName+' — '+detail);
+            if(probe)tip+=' — probe '+probe;
+            tip+=' · click to select its atoms, double-click to isolate it';
+            html+='<label class="ep-row'+(shown?'':' ep-hidden')+(surfaceSoloSeg===item.idx?' ep-solo':'')+'" data-seg="'+item.idx+'" title="'+escapeHtml(tip)+'" style="border-left-color:'+escapeHtml(seg.color||'#888')+'">'+
+                  '<input type="checkbox" data-seg="'+item.idx+'"'+(shown?' checked':'')+'>'+
+                  '<span class="ep-name">'+escapeHtml(rowName)+'</span>'+
+                  '<span class="ep-units">'+escapeHtml(detail)+'</span>'+
+                  (probe?'<span class="ep-probe" title="The probe radius this patch states">'+escapeHtml(probe)+'</span>':'')+
+                  '</label>';
+        }
+        if(grouped)html+='</div>';
     }
     panel.innerHTML=html;
     // The chip folding the list carries the same name as the panel.
@@ -4221,11 +4509,54 @@ function rebuildSurfacePanel(){
     panel.classList.toggle('show',!panelMinState.egg);
     var boxes=panel.querySelectorAll('input[type=checkbox]');
     for(var b=0;b<boxes.length;b++){
-        boxes[b].addEventListener('change',function(){
+        boxes[b].addEventListener('change',function(ev){
+            if(ev)ev.stopPropagation();
             var idx=this.getAttribute('data-seg');
+            // Un-hiding a patch while a Solo hides every other one is the user
+            // asking for the whole picture back, so the Solo ends — exactly as
+            // the representation card does.
+            if(this.checked&&surfaceSoloSeg>=0)surfaceSoloSeg=-1;
             vmdHiddenSegments[idx]=!this.checked;
             applyVmdSegmentVisibility();
             updateSurfacePanelState(list);
+            rebuildSurfacePanel();
+        });
+        boxes[b].addEventListener('click',function(ev){ev.stopPropagation()});
+    }
+    // The rows are the list's selector: a click selects the atoms the patch was
+    // built from (so the measurement tools, Delete and the MM panel act on
+    // them), a hover lights them, and a double-click or a right-click isolates
+    // the patch.
+    var rows=panel.querySelectorAll('.ep-row');
+    for(var ri=0;ri<rows.length;ri++){
+        var row=rows[ri];
+        row.addEventListener('mouseenter',function(){surfaceHoverSeg=parseInt(this.getAttribute('data-seg'),10);highlightSurfaceSeg(surfaceHoverSeg)});
+        row.addEventListener('mouseleave',function(){surfaceHoverSeg=-1;highlightSurfaceSeg(-1)});
+        row.addEventListener('click',function(ev){
+            if(ev&&ev.target&&ev.target.tagName==='INPUT')return;
+            var idx=parseInt(this.getAttribute('data-seg'),10);
+            if(!isNaN(idx))selectSurfaceSeg(idx);
+        });
+        row.addEventListener('dblclick',function(ev){
+            if(ev)ev.preventDefault();
+            var idx=parseInt(this.getAttribute('data-seg'),10);
+            if(!isNaN(idx))soloSurfaceSeg(idx);
+        });
+        // A right-click isolates the patch too. The context menu is the page's
+        // own, so it is suppressed here rather than left to open over the view.
+        row.addEventListener('contextmenu',function(ev){
+            ev.preventDefault();
+            var idx=parseInt(this.getAttribute('data-seg'),10);
+            if(!isNaN(idx))soloSurfaceSeg(idx);
+        });
+    }
+    var groupHeads=panel.querySelectorAll('.ep-group-head');
+    for(var gh=0;gh<groupHeads.length;gh++){
+        groupHeads[gh].addEventListener('click',function(ev){
+            ev.stopPropagation();
+            var level=this.getAttribute('data-level')||'';
+            surfaceGroupFolded[level]=!surfaceGroupFolded[level];
+            rebuildSurfacePanel();
         });
     }
     var toggleAll=document.getElementById('egg-toggle-all');
@@ -4234,12 +4565,21 @@ function rebuildSurfacePanel(){
         toggleAll.addEventListener('click',function(){
             // 一键全部显示/全部隐藏: 有补丁显示着就全部隐藏, 全隐藏时全部显示。
             var hide=!surfaceAllHidden(list);
+            surfaceSoloSeg=-1;
             for(var i=0;i<list.length;i++)vmdHiddenSegments[list[i].idx]=hide;
             applyVmdSegmentVisibility();
             this.textContent=hide?'Show all':'Hide all';
             updateSurfacePanelState(list);
+            rebuildSurfacePanel();
         });
     }
+    var soloOff=document.getElementById('egg-solo-off');
+    if(soloOff)soloOff.addEventListener('click',function(ev){
+        ev.stopPropagation();
+        surfaceSoloSeg=-1;
+        applyVmdSegmentVisibility();
+        rebuildSurfacePanel();
+    });
     var close=document.getElementById('egg-close');
     // The x folds the list into its chip; the chip (or the toolbar's button)
     // unfolds it again.
@@ -4251,6 +4591,54 @@ function rebuildSurfacePanel(){
     });
     syncPanelChips();
     layoutPanels();
+}
+// A group folded is a list state, not a drawing one: the patches of a folded
+// level stay exactly as shown or hidden as they were.
+var surfaceGroupFolded={};
+/** Light the atoms of one patch, additively over the user's own selection. */
+function highlightSurfaceSeg(idx){
+    var segs=(VMD&&VMD.activeSegments)||[];
+    var seg=(idx>=0&&idx<segs.length)?segs[idx]:null;
+    var set={};
+    if(seg&&seg.indices){
+        for(var i=0;i<seg.indices.length;i++)set[seg.indices[i]]=true;
+    }
+    var sel={};
+    for(var j=0;j<selectedAtoms.length;j++)sel[selectedAtoms[j]]=true;
+    atomMeshes.forEach(function(mesh,k){
+        var on=sel[k]===true||set[k]===true;
+        setAtomHighlight(mesh,on?1:(mesh.userData.diffHi?2:0));
+    });
+    needsRender=true;
+}
+/** Select exactly the atoms one patch was built from. */
+function selectSurfaceSeg(idx){
+    var segs=(VMD&&VMD.activeSegments)||[];
+    var seg=(idx>=0&&idx<segs.length)?segs[idx]:null;
+    if(!seg||!seg.indices)return;
+    if(diffMode){
+        modeInfoEl.textContent='Surface selection is not available in diff mode';
+        return;
+    }
+    selectedAtoms=seg.indices.slice();
+    originalCoords=null;
+    highlightSelected();
+    var n=selectedAtoms.length;
+    selInfoEl.textContent='Patch: '+n+' atom'+(n===1?'':'s')+' selected';
+    modeInfoEl.textContent='Selected the '+n+' atom'+(n===1?'':'s')+' the patch was built from';
+}
+/** Isolate one patch (double-click or right-click on its row). */
+function soloSurfaceSeg(idx){
+    surfaceSoloSeg=(surfaceSoloSeg===idx)?-1:idx;
+    // Isolating a patch also un-hides it: a Solo that showed nothing would be
+    // a click that did nothing.
+    if(surfaceSoloSeg===idx)delete vmdHiddenSegments[idx];
+    applyVmdSegmentVisibility();
+    rebuildSurfacePanel();
+    var segs=(VMD&&VMD.activeSegments)||[];
+    var seg=segs[idx];
+    var label=seg?(seg.egg?seg.egg.name:(seg.label||('patch '+(idx+1)))):('patch '+(idx+1));
+    modeInfoEl.textContent=surfaceSoloSeg>=0?('Solo: showing only '+label):'Solo off: every patch is back';
 }
 function openSurfacePanel(){
     panelMinState.egg=false;
@@ -4608,11 +4996,28 @@ function applyVmdRepVisibility(){
             else delete MD.atoms[a].vmdRadius;
             if(src.vmdCpk===true)MD.atoms[a].vmdCpk=true;
             else delete MD.atoms[a].vmdCpk;
+            // The script's material opacity follows the rep the same way its
+            // size does: un-hiding a Glass rep brings its 0.30 back.
+            if(typeof src.vmdOpacity==='number')MD.atoms[a].vmdOpacity=src.vmdOpacity;
+            else delete MD.atoms[a].vmdOpacity;
             MD.atoms[a].color=src.color;
         }else{
             MD.atoms[a].vmdScale=0;
             MD.atoms[a].vmdRadius=0;
             delete MD.atoms[a].vmdCpk;
+            delete MD.atoms[a].vmdOpacity;
+        }
+    }
+    // The bonds' own opacities come from the same payload table.
+    var payloadBonds=m.bonds||[];
+    if(MD.bonds){
+        for(var bi=0;bi<MD.bonds.length;bi++){
+            var srcBond=payloadBonds[bi];
+            if(!srcBond)continue;
+            if(typeof srcBond.vmdOpacity==='number')MD.bonds[bi].vmdOpacity=srcBond.vmdOpacity;
+            else delete MD.bonds[bi].vmdOpacity;
+            if(typeof srcBond.vmdR==='number')MD.bonds[bi].vmdR=srcBond.vmdR;
+            else delete MD.bonds[bi].vmdR;
         }
     }
     // A surface patch follows the rep that asks for it: the segment payload
@@ -4742,6 +5147,9 @@ function rebuildScene(keepCenter){
     // no real structure reaches. Only the cache is emptied: the meshes on
     // screen hold their own references, so nothing about the picture changes.
     if(Object.keys(matPool).length>8192)matPool={};
+    // The shells belong to the atoms this build is about to make: the list is
+    // cleared here, exactly as atomMeshes is, and refilled by the loop below.
+    shellHandles.length=0;
     // A charge map is read against the atoms that were just put here: the cache
     // is refreshed before the spheres are built, so the colours drawn and the
     // values a label prints always describe the same structure (a frame switch,
@@ -4774,11 +5182,39 @@ function rebuildScene(keepCenter){
         mesh.position.set(a.x-CX,a.y-CY,a.z-CZ);
         mesh.userData={element:a.element,index:i,baseColor:col,occ:occ,ghost:gh,
                        radius:drawn?(aniso?aniso.r:r):0,drawn:drawn,hlState:0,
-                       anisoM:aniso?aniso.m:null};
+                       anisoM:aniso?aniso.m:null,
+                       // A script's material opacity, when the winning
+                       // representation states one. Undefined for everything
+                       // else, so the appearance key of an ordinary atom is
+                       // exactly the string it always was.
+                       opacity:(typeof a.vmdOpacity==='number'&&a.vmdOpacity<0.999)?a.vmdOpacity:null};
         mesh.visible=drawn;
         atomMeshes.push(mesh);
+        // The translucent shell a material stack asks for, when one does. It is
+        // a handle of its own: it is drawn around the atom's ball, never
+        // highlighted, and skipped entirely by a structure with no shell.
+        if(drawn&&!gh&&a.vmdShell){
+            var sh=a.vmdShell;
+            // A shell states either a physical radius or a relative scale. The
+            // relative one is a multiple of the viewer's own ball, which is what
+            // the resolver ranked against, so it is scaled from that and not
+            // from the ball's current (possibly CPK-slider) size.
+            var sr=(typeof sh.radius==='number')?sh.radius:((typeof sh.scale==='number')?getR(a.element)*sh.scale:0);
+            // A shell at or below the ball it wraps would be invisible; the
+            // resolver already refuses that pair, and this is the last door.
+            if(sr>r+0.0005){
+                var shh=atomHandle();
+                shh.position.set(a.x-CX,a.y-CY,a.z-CZ);
+                shh.userData={element:a.element,index:i,baseColor:sh.color||col,occ:1,ghost:false,
+                              radius:sr,drawn:true,hlState:0,anisoM:null,opacity:sh.opacity,
+                              shell:true};
+                shh.visible=true;
+                shellHandles.push(shh);
+            }
+        }
     });
     sphereLayerBuild(mainSphereLayer,atomMeshes,moleculeGroup,segs,false);
+    buildShellLayer(segs);
     rebuildBondPieces();
     buildPolyhedra();
     if(CRY||TRAJ_CELL)buildCellWireframe();
@@ -4839,6 +5275,7 @@ function updateScenePositions(keepCenter){
     if(!keepCenter)recomputeRotationCentre();
     atomMeshes.forEach(function(m,i){var a=MD.atoms[i];if(a)m.position.set(a.x-CX,a.y-CY,a.z-CZ)});
     sphereLayerSyncPositions(mainSphereLayer);
+    if(shellHandles.length>0)sphereLayerSyncPositions(shellSphereLayer);
     rebuildBondPieces();
     buildPolyhedra();
     if(CRY||TRAJ_CELL)buildCellWireframe();
@@ -4860,6 +5297,7 @@ function updateAtomMeshPositions(){
     // sphere positions + selection highlights only (no bond mesh rebuild).
     atomMeshes.forEach(function(m,i){var a=MD.atoms[i];if(a)m.position.set(a.x-CX,a.y-CY,a.z-CZ)});
     sphereLayerSyncPositions(mainSphereLayer);
+    if(shellHandles.length>0)sphereLayerSyncPositions(shellSphereLayer);
     // The hulls follow their atoms for the frame; their shapes are recomputed
     // by the commit that closes the drag (updateRotationCenter sees the flag).
     polySyncPositions();
@@ -4878,6 +5316,7 @@ function shiftAllMeshesForCenter(dx,dy,dz){
         atomMeshes[i].position.x-=dx;atomMeshes[i].position.y-=dy;atomMeshes[i].position.z-=dz;
     }
     sphereLayerSyncPositions(mainSphereLayer);
+    if(shellHandles.length>0)sphereLayerSyncPositions(shellSphereLayer);
     // A bond piece's transform is computed from the atoms *minus the centre*,
     // so re-placing them all against the new centre is the same shift — and it
     // is one pass over the instances, with no geometry involved.
@@ -5006,19 +5445,30 @@ function rebuildBondPieces(){
     // The aromatic dash sides belong to the structure and are planned before
     // any piece is declared; every other piece is described by its bond alone.
     planAromaticDashes();
-    bondPool.pieces.length=0;
+    // Every pool, not only the ordinary one: a bond that was Glass and is now
+    // Opaque must not leave its piece behind in the glass pool.
+    var pools=bondPools();
+    for(var pi=0;pi<pools.length;pi++)pools[pi].pieces.length=0;
     for(var bi=0;bi<MD.bonds.length;bi++){currentBondIdx=bi;createBond(MD.bonds[bi])}
     reindexBondPieces();
     placeBondPieces();
 }
-// bond index -> the piece slots that draw it, so a drag can re-place exactly
-// the bonds that moved without walking the whole list.
+// bond index -> the [pool, slot] pairs that draw it, so a drag can re-place
+// exactly the bonds that moved without walking the whole list. A bond is drawn
+// from one pool unless a material change split its halves, so the list is
+// normally one entry long; it is a list because the two halves of a bond can
+// legitimately be declared into different pools (a script that states a
+// per-half material) and a drag must not lose either.
 function reindexBondPieces(){
     bondPieceIdx=[];
-    for(var i=0;i<bondPool.pieces.length;i++){
-        var bi=bondPool.pieces[i].bondIdx;
-        if(!bondPieceIdx[bi])bondPieceIdx[bi]=[];
-        bondPieceIdx[bi].push(i);
+    var pools=bondPools();
+    for(var pi=0;pi<pools.length;pi++){
+        var pool=pools[pi];
+        for(var i=0;i<pool.pieces.length;i++){
+            var bi=pool.pieces[i].bondIdx;
+            if(!bondPieceIdx[bi])bondPieceIdx[bi]=[];
+            bondPieceIdx[bi].push({pool:pool,slot:i});
+        }
     }
 }
 // Place every piece and upload the instance buffers once. This is the whole
@@ -5026,10 +5476,15 @@ function reindexBondPieces(){
 // and also one frame of a normal-mode playback — the arithmetic the two used to
 // keep apart is now the same routine.
 function placeBondPieces(){
-    if(bondPool.pieces.length===0){poolClear(bondPool);needsRender=true;return}
-    poolEnsure(bondPool,bondPool.pieces.length);
-    for(var i=0;i<bondPool.pieces.length;i++)placePiece(bondPool,i);
-    poolUpload(bondPool);
+    var pools=bondPools(),any=false;
+    for(var pi=0;pi<pools.length;pi++){
+        var pool=pools[pi];
+        if(pool.pieces.length===0){poolClear(pool);continue}
+        poolEnsure(pool,pool.pieces.length);
+        for(var i=0;i<pool.pieces.length;i++)placePiece(pool,i);
+        poolUpload(pool);
+        any=true;
+    }
     needsRender=true;
 }
 
@@ -5042,14 +5497,20 @@ function placeBondPieces(){
 function rebuildBondsTouching(selSet){
     var sel={};
     for(var i=0;i<selSet.length;i++)sel[selSet[i]]=true;
+    var touched={};
     for(var bi=0;bi<MD.bonds.length;bi++){
         var b=MD.bonds[bi];
         if(!sel[b.atom1]&&!sel[b.atom2])continue;
         var slots=bondPieceIdx[bi];
         if(!slots)continue;
-        for(var k=0;k<slots.length;k++)placePiece(bondPool,slots[k]);
+        for(var k=0;k<slots.length;k++){
+            placePiece(slots[k].pool,slots[k].slot);
+            touched[slots[k].pool.opacity.toFixed(2)]=slots[k].pool;
+        }
     }
-    poolUpload(bondPool);
+    for(var key in touched){
+        if(Object.prototype.hasOwnProperty.call(touched,key))poolUpload(touched[key]);
+    }
     needsRender=true;
 }
 
@@ -5065,30 +5526,42 @@ function rebuildBondsTouching(selSet){
 function rebuildMovedBondMeshes(oldBonds,selSet){
     var sel={};
     for(var i=0;i<selSet.length;i++)sel[selSet[i]]=true;
-    var keep=[];
-    for(i=0;i<bondPool.pieces.length;i++){
-        var p=bondPool.pieces[i];
-        var ob=oldBonds[p.bondIdx];
-        if(ob&&(sel[ob.atom1]||sel[ob.atom2]))continue;
-        keep.push(p);
-    }
-    if(oldBonds!==MD.bonds){
-        var key2idx={};
-        for(var bi=0;bi<MD.bonds.length;bi++){var b2=MD.bonds[bi];key2idx[Math.min(b2.atom1,b2.atom2)+'-'+Math.max(b2.atom1,b2.atom2)]=bi}
-        for(i=0;i<keep.length;i++){
-            var ob2=oldBonds[keep[i].bondIdx];
-            if(!ob2)continue;
-            keep[i].bondIdx=key2idx[Math.min(ob2.atom1,ob2.atom2)+'-'+Math.max(ob2.atom1,ob2.atom2)];
+    // The pieces are kept per pool, because a piece must stay in the pool whose
+    // material draws it: moving the survivors back into one list would put a
+    // Glass bond into the Opaque pool.
+    var pools=bondPools();
+    var keepByPool={};
+    for(var pi=0;pi<pools.length;pi++){
+        var pool=pools[pi];
+        var keep=[];
+        for(i=0;i<pool.pieces.length;i++){
+            var p=pool.pieces[i];
+            var ob=oldBonds[p.bondIdx];
+            if(ob&&(sel[ob.atom1]||sel[ob.atom2]))continue;
+            keep.push(p);
         }
+        if(oldBonds!==MD.bonds){
+            var key2idx={};
+            for(var bi=0;bi<MD.bonds.length;bi++){var b2=MD.bonds[bi];key2idx[Math.min(b2.atom1,b2.atom2)+'-'+Math.max(b2.atom1,b2.atom2)]=bi}
+            for(i=0;i<keep.length;i++){
+                var ob2=oldBonds[keep[i].bondIdx];
+                if(!ob2)continue;
+                keep[i].bondIdx=key2idx[Math.min(ob2.atom1,ob2.atom2)+'-'+Math.max(ob2.atom1,ob2.atom2)];
+            }
+        }
+        keepByPool[pi]=keep;
     }
     // The moved region was re-derived, so the aromatic systems it touches have
     // to be re-planned before the region's pieces are built (a piece reads its
     // side and plane from the plan when it is placed). The kept pieces need no
     // touching: they read the same, now current, plan.
     planAromaticDashes();
-    bondPool.pieces.length=0;
-    for(i=0;i<keep.length;i++)bondPool.pieces.push(keep[i]);
-    for(bi=0;bi<MD.bonds.length;bi++){
+    for(pi=0;pi<pools.length;pi++){
+        pools[pi].pieces.length=0;
+        var kept=keepByPool[pi]||[];
+        for(i=0;i<kept.length;i++)pools[pi].pieces.push(kept[i]);
+    }
+    for(var bi=0;bi<MD.bonds.length;bi++){
         var b=MD.bonds[bi];
         if(!sel[b.atom1]&&!sel[b.atom2])continue;
         currentBondIdx=bi;createBond(b);
@@ -5240,25 +5713,29 @@ function placePiece(pool,slot){
 }
 
 // One drawn cylinder of one bond. Nothing is placed here: a piece records
-// *what* to draw (radius, colour, which half, the aromatic dash window, the
-// multiple-bond offset) and placePiece() reads its transform off the atoms
-// every time, so an edit or an animation can never leave a piece behind.
-function addBondPiece(r,col,isDashed,dashT0,dashT1,perpSign,perpMag,half){
-    bondPool.pieces.push({bondIdx:currentBondIdx,r:r,col:col,isDashed:!!isDashed,
-        dashT0:dashT0||0,dashT1:dashT1||0,perpSign:perpSign||0,perpMag:perpMag||0,half:half||0});
+// *what* to draw (radius, colour, opacity, which half, the aromatic dash
+// window, the multiple-bond offset) and placePiece() reads its transform off
+// the atoms every time, so an edit or an animation can never leave a piece
+// behind. The piece lands in the pool its opacity names, and `piecePool` records
+// which, so a drag can re-place exactly the pieces that moved.
+function addBondPiece(r,col,isDashed,dashT0,dashT1,perpSign,perpMag,half,opacity){
+    var pool=bondPoolFor(opacity);
+    pool.pieces.push({bondIdx:currentBondIdx,r:r,col:col,isDashed:!!isDashed,
+        dashT0:dashT0||0,dashT1:dashT1||0,perpSign:perpSign||0,perpMag:perpMag||0,half:half||0,
+        opacity:pool.opacity});
 }
 // The dashed line of an aromatic bond: six short cylinders along the bond,
 // shifted onto one side by the same kind of offset a double bond uses. Which
 // side, and in which plane, comes from the plan below — read when the piece is
 // placed, so a plan that is recomputed (a fragment rotation turns every ring
 // plane with it) reaches every piece without touching one.
-function addDashPieces(r,col,off){
+function addDashPieces(r,col,off,opacity){
     var dashes=6,seg=1/dashes,gap=seg*0.35,dashLen=seg-gap;
     for(var k=0;k<dashes;k++){
         var t0=k*seg+gap*0.5;
         var t1=t0+dashLen;
         if(t1>1)t1=1;
-        addBondPiece(r,col,true,t0,t1,1,off,0);
+        addBondPiece(r,col,true,t0,t1,1,off,0,opacity);
     }
 }
 
@@ -5640,6 +6117,10 @@ function createBond(b){
     // covers both endpoints); 0 means the script does not draw it at all.
     var br=bondPieceRadius(b);
     if(br<=0.0005)return;
+    // The same representation also states the bond's material: a Glass bond is
+    // drawn at 0.30 opacity, and the pool keys its material on it so a
+    // translucent stick is a material of its own.
+    var bop=(typeof b.vmdOpacity==='number'&&b.vmdOpacity<0.999)?b.vmdOpacity:0;
     var ord=b.order||1;
     // Multiple-bond line offsets keep their proportions to the bond radius.
     var offK=br/BOND_R;
@@ -5648,32 +6129,32 @@ function createBond(b){
     // 关闭 (或原子没有该数据) 时返回元素颜色, 未开启配色的文件行为不变。
     var c1=new THREE.Color(atomDrawColor(a1)),c2=new THREE.Color(atomDrawColor(a2));
     if(ord<1.25){
-        addBondPiece(br,c1,false,0,0,0,0,0);addBondPiece(br,c2,false,0,0,0,0,1);
+        addBondPiece(br,c1,false,0,0,0,0,0,bop);addBondPiece(br,c2,false,0,0,0,0,1,bop);
     }else if(ord<1.75){
         var off=0.10*offK;
-        addBondPiece(br,c1,false,0,0,0,0,0);addBondPiece(br,c2,false,0,0,0,0,1);
-        addDashPieces(br*0.7,c1,off);
+        addBondPiece(br,c1,false,0,0,0,0,0,bop);addBondPiece(br,c2,false,0,0,0,0,1,bop);
+        addDashPieces(br*0.7,c1,off,bop);
     }else if(ord<2.5){
         var off2=0.12*offK;
-        addBondPiece(br*0.6,c1,false,0,0,1,off2,0);addBondPiece(br*0.6,c2,false,0,0,1,off2,1);
-        addBondPiece(br*0.6,c1,false,0,0,-1,off2,0);addBondPiece(br*0.6,c2,false,0,0,-1,off2,1);
+        addBondPiece(br*0.6,c1,false,0,0,1,off2,0,bop);addBondPiece(br*0.6,c2,false,0,0,1,off2,1,bop);
+        addBondPiece(br*0.6,c1,false,0,0,-1,off2,0,bop);addBondPiece(br*0.6,c2,false,0,0,-1,off2,1,bop);
     }else if(ord<3.5){
         var off3=0.15*offK;
-        addBondPiece(br*0.45,c1,false,0,0,0,0,0);addBondPiece(br*0.45,c2,false,0,0,0,0,1);
-        addBondPiece(br*0.45,c1,false,0,0,1,off3,0);addBondPiece(br*0.45,c2,false,0,0,1,off3,1);
-        addBondPiece(br*0.45,c1,false,0,0,-1,off3,0);addBondPiece(br*0.45,c2,false,0,0,-1,off3,1);
+        addBondPiece(br*0.45,c1,false,0,0,0,0,0,bop);addBondPiece(br*0.45,c2,false,0,0,0,0,1,bop);
+        addBondPiece(br*0.45,c1,false,0,0,1,off3,0,bop);addBondPiece(br*0.45,c2,false,0,0,1,off3,1,bop);
+        addBondPiece(br*0.45,c1,false,0,0,-1,off3,0,bop);addBondPiece(br*0.45,c2,false,0,0,-1,off3,1,bop);
     }else if(ord<4.5){
         // `$` (OpenSMILES quadruple bond): four parallel lines. Two sit close
         // to the axis and two at three times that offset, so the bond reads as
         // four orders rather than as a thick single one.
         var off4=0.09*offK,r4=br*0.34;
-        addBondPiece(r4,c1,false,0,0,0,0,0);addBondPiece(r4,c2,false,0,0,0,0,1);
-        addBondPiece(r4,c1,false,0,0,1,off4,0);addBondPiece(r4,c2,false,0,0,1,off4,1);
-        addBondPiece(r4,c1,false,0,0,-1,off4,0);addBondPiece(r4,c2,false,0,0,-1,off4,1);
-        addBondPiece(r4,c1,false,0,0,1,off4*3,0);addBondPiece(r4,c2,false,0,0,1,off4*3,1);
-        addBondPiece(r4,c1,false,0,0,-1,off4*3,0);addBondPiece(r4,c2,false,0,0,-1,off4*3,1);
+        addBondPiece(r4,c1,false,0,0,0,0,0,bop);addBondPiece(r4,c2,false,0,0,0,0,1,bop);
+        addBondPiece(r4,c1,false,0,0,1,off4,0,bop);addBondPiece(r4,c2,false,0,0,1,off4,1,bop);
+        addBondPiece(r4,c1,false,0,0,-1,off4,0,bop);addBondPiece(r4,c2,false,0,0,-1,off4,1,bop);
+        addBondPiece(r4,c1,false,0,0,1,off4*3,0,bop);addBondPiece(r4,c2,false,0,0,1,off4*3,1,bop);
+        addBondPiece(r4,c1,false,0,0,-1,off4*3,0,bop);addBondPiece(r4,c2,false,0,0,-1,off4*3,1,bop);
     }else{
-        addBondPiece(br,c1,false,0,0,0,0,0);addBondPiece(br,c2,false,0,0,0,0,1);
+        addBondPiece(br,c1,false,0,0,0,0,0,bop);addBondPiece(br,c2,false,0,0,0,0,1,bop);
     }
 }
 
@@ -10514,12 +10995,14 @@ function diffRecolorLeft(){
         var a=MD.atoms[i];
         if(a)sphereLayerSetColor(mainSphereLayer,m,atomDrawColor(a));
     });
-    bondPool.pieces.forEach(function(p){
+    var recolor=function(p){
         var b=MD.bonds[p.bondIdx];
         if(!b)return;
         var a=MD.atoms[p.half===1?b.atom2:b.atom1];
         if(a)p.col.set(atomDrawColor(a));
-    });
+    };
+    var pools=bondPools();
+    for(var pi=0;pi<pools.length;pi++)pools[pi].pieces.forEach(recolor);
     placeBondPieces();
 }
 function setDiffDispColoring(on){
@@ -11548,7 +12031,20 @@ var isAutoPlaying=false;
 // still, not a film frame: every step is a whole scene rebuild, and it has to
 // stay on screen long enough to be read as one structure — but short enough
 // that a run of a few hundred steps is watchable rather than a slideshow.
+//
+// 250 ms is the base (1×). A long trajectory is often read as a motion rather
+// than as a sequence of stills, and a short one as a set of steps to be looked
+// at; the toolbar's speed picker scales the hold to 0.5×, 1×, 2× or 5×, so the
+// one number the page uses is the base and the multiplier is what the control
+// sets.
 var FRAME_PLAY_MS=250;
+var FRAME_PLAY_SPEEDS={0.5:500,1:250,2:125,5:50};
+var framePlaySpeed=1;
+/** The hold, in milliseconds, the current speed multiplier asks for. */
+function framePlayInterval(){
+    var ms=FRAME_PLAY_SPEEDS[framePlaySpeed];
+    return typeof ms==='number'?ms:FRAME_PLAY_MS;
+}
 var frameNavEl=document.getElementById('frame-nav');
 var frameSepEl=document.getElementById('frame-sep');
 syncFrameNav();
@@ -11559,12 +12055,28 @@ syncFrameNav();
 if(VMD){
     setVmdNavEnabled(VMD.molecules.length>1&&!CRY);
     updateMolLabel();
+    // The script's own camera settings open the scene: `display projection
+    // Orthographic` and `display depthcueing 1` are starting values the View
+    // card can change afterwards, not a mode the page is locked into.
+    if(VMD.projection==='orthographic'||VMD.projection==='perspective'){
+        projectionMode=VMD.projection;
+        if(projectionMode==='orthographic')applyProjection();
+    }
+    if(typeof VMD.depthCue==='boolean')depthCueOn=VMD.depthCue;
+    if(typeof VMD.depthCueStart==='number'&&isFinite(VMD.depthCueStart))depthCueStart=VMD.depthCueStart;
+    if(typeof VMD.depthCueEnd==='number'&&isFinite(VMD.depthCueEnd))depthCueEnd=VMD.depthCueEnd;
+    if(depthCueOn)syncDepthCue();
+    syncViewCameraControls();
     var vmdWarn=vmdWarningList((VMD.warnings||[]).concat((VMD.molecules[vmdMolIdx]&&VMD.molecules[vmdMolIdx].warnings)||[]));
     if(vmdWarn.length>0){
         modeInfoEl.textContent='TCL: '+vmdWarn[0]+(vmdWarn.length>1?' (+'+(vmdWarn.length-1)+' more)':'');
     }
 }
 updateBetaButton();
+// The two camera rows start where the page's own defaults are (perspective, no
+// depth cue) for a document that states nothing, so the controls always describe
+// the picture rather than an empty state.
+syncViewCameraControls();
 // A visualization that ships as a bare PDB rather than a script: paint its
 // per-atom scalar straight away, so opening the file shows the picture it was
 // written for. The toolbar button stays active and turns it back off.
@@ -11819,17 +12331,138 @@ function setVmdNavEnabled(on){
     var nav=document.getElementById('mol-nav');
     if(sep)sep.classList.toggle('hidden',!on);
     if(nav)nav.classList.toggle('show',!!on);
+    // A single molecule has nothing to list: the label stops being a control and
+    // the dropdown stays shut, so a plain `1/1` is not offered as a menu.
+    var label=molLabelEl();
+    if(label){
+        if(on){
+            label.setAttribute('role','button');
+            label.setAttribute('tabindex','0');
+            label.setAttribute('aria-haspopup','true');
+            label.title='Click for the list of molecules in this script';
+        }else{
+            label.removeAttribute('role');
+            label.removeAttribute('tabindex');
+            label.removeAttribute('aria-haspopup');
+            label.setAttribute('aria-expanded','false');
+            label.title='';
+            closeMolList();
+        }
+    }
 }
 function updateMolLabel(){
     var el=document.getElementById('mol-label');
     if(!el)return;
     var m=VMD.molecules[vmdMolIdx];
     el.textContent=(vmdMolIdx+1)+'/'+VMD.molecules.length+' '+(m?(m.label||''):'');
+    // The full name is what the truncated cell hides, so it is the tooltip and
+    // the first thing the dropdown says.
+    el.title=(m&&(m.label||m.sourceFile))?(vmdMolIdx+1)+'/'+VMD.molecules.length+' '+(m.label||m.sourceFile)+
+        ' — click for the list':'Click for the list of molecules in this script';
+    // An open list describes the molecule on screen: a switch made by any other
+    // route (the arrows, a keyboard shortcut) marks the new row.
+    if(molListOpen())rebuildMolList();
 }
+// ===== The molecule list =====
+// The selector used to be two arrows and a truncated name: `◀ 2/4 force_error_… ▶`
+// says neither which molecules exist nor how they differ, and the name that
+// would tell them apart is exactly the part the 180 px cell cuts off. Clicking
+// the label opens a dropdown with one row per molecule, and each row states what
+// can be known about it without opening it: the file name in full, the atom
+// count, the frame count, the representation count and the first warning the
+// script or the structure carries. A click on a row switches to that molecule.
+var molListEl=document.getElementById('mol-list');
+function molLabelEl(){return document.getElementById('mol-label')}
+/** The one-line description of a molecule the dropdown shows under its name. */
+function molMetaText(m){
+    if(!m)return '';
+    var parts=[];
+    var atoms=(m.atoms&&m.atoms.length)||0;
+    parts.push(atoms+' atom'+(atoms===1?'':'s'));
+    var frames=(m.frames&&m.frames.length)||0;
+    if(frames>0)parts.push(frames+' frame'+(frames===1?'':'s'));
+    var reps=(m.reps&&m.reps.length)||0;
+    if(reps>0)parts.push(reps+' rep'+(reps===1?'':'s'));
+    return parts.join(' · ');
+}
+/** The first warning a molecule carries, from the script or its own file. */
+function molFirstWarning(m,index){
+    var list=(m&&m.warnings)||[];
+    if(list.length===0)return '';
+    var w=list[0];
+    var text=(w&&typeof w==='object')?String(w.text||''):String(w||'');
+    return text;
+}
+/** Build the dropdown's rows from the molecules the script created. */
+function rebuildMolList(){
+    if(!molListEl||!VMD)return;
+    var html='';
+    for(var i=0;i<VMD.molecules.length;i++){
+        var m=VMD.molecules[i];
+        var name=(m&&(m.label||m.sourceFile))||('Molecule '+(i+1));
+        var meta=molMetaText(m);
+        var warn=molFirstWarning(m,i);
+        html+='<div class="ml-row'+(i===vmdMolIdx?' ml-active':'')+'" role="menuitemradio" '+
+              'aria-checked="'+(i===vmdMolIdx?'true':'false')+'" data-mol="'+i+'" tabindex="-1">'+
+              '<span class="ml-name">'+(i+1)+'. '+escapeHtml(name)+'</span>'+
+              (meta?'<span class="ml-meta">'+escapeHtml(meta)+'</span>':'')+
+              (warn?'<span class="ml-warn" title="'+escapeHtml(warn)+'">⚠ '+escapeHtml(warn)+'</span>':'')+
+              '</div>';
+    }
+    molListEl.innerHTML=html;
+    var rows=molListEl.querySelectorAll('.ml-row');
+    for(var r=0;r<rows.length;r++){
+        rows[r].addEventListener('click',function(ev){
+            ev.stopPropagation();
+            var idx=parseInt(this.getAttribute('data-mol'),10);
+            closeMolList();
+            if(!isNaN(idx)&&idx!==vmdMolIdx)switchMolecule(idx);
+        });
+    }
+}
+function molListOpen(){
+    return !!(molListEl&&molListEl.classList.contains('show'));
+}
+function openMolList(){
+    if(!molListEl||!VMD||VMD.molecules.length<2)return;
+    rebuildMolList();
+    molListEl.classList.add('show');
+    var label=molLabelEl();
+    if(label)label.setAttribute('aria-expanded','true');
+}
+function closeMolList(){
+    if(!molListEl)return;
+    molListEl.classList.remove('show');
+    var label=molLabelEl();
+    if(label)label.setAttribute('aria-expanded','false');
+}
+function toggleMolList(){
+    if(molListOpen())closeMolList();
+    else openMolList();
+}
+(function(){
+    var label=molLabelEl();
+    if(!label)return;
+    label.addEventListener('click',function(ev){ev.stopPropagation();toggleMolList()});
+    // The label is a focusable control (role="button"): Enter and Space do what
+    // a click does, which is what a keyboard user expects from a dropdown.
+    label.addEventListener('keydown',function(ev){
+        if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();toggleMolList()}
+        else if(ev.key==='Escape'&&molListOpen()){ev.preventDefault();closeMolList()}
+    });
+    // A click anywhere else closes it, exactly as a native menu does. The
+    // canvas' own mousedown handler is not reached here because the listener is
+    // on the document and only the list and the label stop propagation.
+    document.addEventListener('click',function(){if(molListOpen())closeMolList()});
+})();
 function switchMolecule(idx){
     if(!VMD||idx<0||idx>=VMD.molecules.length||idx===vmdMolIdx)return;
     if(diffMode){modeInfoEl.textContent='Molecule switching is not available in diff mode';return}
     if(CRY){modeInfoEl.textContent='Molecule switching is not available for crystal structures';return}
+    // The dropdown's rows describe the molecule that was on screen; the list is
+    // rebuilt when it opens, and the open one is closed here so a switch made
+    // from it leaves nothing floating over the toolbar.
+    closeMolList();
     // The history belongs to the molecule on screen; it is parked under that
     // molecule's key and taken up again when the user comes back to it.
     var undoFromKey=undoFrameKey();
@@ -11992,9 +12625,46 @@ document.getElementById('auto-play').addEventListener('click',function(){
             // playback stops here and the button returns to Play.
             if(next>=totalFrames){stopFrameAutoPlay();return}
             switchFrame(next);
-        },FRAME_PLAY_MS);
+        },framePlayInterval());
     }
 });
+// ===== Playback speed =====
+// The fixed 250 ms hold is the 1× speed; the picker scales it. A change made
+// while a trajectory is playing restarts the interval at the new rate, so the
+// next frame arrives at the speed the user just chose instead of after the old
+// hold — the visible half of "the control does something".
+var playSpeedEl=document.getElementById('play-speed');
+function syncPlaySpeed(){
+    if(!playSpeedEl)return;
+    playSpeedEl.value=String(FRAME_PLAY_SPEEDS[framePlaySpeed]||FRAME_PLAY_MS);
+}
+function setFramePlaySpeed(speed){
+    if(!FRAME_PLAY_SPEEDS[speed])return;
+    if(speed===framePlaySpeed){syncPlaySpeed();return}
+    framePlaySpeed=speed;
+    syncPlaySpeed();
+    if(isAutoPlaying){
+        if(autoPlayTimer){clearInterval(autoPlayTimer);autoPlayTimer=null}
+        autoPlayTimer=setInterval(function(){
+            var next=currentFrame+1;
+            if(next>=totalFrames){stopFrameAutoPlay();return}
+            switchFrame(next);
+        },framePlayInterval());
+    }
+    modeInfoEl.textContent='Playback speed '+speed+'× ('+framePlayInterval()+' ms per frame)';
+}
+if(playSpeedEl){
+    syncPlaySpeed();
+    playSpeedEl.addEventListener('change',function(){
+        // The value is the hold in milliseconds; the multiplier is its name.
+        var ms=parseInt(this.value,10);
+        var speed=1;
+        for(var k in FRAME_PLAY_SPEEDS){
+            if(Object.prototype.hasOwnProperty.call(FRAME_PLAY_SPEEDS,k)&&FRAME_PLAY_SPEEDS[k]===ms)speed=parseFloat(k);
+        }
+        setFramePlaySpeed(speed);
+    });
+}
 
 // ===== Opt Convergence & Frequency Vibration Panels =====
 var optPanelEl=document.getElementById('opt-panel');
@@ -13079,6 +13749,15 @@ function updateVibrationPositions(){
         atomMeshes[i].position.set(MD.atoms[i].x-CX,MD.atoms[i].y-CY,MD.atoms[i].z-CZ);
     }
     sphereLayerSyncPositions(mainSphereLayer);
+    if(shellHandles.length>0){
+        // A shell follows its atom, and its position is the atom's: the layer
+        // holds handles of its own, so they are moved from the same table.
+        for(var k=0;k<shellHandles.length;k++){
+            var sh=shellHandles[k],sa=MD.atoms[sh.userData.index];
+            if(sa)sh.position.set(sa.x-CX,sa.y-CY,sa.z-CZ);
+        }
+        sphereLayerSyncPositions(shellSphereLayer);
+    }
     updateVibBondMeshes();
 }
 function startVibration(modeIdx){
@@ -15232,25 +15911,25 @@ function getMoleculeScreenBox(){
             // One viewport now: both groups project through the same camera,
             // and their footprints are unioned so the panels keep clear of
             // the fitted pair as a whole.
-            camera.aspect=w/h;camera.updateProjectionMatrix();
+            setViewAspect(w/h);
             camera.position.set(0,0,camDist);camera.updateMatrixWorld(true);
             projectGroup(moleculeGroup,atomMeshes,w,0);
             projectGroup(diffMolGroup,diffAtomMeshes,w,0);
         }else if(diffMode&&diffPivot&&diffAtomMeshes.length>0){
             var halfW=Math.floor(w/2);
-            camera.aspect=halfW/h;camera.updateProjectionMatrix();
+            setViewAspect(halfW/h);
             camera.position.set(0,0,camDist);camera.updateMatrixWorld(true);
             projectGroup(moleculeGroup,atomMeshes,halfW,0);
-            camera.aspect=(w-halfW)/h;camera.updateProjectionMatrix();
+            setViewAspect((w-halfW)/h);
             camera.position.set(0,0,diffCamDist);camera.updateMatrixWorld(true);
             projectGroup(diffMolGroup,diffAtomMeshes,(w-halfW),halfW);
         }else{
-            camera.aspect=w/h;camera.updateProjectionMatrix();
+            setViewAspect(w/h);
             camera.position.set(0,0,camDist);camera.updateMatrixWorld(true);
             projectGroup(moleculeGroup,atomMeshes,w,0);
         }
     }finally{
-        camera.aspect=sa;camera.updateProjectionMatrix();
+        setViewAspect(sa);
         camera.position.copy(sp);camera.updateMatrixWorld(true);
     }
     if(minX===Infinity)return null;
@@ -23213,6 +23892,49 @@ if(styleSelectEl){
     styleSelectEl.addEventListener('change',function(){setDisplayStyle(this.value)});
 }
 
+// ===== Projection and depth cue (the View card's two camera rows) =====
+// The state lives here, not in the View card: a script states it, the card
+// changes it, and both are just a starting value the user may overrule. Neither
+// is written back to the document.
+var projSelectEl=document.getElementById('proj-select');
+var fogChkEl=document.getElementById('fog-chk');
+/** Put the card's two controls in step with the state they set. */
+function syncViewCameraControls(){
+    if(projSelectEl&&projSelectEl.value!==projectionMode)projSelectEl.value=projectionMode;
+    if(fogChkEl)fogChkEl.checked=!!depthCueOn;
+}
+/** Switch the camera's projection, keeping the structure's size on screen. */
+function setProjection(mode){
+    var next=(mode==='orthographic')?'orthographic':'perspective';
+    if(next===projectionMode){syncViewCameraControls();return}
+    projectionMode=next;
+    applyProjection();
+    // The camera is a new object: the pose the frame draws with is written from
+    // the view state on every frame (see renderFrame), so the picture keeps the
+    // orientation and distance it had.
+    syncViewCameraControls();
+    modeInfoEl.textContent=(projectionMode==='orthographic'?'Orthographic':'Perspective')+
+        ' projection'+(depthCueOn?' · depth cue on':'');
+    needsRender=true;
+}
+/** Turn the depth cue on or off. */
+function setDepthCue(on){
+    on=!!on;
+    if(on===depthCueOn){syncViewCameraControls();return}
+    depthCueOn=on;
+    syncDepthCue();
+    syncViewCameraControls();
+    modeInfoEl.textContent=(projectionMode==='orthographic'?'Orthographic':'Perspective')+
+        ' projection'+(depthCueOn?' · depth cue on':' · depth cue off');
+    needsRender=true;
+}
+if(projSelectEl){
+    projSelectEl.addEventListener('change',function(){setProjection(this.value)});
+}
+if(fogChkEl){
+    fogChkEl.addEventListener('change',function(){setDepthCue(this.checked)});
+}
+
 // ===== The CPK sphere scale =====
 // CPK's ball is the viewer's normal sphere at the script's scale (CPK 1.0 is
 // the size ball-and-stick draws); the host marks every atom whose winning rep
@@ -23279,9 +24001,35 @@ function applyCpkFactor(){
         ud.radius=r>0.0005?r:0;
         ud.drawn=r>0.0005;
         h.visible=ud.drawn;
+        // A shell drawn around this CPK ball follows it: a relative shell is a
+        // multiple of the viewer's own ball (the size the resolver ranked
+        // against), so it does not move with the CPK slider; a physical one is
+        // its own radius and does not move either. Either way the shell is
+        // re-synced so a structure whose ball grew cannot swallow it.
+        for(var k=0;k<shellHandles.length;k++){
+            var sh=shellHandles[k];
+            if(sh.userData.index!==i)continue;
+            var shell=a.vmdShell;
+            if(!shell)continue;
+            var shellR=(typeof shell.radius==='number')?shell.radius:((typeof shell.scale==='number')?getR(a.element)*shell.scale:0);
+            if(shellR>0.0005&&shellR>r){
+                sh.userData.radius=shellR;
+                sh.visible=true;
+            }else{
+                // The ball has grown past the shell: the shell is inside it and
+                // is not drawn, exactly as the resolver would have decided.
+                sh.userData.radius=0;
+                sh.visible=false;
+            }
+            changed=true;
+        }
         changed=true;
     }
-    if(changed){sphereLayerSyncPositions(mainSphereLayer);needsRender=true}
+    if(changed){
+        sphereLayerSyncPositions(mainSphereLayer);
+        if(shellHandles.length>0)sphereLayerSyncPositions(shellSphereLayer);
+        needsRender=true;
+    }
     return changed;
 }
 function setCpkFactor(f){
@@ -23642,13 +24390,27 @@ var PICK_SLOP_PX=6;
 var _pickInv=new THREE.Matrix4();
 var _pickO=new THREE.Vector3();
 var _pickDir=new THREE.Vector3();
+// How much of the view one screen pixel covers, as a fraction of the view's
+// height at depth 1. A perspective camera's canvas height spans
+// 2*tan(fov/2) at depth 1; an orthographic one spans its frustum's full height,
+// which is the same number for the same framing (see applyProjection), so the
+// pick cone reads the same fraction of a pixel either way.
+function viewFractionPerPixel(){
+    var h=canvas.clientHeight||0;
+    if(!(h>1))return 0;
+    if(camera.isOrthographicCamera){
+        var height=(camera.top-camera.bottom)/Math.max(1e-6,camera.zoom||1);
+        return height/h;
+    }
+    return (2*Math.tan((camera.fov||60)*Math.PI/360))/h;
+}
 function stickPick(atoms,meshes,cx,cy,cz,group,meshPos){
     if(displayStyle!=='stick'||!group||!atoms||atoms.length===0)return -1;
     var h=canvas.clientHeight||0;
     if(!(h>1))return -1;
-    // Radius of the cone per unit of depth: the canvas height spans
-    // 2*tan(fov/2) at depth 1, so PICK_SLOP_PX pixels are this fraction of it.
-    var perDepth=(2*Math.tan((camera.fov||60)*Math.PI/360)*PICK_SLOP_PX)/h;
+    // Radius of the cone per unit of depth: one pixel's worth of the view,
+    // PICK_SLOP_PX of them, in either projection.
+    var perDepth=viewFractionPerPixel()*PICK_SLOP_PX;
     // The ray is taken into the group's own frame, where the atoms are, so the
     // test is the plain distance from a point to a line. The group's transform is
     // a rotation and a translation, which preserve both lengths and the parameter
@@ -23726,7 +24488,7 @@ function getClickedAtom(e){
             var ow=rect.width,oh=rect.height;
             mouse.x=((e.clientX-rect.left)/ow)*2-1;
             mouse.y=-((e.clientY-rect.top)/oh)*2+1;
-            camera.aspect=ow/oh;camera.updateProjectionMatrix();
+            setViewAspect(ow/oh);
             camera.position.set(0,0,camDist);camera.updateMatrixWorld();
             raycaster.setFromCamera(mouse,camera);
             var ol=pickAtomSphere(MD.atoms,atomMeshes,CX,CY,CZ,moleculeGroup);
@@ -24141,7 +24903,7 @@ canvas.addEventListener('mouseup',function(e){
             // One viewport: both groups project through the same camera, and
             // the right half is tested at the morphed positions it is drawn at.
             var ow=rect.width,oh=rect.height;
-            camera.aspect=ow/oh;camera.updateProjectionMatrix();
+            setViewAspect(ow/oh);
             camera.position.set(0,0,camDist);camera.updateMatrixWorld(true);
             moleculeGroup.updateWorldMatrix(true,false);
             atomMeshes.forEach(function(m,i){
@@ -24161,7 +24923,7 @@ canvas.addEventListener('mouseup',function(e){
             });
             diffActiveSide='left';
         }else if(diffMode){
-            camera.aspect=dhalfW/dh;camera.updateProjectionMatrix();
+            setViewAspect(dhalfW/dh);
             camera.position.set(0,0,camDist);camera.updateMatrixWorld(true);
             moleculeGroup.updateWorldMatrix(true,false);
             atomMeshes.forEach(function(m,i){
@@ -24174,7 +24936,7 @@ canvas.addEventListener('mouseup',function(e){
             });
             if(diffAtomMeshes&&diffAtomMeshes.length>0){
                 diffActiveSide='right';
-                camera.aspect=(dw-dhalfW)/dh;camera.updateProjectionMatrix();
+                setViewAspect((dw-dhalfW)/dh);
                 camera.position.set(0,0,diffCamDist);camera.updateMatrixWorld(true);
                 diffMolGroup.updateWorldMatrix(true,false);
                 diffAtomMeshes.forEach(function(m,i){
@@ -24300,6 +25062,58 @@ canvas.addEventListener('touchend',function(e){
     if(e.touches.length===0&&isRot&&!touchClick)spinLaunch();
     isRot=false;if(e.touches.length<2)touchSD=0;
 });
+
+// ===== Frame and molecule navigation (the stepper's keyboard) =====
+// The toolbar's ◀ / ▶ are small targets, and a trajectory is read with the keys:
+// `,` and `.` step one frame, `[` and `]` step one molecule, Home and End jump to
+// the first and last frame of the one on screen. They are declared here, above
+// the keyboard door, because the handler calls them at press time.
+//
+// A step is refused rather than clamped silently: at the first frame `,` does
+// nothing and says so, so a user who has lost track of where the trajectory is
+// finds out from the status line instead of from a picture that did not move.
+function stepFrame(delta){
+    if(totalFrames<=1){
+        modeInfoEl.textContent='This structure has one frame: there is nothing to step through';
+        return false;
+    }
+    var next=currentFrame+delta;
+    if(next<0){modeInfoEl.textContent='Frame 1 of '+totalFrames+' - already the first';return false}
+    if(next>=totalFrames){modeInfoEl.textContent='Frame '+totalFrames+' of '+totalFrames+' - already the last';return false}
+    switchFrame(next);
+    modeInfoEl.textContent='Frame '+(next+1)+' of '+totalFrames;
+    return true;
+}
+function jumpFrame(where){
+    if(totalFrames<=1){
+        modeInfoEl.textContent='This structure has one frame';
+        return false;
+    }
+    var next=where==='last'?totalFrames-1:0;
+    if(next===currentFrame){
+        modeInfoEl.textContent='Frame '+(next+1)+' of '+totalFrames+' - already there';
+        return false;
+    }
+    switchFrame(next);
+    modeInfoEl.textContent='Frame '+(next+1)+' of '+totalFrames;
+    return true;
+}
+function stepMolecule(delta){
+    if(!VMD||VMD.molecules.length<2){
+        modeInfoEl.textContent='This document holds one molecule: there is nothing to switch to';
+        return false;
+    }
+    if(diffMode){modeInfoEl.textContent='Molecule switching is not available in diff mode';return false}
+    if(CRY){modeInfoEl.textContent='Molecule switching is not available for crystal structures';return false}
+    var next=vmdMolIdx+delta;
+    if(next<0){modeInfoEl.textContent='Molecule 1 of '+VMD.molecules.length+' - already the first';return false}
+    if(next>=VMD.molecules.length){
+        modeInfoEl.textContent='Molecule '+VMD.molecules.length+' of '+VMD.molecules.length+' - already the last';
+        return false;
+    }
+    switchMolecule(next);
+    return true;
+}
 
 // ===== Keyboard shortcuts =====
 // The page keeps one keyboard door. Esc, Ctrl/Cmd+Z, Ctrl/Cmd+S and the
@@ -24462,6 +25276,47 @@ document.addEventListener('keydown',function(e){
         if(!keyState.ArrowLeft&&!keyState.ArrowRight&&!keyState.ArrowUp&&!keyState.ArrowDown)stopSpin();
         keyState[e.key]=true;e.preventDefault();
     }
+    // ===== Frame and molecule navigation =====
+    // The stepper's arrows are small targets a hand reaches for the mouse to
+    // find; a trajectory is read with the keys. `,` and `.` step one frame
+    // (the pair a media player uses), `[` and `]` step one molecule, and
+    // Home/End jump to the first and last frame of the one on screen.
+    //
+    // They are plain keys, so they are refused while a modifier is held (an
+    // editor's Ctrl+[ and Ctrl+] are indentation and must reach it) and while a
+    // text field has focus, which the guard above already handled.
+    if(!mod&&!e.altKey&&!e.shiftKey){
+        if(e.key===','||e.code==='Comma'){
+            e.preventDefault();
+            stepFrame(-1);
+            return;
+        }
+        if(e.key==='.'||e.code==='Period'){
+            e.preventDefault();
+            stepFrame(1);
+            return;
+        }
+        if(e.key==='['||e.code==='BracketLeft'){
+            e.preventDefault();
+            stepMolecule(-1);
+            return;
+        }
+        if(e.key===']'||e.code==='BracketRight'){
+            e.preventDefault();
+            stepMolecule(1);
+            return;
+        }
+        if(e.key==='Home'){
+            e.preventDefault();
+            jumpFrame('first');
+            return;
+        }
+        if(e.key==='End'){
+            e.preventDefault();
+            jumpFrame('last');
+            return;
+        }
+    }
     if(e.key==='Delete'){
         e.preventDefault();
         if(selectedAtoms.length>0){showBatchDeleteModal()}
@@ -24501,7 +25356,7 @@ window.addEventListener('blur',function(){
     needsRender=true;
 });
 
-window.addEventListener('resize',function(){var rw=container.clientWidth||window.innerWidth;var rh=container.clientHeight||(window.innerHeight-60);if(rw<1)rw=window.innerWidth;if(rh<1)rh=window.innerHeight-60;camera.aspect=rw/rh;camera.updateProjectionMatrix();renderer.setSize(rw,rh);needsRender=true;layoutPanels();xrdRedraw()});
+window.addEventListener('resize',function(){var rw=container.clientWidth||window.innerWidth;var rh=container.clientHeight||(window.innerHeight-60);if(rw<1)rw=window.innerWidth;if(rh<1)rh=window.innerHeight-60;setViewAspect(rw/rh);renderer.setSize(rw,rh);needsRender=true;layoutPanels();xrdRedraw()});
 
 // Hand the context back when the page is really going away. Editors keep their
 // webviews (and their contexts) alive while hidden, and the window has a hard
@@ -24809,6 +25664,12 @@ function exportSnapshotPNG(scale,bg){
  * be a second thing to keep in step with this one.
  */
 function renderFrame(w,h){
+    // The depth cue's density is a fraction of the view distance, so it is
+    // re-derived from the distance this frame is drawn at: zooming keeps the
+    // fade the same fraction of what is on screen instead of turning it into a
+    // black wall (or nothing at all) as the camera moves. One property write,
+    // and only while the cue is on.
+    if(depthCueOn&&scene.fog)syncDepthCue();
     if(diffMode){
         if(diffViewMode==='overlay'&&diffMolGroup){
             // One viewport, one camera, both groups visible: the fitted pair is

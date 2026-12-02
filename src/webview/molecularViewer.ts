@@ -504,7 +504,15 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             // one selectable molecule in the viewer, and the first one that
             // loads is also the document's structure so Save As, Diff and the
             // editing tools keep working on a real coordinate file.
-            const tclResult = parseTcl(textContent);
+            //
+            // Its `source` chain is expanded first, so a script that keeps its
+            // colours, materials or reps in a second file is read whole. The
+            // expansion is the same include mechanism the LAMMPS, CP2K and
+            // ABINIT readers use (relative paths, a depth cap of 8, a cycle
+            // guard, a warning per file that does not resolve), so an include
+            // that fails is reported on the structure instead of dropping the
+            // colours in silence.
+            const tclResult = parseTcl(parseText);
             // The script is a few kilobytes; the structures it names are the
             // work. One large source (or several that add up) gets the same
             // notification an opened structure does, while a small scene still
@@ -863,6 +871,14 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
         const payload: VmdPayload = {
             molecules: [],
             colorScaleMethod: scene.colorScaleMethod || 'RGB',
+            // The camera and depth settings the script states. They are a
+            // starting value only — the View card's controls change them and the
+            // script is never re-read — so a script that opens orthographic with
+            // depth cueing on opens that way here, and a user can still switch.
+            projection: scene.projection,
+            depthCue: scene.depthCue,
+            depthCueStart: scene.depthCueStart,
+            depthCueEnd: scene.depthCueEnd,
             // Statements in the script itself (a trajectory appended with
             // `mol addfile`, a molecule hidden with `mol off`, an unresolved Tcl
             // variable in a path …) travel with the scene so the panel can name
@@ -1825,7 +1841,11 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                                 warnings: loaded.data.warnings
                             };
                         } else if (diffExt === 'tcl') {
-                            const tclResult = parseTcl(diffText);
+                            // The comparison side reads the script's `source`
+                            // chain too (diffParseText is the expanded text), so
+                            // both halves of a comparison see the same colours a
+                            // script keeps in a second file.
+                            const tclResult = parseTcl(diffParseText);
                             // The script is tiny; the structures it names decide
                             // whether loading them is worth a notification.
                             let tclBytes = 0;

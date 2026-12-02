@@ -99,6 +99,8 @@ interface PdbAtomRecord {
     chain: string;
     resSeq: string;
     iCode: string;
+    /** Segment identifier, columns 73-76; empty in a file that states none. */
+    segName: string;
     element: string;
     x: number;
     y: number;
@@ -418,6 +420,7 @@ export function parsePdb(content: string): MolecularData {
                 chain: line.substring(21, 22).trim(),
                 resSeq: line.substring(22, 26).trim(),
                 iCode: line.substring(26, 27).trim(),
+                segName: line.length > 72 ? line.substring(72, 76).trim() : '',
                 element,
                 x, y, z
             };
@@ -535,6 +538,22 @@ export function parsePdb(content: string): MolecularData {
             x: rec.x, y: rec.y, z: rec.z,
             index: atomIndex
         };
+        // The residue fields the selection language needs, carried from the
+        // record that was read rather than re-sliced later: `name`, `resname`,
+        // `resid`, `chain` and `segname` are the five VMD keywords a protein
+        // script actually writes, and each was being read into `rec` and then
+        // thrown away here. The atom name is the PDB field with its alignment
+        // trimmed (` CA ` → `CA`); a blank one (some HETATM writers) stays
+        // undefined so `name CA` cannot match an unnamed atom.
+        const atomName = rec.name.trim();
+        if (atomName !== '') atom.atomName = atomName;
+        if (rec.resName !== '') atom.resName = rec.resName;
+        const resSeq = parseInt(rec.resSeq, 10);
+        // A blank or hybrid-36 sequence number is not a residue number: leaving
+        // it undefined keeps `resid 0` from matching every unnumbered atom.
+        if (isFinite(resSeq)) atom.resSeq = resSeq;
+        if (rec.chain !== '') atom.chain = rec.chain;
+        if (rec.segName !== '') atom.segName = rec.segName;
         // PDB has no ghost atom, so a dummy is written with the element
         // column `X` (the standard "unknown/dummy" symbol) — the same
         // spelling the viewer uses for a bare dummy point.
