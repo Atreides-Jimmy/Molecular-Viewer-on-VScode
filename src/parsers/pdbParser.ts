@@ -1,20 +1,29 @@
 import { Atom, Bond, MolecularData } from '../types';
 import { cellToLatticeVectors } from '../tools/crystalGeometry';
+import { atomicNumberOf } from '../tools/periodicTable';
 import { lookupSpaceGroupOps } from '../tools/spaceGroupTable';
 import { buildPeriodicStructure, CellParameters, isUsableLattice, Site } from './periodicUtils';
 
-const ATOMIC_NUMBER_MAP: { [key: string]: number } = {
-    H: 1, D: 1, HE: 2, LI: 3, BE: 4, B: 5, C: 6, N: 7, O: 8, F: 9, NE: 10,
-    NA: 11, MG: 12, AL: 13, SI: 14, P: 15, S: 16, CL: 17, AR: 18, K: 19, CA: 20,
-    SC: 21, TI: 22, V: 23, CR: 24, MN: 25, FE: 26, CO: 27, NI: 28, CU: 29, ZN: 30,
-    GA: 31, GE: 32, AS: 33, SE: 34, BR: 35, KR: 36, RB: 37, SR: 38, Y: 39, ZR: 40,
-    NB: 41, MO: 42, TC: 43, RU: 44, RH: 45, PD: 46, AG: 47, CD: 48, IN: 49, SN: 50,
-    SB: 51, TE: 52, I: 53, XE: 54, CS: 55, BA: 56, LA: 57, CE: 58, PR: 59, ND: 60,
-    PM: 61, SM: 62, EU: 63, GD: 64, TB: 65, DY: 66, HO: 67, ER: 68, TM: 69, YB: 70,
-    LU: 71, HF: 72, TA: 73, W: 74, RE: 75, OS: 76, IR: 77, PT: 78, AU: 79, HG: 80,
-    TL: 81, PB: 82, BI: 83, PO: 84, AT: 85, RN: 86, FR: 87, RA: 88, AC: 89, TH: 90,
-    PA: 91, U: 92, NP: 93, PU: 94, AM: 95, CM: 96, BK: 97, CF: 98
-};
+/**
+ * Whether a token is an element spelling this reader recognizes outright.
+ *
+ * The atom-name column keeps the set the reader has always used: hydrogen
+ * through californium (Z 98), plus deuterium. Widening it would make the
+ * symbols past Cf take precedence over protein atom names in a file that
+ * left-justifies the column — `OG` is an oxygen, `NH` a nitrogen, `SG` a
+ * sulfur, `HS`/`DS` a hydrogen and `CN` a carbon — and a well-aligned file is
+ * already handled by the alignment test below (a one-letter element is
+ * right-justified, a two-letter one starts in column 13). An element column
+ * that really names a transuranium symbol still comes back as that symbol
+ * through the case-folding fallback, so nothing is lost there.
+ */
+const PDB_NAME_MAX_Z = 98;
+
+function isPdbElementName(symbol: string): boolean {
+    if (symbol === 'D') return true;
+    const z = atomicNumberOf(symbol);
+    return z !== undefined && z <= PDB_NAME_MAX_Z;
+}
 
 /**
  * The element of an atom, from the PDB element column when it is present and
@@ -30,7 +39,7 @@ function pdbElement(atomNameField: string, altElement?: string): string {
     if (altElement && altElement.trim() !== '') {
         const e = altElement.trim();
         const upper = e.toUpperCase();
-        if (ATOMIC_NUMBER_MAP[upper] !== undefined) {
+        if (isPdbElementName(upper)) {
             return upper.charAt(0) + upper.charAt(1).toLowerCase();
         }
         return e.charAt(0).toUpperCase() + e.slice(1).toLowerCase();
@@ -46,7 +55,7 @@ function pdbElement(atomNameField: string, altElement?: string): string {
     const two = letters.slice(0, 2);
     let twoSymbol = '';
     const upper2 = two.toUpperCase();
-    if (two.length === 2 && ATOMIC_NUMBER_MAP[upper2] !== undefined) {
+    if (two.length === 2 && isPdbElementName(upper2)) {
         twoSymbol = two.charAt(0).toUpperCase() + two.charAt(1).toLowerCase();
     }
     // Only a name that starts in the element column can name a two-letter
@@ -55,7 +64,7 @@ function pdbElement(atomNameField: string, altElement?: string): string {
         return twoSymbol;
     }
     const first = letters.charAt(0).toUpperCase();
-    if (ATOMIC_NUMBER_MAP[first] !== undefined) {
+    if (isPdbElementName(first)) {
         return first;
     }
     if (twoSymbol) return twoSymbol;
