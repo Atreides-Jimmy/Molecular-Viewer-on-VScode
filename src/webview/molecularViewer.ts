@@ -35,7 +35,8 @@ import { askImportChoice, postImportCopies } from './importHelpers';
 import { renderViewerPage } from './page';
 import {
     VmdCommandContext, VmdCommandResult, VmdRepsApplied, VmdRepPayload, VmdMoleculeDelete,
-    parseCommand, applyRepChange, resolveRepDraw, defaultRepOf
+    CommandAtom, parseCommand, applyRepChange, resolveRepDraw, defaultRepOf, repAtomCoverage,
+    pendingRepFromLine
 } from '../parsers/vmdCommand';
 
 /**
@@ -271,21 +272,30 @@ function repPayloadToRep(rep: {
 }
 
 /** A rep record as the page's own payload shape. */
-function repToPayload(rep: VmdRep): VmdRepPayload {
+function repToPayload(rep: VmdRep, atoms?: CommandAtom[]): VmdRepPayload {
     const item: VmdRepPayload = {
         style: rep.style,
         styleArgs: rep.styleArgs ? rep.styleArgs.slice() : [],
         colorMode: rep.colorMode,
         material: rep.material,
         selection: rep.selection,
-        // The page recomputes the count from `indices`; a rep that selects
-        // everything carries neither, exactly as the load payload states it.
-        atoms: 0
+        // The card prints "<n> atoms" per rep. The payload the script reader
+        // builds sets it from the resolved selection; a rep the port changed has
+        // to state it too, or every row the port touches reports "0 atoms".
+        atoms: atoms ? atoms.length : 0
     };
     if (typeof rep.colorArg === 'number') item.colorArg = rep.colorArg;
     if (typeof rep.scaleMin === 'number') item.scaleMin = rep.scaleMin;
     if (typeof rep.scaleMax === 'number') item.scaleMax = rep.scaleMax;
     if (rep.hidden === true) item.hidden = true;
+    // The atom count and the per-rep indices come from the same resolver the
+    // script reader uses, so a rep the port added selects exactly what the same
+    // line in the script would, and the card's row can highlight it.
+    if (atoms) {
+        const cover = repAtomCoverage(rep.selection, atoms);
+        item.atoms = cover.atoms;
+        if (cover.indices) item.indices = cover.indices;
+    }
     return item;
 }
 
@@ -300,65 +310,36 @@ function copyRepRecord(rep: VmdRep): VmdRep {
  * Those four commands change what the *next* `mol addrep` will be, not what is
  * on screen, so their result carries no effect. The state still has to be
  * remembered between two lines — a person types them one at a time — and it is
- * remembered per document, so two panels do not share it. The interpreter
- * answers with the state it would add, which is what is stored here; the line is
- * re-read through the same parser so the two can never disagree.
+ * remembered per document, so two panels do not share it.
+ *
+ * This is a re-read of the same line the interpreter just answered, through the
+ * same tokenizer and the same colour-mode/material tables: a second, hand-rolled
+ * split (`text.split(/\s+/)`) disagreed with the interpreter on every quoted or
+ * braced argument, so `mol selection {element C}` stored `element C}` and a
+ * quoted material kept its quotes. The types come from the parser, so the pending
+ * state and the answer can never describe two different reps.
  */
 function pendingRepOf(text: string, ctx: VmdCommandContext): VmdRep | undefined {
-    const tokens = text.trim().split(/\s+/);
-    const verb = (tokens[0] || '').toLowerCase();
-    const sub = (tokens[1] || '').toLowerCase();
-    if (verb !== 'mol') return undefined;
-    if (sub !== 'representation' && sub !== 'color' && sub !== 'selection' && sub !== 'material') {
-        return undefined;
-    }
+    const parsed = pendingRepFromLine(text);
+    if (!parsed) return undefined;
+    // The command only sets the *fields it names*; the rest come from the state
+    // the previous lines left, which is what makes the four commands composable.
     const base = ctx.defaults ? copyRepRecord(ctx.defaults) : {
         style: 'Lines', styleArgs: [] as number[], colorMode: 'Name',
         selection: 'all', material: 'Opaque'
     } as VmdRep;
-    if (sub === 'representation') {
-        if (!tokens[2]) return undefined;
-        base.style = tokens[2];
-        base.styleArgs = [];
-        for (let i = 3; i < tokens.length; i++) {
-            const v = Number(tokens[i]);
-            if (isFinite(v)) base.styleArgs.push(v);
-        }
-        return base;
+    if (parsed.style !== undefined) {
+        base.style = parsed.style;
+        base.styleArgs = parsed.styleArgs || [];
     }
-    if (sub === 'color') {
-        if (!tokens[2]) return undefined;
-        const lower = tokens[2].toLowerCase();
-        const known: { [name: string]: string } = {
-            name: 'Name', element: 'Element', beta: 'Beta', occupancy: 'Occupancy',
-            resname: 'ResName', resid: 'ResID', chain: 'Chain', segname: 'SegName',
-            segment: 'SegName', structure: 'Structure', mass: 'Mass', charge: 'Charge'
-        };
-        if (lower === 'colorid' || lower === 'index') {
-            const id = Number(tokens[3]);
-            if (!isFinite(id)) return undefined;
-            base.colorMode = 'ColorID';
-            base.colorArg = Math.round(id);
-            return base;
-        }
-        const mode = known[lower];
-        if (!mode) return undefined;
-        base.colorMode = mode;
-        delete base.colorArg;
-        return base;
+    if (parsed.colorMode !== undefined) {
+        base.colorMode = parsed.colorMode;
+        if (parsed.colorArg !== undefined) base.colorArg = parsed.colorArg;
+        else delete base.colorArg;
     }
-    if (sub === 'selection') {
-        const expression = tokens.slice(2).join(' ').replace(/^\{|\}$/g, '').trim();
-        if (expression === '') return undefined;
-        base.selection = expression;
-        return base;
-    }
-    if (sub === 'material') {
-        if (!tokens[2]) return undefined;
-        base.material = tokens[2].charAt(0).toUpperCase() + tokens[2].slice(1).toLowerCase();
-        return base;
-    }
-    return undefined;
+    if (parsed.selection !== undefined) base.selection = parsed.selection;
+    if (parsed.material !== undefined) base.material = parsed.material;
+    return base;
 }
 
 export class MolecularViewerProvider implements vscode.CustomEditorProvider<MolecularDocument> {
@@ -371,6 +352,23 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
      * dropped when the document is, exactly like the panel that owns it.
      */
     private readonly commandDefaults = new Map<MolecularDocument, VmdRep>();
+    /**
+     * The representation list each molecule of a document's command port has
+     * *now*, as the commands have changed it.
+     *
+     * The payload's `reps` is what the script stated; the port can add, delete
+     * and modify reps, and the reference renderer's own commands are cumulative
+     * — `mol addrep` twice leaves two reps, `mol delrep 1` then `mol showrep 0`
+     * addresses the list *after* the deletion. Re-reading the payload on every
+     * line made each command start from the script's original list, so a second
+     * `addrep` replaced the first and a `delrep` was undone by the next command.
+     * The list the page is drawing is therefore kept here, per molecule, and it
+     * is the one every later command is resolved against.
+     *
+     * Keyed by the payload's own molecule index, which is stable: `mol delete`
+     * renumbers what the *page* shows, not the payload's entries.
+     */
+    private readonly commandReps = new Map<MolecularDocument, VmdRep[][]>();
     /**
      * The molecules a document's command port has deleted, as indices into the
      * *script's* own molecule list (as the host parsed it).
@@ -498,8 +496,24 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
     async revertCustomDocument(document: MolecularDocument, token: vscode.CancellationToken): Promise<void> {
         const fresh = await this.openDocument(document.uri, token);
         document.setContent(fresh);
+        this.forgetCommandState(document);
         const panel = this.panels.get(document);
         if (panel) await panel.reload();
+    }
+
+    /**
+     * Drop what the command port remembers about a document.
+     *
+     * The pending rep, the deleted molecules and the rep lists the port made all
+     * describe *the script that was read*. A revert, an external reload or the
+     * page's own Reload replaces that script, so keeping them would number the
+     * next command against a molecule list — and resolve it against a rep list —
+     * that the file no longer has.
+     */
+    private forgetCommandState(document: MolecularDocument): void {
+        this.commandDefaults.delete(document);
+        this.commandReps.delete(document);
+        this.deletedMolecules.delete(document);
     }
 
     /**
@@ -1027,6 +1041,12 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
         const payload: VmdPayload = {
             molecules: [],
             colorScaleMethod: scene.colorScaleMethod || 'RGB',
+            // The script's own palette edits (`color change rgb`). The atoms'
+            // resolved colours already carry them, but a port command re-resolves
+            // the rep list, so they have to travel: without them a single
+            // `mol modstyle` would repaint every ColorID rep in the built-in
+            // palette the file explicitly overrode.
+            colorOverrides: scene.colorOverrides ? Object.assign({}, scene.colorOverrides) : undefined,
             // The camera and depth settings the script states. They are a
             // starting value only — the View card's controls change them and the
             // script is never re-read — so a script that opens orthographic with
@@ -1750,6 +1770,10 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             // Whatever the editor was waiting for can no longer be answered.
             bridge.dispose();
             if (this.panels.get(document) === bridge) this.panels.delete(document);
+            // The port's per-document state describes a picture that is going
+            // away; a Map keyed by the document would otherwise hold it (and the
+            // document with it) for the life of the extension host.
+            if (!this.panels.has(document)) this.forgetCommandState(document);
             if (fileWatcher) {
                 fileWatcher.dispose();
                 fileWatcher = undefined;
@@ -1835,6 +1859,7 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                         try {
                             const fresh = await this.openDocument(document.uri, new vscode.CancellationTokenSource().token);
                             document.setContent(fresh);
+                            this.forgetCommandState(document);
                             await reloadPage();
                         } catch (e2: any) {
                             vscode.window.showErrorMessage('Reload failed: ' + (e2 && e2.message ? e2.message : e2));
@@ -2803,7 +2828,13 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                 ? document.data.steps.length
                 : (document.trajectoryFrames ? document.trajectoryFrames.length : 1));
         const frameIndex = clampIndex(view.frame, frameCount);
-        const reps = payload ? payload.reps.map(repPayloadToRep) : undefined;
+        // The rep list a representation command is resolved against: the list
+        // the page is drawing (what earlier port commands produced), falling
+        // back to the payload's own for a molecule no command has touched yet.
+        const repState = this.repStateOf(document);
+        const reps = payload
+            ? (repState[moleculeIndex] || payload.reps.map(repPayloadToRep))
+            : undefined;
         // The pending state's seed is the first molecule the page still shows —
         // not the script's first, which a `mol delete` may have removed.
         const visibleMolecules: VmdMolecule[] = [];
@@ -2850,13 +2881,26 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
         if (result.ok && result.effect.kind === 'reps' && reps) {
             const next = reps.map(function (r) { return copyRepRecord(r); });
             applyRepChange(next, result.effect.reps);
+            // The list the command produced is what the page now draws, so it is
+            // what the *next* command is resolved against (the reference
+            // renderer's commands are cumulative).
+            repState[moleculeIndex] = next;
             // The drawing is resolved against the molecule's *payload* atoms:
             // those carry the colours and sizes the script already produced, and
             // a rep the port adds must not re-derive the ones it did not touch.
-            const draw = resolveRepDraw(atoms, bonds, next, ctx.colorScaleMethod);
+            // The script's own colour state travels with it, so a
+            // `color change rgb` override is not silently undone by the first
+            // command that touches any rep.
+            const draw = resolveRepDraw(atoms, bonds, next, {
+                colorScaleMethod: ctx.colorScaleMethod,
+                colorOverrides: scene ? scene.colorOverrides : undefined
+            });
             const effect: VmdRepsApplied = {
                 kind: 'reps',
-                reps: next.map(repToPayload),
+                // `repToPayload` needs the atom count as well as the style: the
+                // Reps card prints it, and a rep with no `indices` is what the
+                // card's own "select this rep's atoms" reads as "all".
+                reps: next.map(function (r) { return repToPayload(r, atoms); }),
                 draw: draw,
                 molecule: visibleIndex
             };
@@ -2962,6 +3006,31 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             molecule: target,
             survivingIds: survivingIds
         };
+    }
+
+    /**
+     * The representation list of each molecule, as the port has *made* it.
+     *
+     * The payload states what the script wrote; a port command changes the list
+     * and the page draws the change. The reference renderer's own `mol`
+     * commands are cumulative (`mol addrep` twice leaves two reps, and a later
+     * `mol delrep 1` numbers the list the earlier command produced), so a line
+     * has to be resolved against the list the page is showing rather than
+     * against the script's original one. Rebuilding it from the payload per line
+     * silently dropped every earlier command's effect.
+     *
+     * The record is per document and per payload molecule index (which a
+     * `mol delete` does not renumber — it renumbers what the *page* shows). It
+     * is dropped when the document is re-read, because that list describes a
+     * script that no longer exists.
+     */
+    private repStateOf(document: MolecularDocument): VmdRep[][] {
+        let state = this.commandReps.get(document);
+        if (!state) {
+            state = [];
+            this.commandReps.set(document, state);
+        }
+        return state;
     }
 
     /**

@@ -203,6 +203,15 @@ export interface VmdPayload {
     molecules: VmdMoleculePayload[];
     colorScaleMethod: string;
     /**
+     * `color change rgb <id> <r> <g> <b>` overrides, keyed by palette id.
+     *
+     * The script's own palette edits: the resolved per-atom colours already have
+     * them applied, but a representation command re-resolves the rep list, and
+     * without these the re-resolved ColorID reps would fall back to the built-in
+     * palette. Held here so the port can hand them back to the same resolver.
+     */
+    colorOverrides?: { [id: number]: string };
+    /**
      * The camera and depth settings the script states, so the page opens on the
      * projection and the depth cue the script wrote instead of on this viewer's
      * own default. Both are only a starting value: the View card's controls

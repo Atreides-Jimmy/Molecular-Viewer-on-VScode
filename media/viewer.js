@@ -5084,12 +5084,18 @@ function applyVmdRepVisibility(){
             // size does: un-hiding a Glass rep brings its 0.30 back.
             if(typeof src.vmdOpacity==='number')MD.atoms[a].vmdOpacity=src.vmdOpacity;
             else delete MD.atoms[a].vmdOpacity;
+            // The translucent shell belongs to the same rep: without this a
+            // hidden Glass rep left its shell drawn around an atom whose ball it
+            // had already hidden, and un-hiding never brought the shell back.
+            if(src.vmdShell)MD.atoms[a].vmdShell=src.vmdShell;
+            else delete MD.atoms[a].vmdShell;
             MD.atoms[a].color=src.color;
         }else{
             MD.atoms[a].vmdScale=0;
             MD.atoms[a].vmdRadius=0;
             delete MD.atoms[a].vmdCpk;
             delete MD.atoms[a].vmdOpacity;
+            delete MD.atoms[a].vmdShell;
         }
     }
     // The bonds' own opacities come from the same payload table.
@@ -5180,7 +5186,14 @@ function wireRepButton(){
 /** Open the representation card, or fold it away when it is already open. */
 function toggleRepPanel(){
     var panel=document.getElementById('rep-panel');
-    if(panel&&panel.classList.contains('show')&&!panelMinState.rep){
+    // "Open" means open *and* holding its rows. A card that is showing but has
+    // never been built (the state a script opened in before this was fixed)
+    // used to fold itself away on the first click, so the icon looked like it
+    // opened a blank box and needed two clicks to do anything. A card with no
+    // rows is built here, which is what makes the first click the one that
+    // shows the recipe.
+    var showing=!!(panel&&panel.classList.contains('show')&&!panelMinState.rep&&panel.firstChild);
+    if(showing){
         panelMinState.rep=true;
         panel.classList.remove('show');
         syncPanelChips();
@@ -9614,27 +9627,41 @@ function commandScalarColorOf(a){
         var hasRange=typeof scalar.min==='number'&&typeof scalar.max==='number';
         if(mode==='Beta'){
             if(typeof applyBetaColoring!=='function')return;
+            // The command's own map replaces this one, and whether it succeeds
+            // decides what else changes: nothing is torn down before it has.
             commandScalarOn=false;
-            if(hasRange)betaRangeUsed={lo:scalar.min,hi:scalar.max};
-            applyBetaColoring(true);
+            // The stated range travels into the call. Assigning betaRangeUsed
+            // before it and then letting it re-derive the range (which is what
+            // the toolbar button wants) silently threw the two numbers away, so
+            // `color Beta range 10 40` was answered "over 10 to 40" and drawn at
+            // the data's own range.
+            var ok=applyBetaColoring(true,hasRange?{lo:scalar.min,hi:scalar.max}:null);
+            if(!ok){
+                writeLine('this structure states no beta column: there is nothing to colour','bad');
+                return;
+            }
             return;
         }
         if(mode==='Occupancy'){
+            var range=hasRange?{lo:scalar.min,hi:scalar.max}:occupancyRangeOf();
+            if(!range){
+                // Refused *before* anything is switched off: the previous
+                // colouring (the toolbar's Beta map included) keeps the picture.
+                commandScalarOn=false;
+                writeLine('this structure states no occupancy: there is nothing to colour','bad');
+                return;
+            }
+            // The two switches would both claim the sphere, and the last one to
+            // run would win silently: the toolbar's Beta colouring ends. Done
+            // only now that this command is known to have something to draw.
             if(typeof betaColorOn!=='undefined'&&betaColorOn){
-                // The two switches would both claim the sphere, and the last one
-                // to run would win silently: the toolbar's Beta colouring ends.
                 betaColorOn=false;
                 var bb=document.getElementById('beta-btn');
                 if(bb)bb.classList.remove('active');
             }
             commandScalarOn=true;
             commandScalarMode='Occupancy';
-            commandScalarRange=hasRange?{lo:scalar.min,hi:scalar.max}:occupancyRangeOf();
-            if(!commandScalarRange){
-                commandScalarOn=false;
-                writeLine('this structure states no occupancy: there is nothing to colour','bad');
-                return;
-            }
+            commandScalarRange=range;
             if(typeof rebuildScene==='function')rebuildScene(!!TRAJ_FRAMES);
             needsRender=true;
             return;
@@ -9684,13 +9711,26 @@ function commandScalarColorOf(a){
                 // them: the atom's script-derived drawing fields.
                 if(typeof draw.atomScales[i]==='number')src.vmdScale=draw.atomScales[i];
                 else delete src.vmdScale;
-                if(draw.atomColors[i])src.color=draw.atomColors[i];
+                // A null colour means "keep the element colour", and the payload
+                // stores that resolved colour in `color` to begin with — so the
+                // element colour has to be written *back*. Leaving the old value
+                // in place made `mol modcolor 0 top Name` (and every rep change
+                // away from ColorID) keep painting the previous rep's colour,
+                // which is a change the command reported but did not make.
+                src.color=draw.atomColors[i]||((MD.atomColors&&MD.atomColors[src.element])||'#FF1493');
                 if(typeof draw.atomRadii[i]==='number')src.vmdRadius=draw.atomRadii[i];
                 else delete src.vmdRadius;
                 if(draw.atomCpk[i])src.vmdCpk=true;
                 else delete src.vmdCpk;
                 if(typeof draw.atomOpacity[i]==='number')src.vmdOpacity=draw.atomOpacity[i];
                 else delete src.vmdOpacity;
+                // The translucent shell a material stack draws around the ball.
+                // It belongs to the rep list like the rest of the drawing: a
+                // `mol modmaterial … Glass` can add one and a `mol modstyle` that
+                // drops the inner rep removes it.
+                var sh=draw.atomShell?draw.atomShell[i]:null;
+                if(sh)src.vmdShell=sh;
+                else delete src.vmdShell;
             }
             if(m.bonds){
                 for(var b=0;b<m.bonds.length;b++){
@@ -9960,7 +10000,7 @@ function commandScalarColorOf(a){
         // host's own source; a page that could not evaluate it asks the host
         // instead, which resolves the same expression against the file.
         if(verb==='select'&&SELECT&&typeof SELECT.resolveSelection==='function'){
-            var expr=line.replace(/^\s*select\b/i,'').replace(/^\{|\}$/g,'').trim();
+            var expr=commandSelectionExpression(line.replace(/^\s*select\b/i,''));
             if(expr===''){
                 writeLine('select needs a selection expression','bad');
                 say('Command refused: select needs a selection expression');
@@ -9990,6 +10030,51 @@ function commandScalarColorOf(a){
             writeLine('the extension host did not answer: reopen the view and try again','bad');
         },15000);
         vscodeApi.postMessage({command:'vmdCommand',id:id,text:line,view:viewState()});
+    }
+
+    /**
+     * A `select` line turned into one selection expression.
+     *
+     * The braces are the grammar's grouping, not its quoting: the selection
+     * language has parentheses and precedence but no braces, so each `{…}`
+     * group has to become a parenthesised clause. Stripping only the outer pair
+     * (which is what this used to do) left the inner braces in the middle of the
+     * expression — `{element C} and {element O}` became `element C} and
+     * {element O` — and the grammar then refused a line that is perfectly valid
+     * in a script. Each group is converted here exactly as the host's port does
+     * it, so a `select` resolved on the page and one resolved by the host mean
+     * the same thing.
+     */
+    function commandSelectionExpression(text){
+        var src=String(text||'');
+        var out='';
+        var i=0;
+        while(i<src.length){
+            var ch=src[i];
+            if(ch==='{') {
+                var depth=0,end=-1;
+                for(var j=i;j<src.length;j++){
+                    var c=src[j];
+                    if(c==='\\'&&j+1<src.length){j++;continue}
+                    if(c==='{')depth++;
+                    else if(c==='}'){depth--;if(depth===0){end=j;break}}
+                }
+                if(end<0){out+='('+src.slice(i+1).trim()+')';break}
+                out+='('+src.slice(i+1,end).trim()+')';
+                i=end+1;
+                continue;
+            }
+            if(ch==='"'){
+                var close=src.indexOf('"',i+1);
+                if(close<0){out+=src.slice(i+1);break}
+                out+=src.slice(i+1,close);
+                i=close+1;
+                continue;
+            }
+            out+=ch;
+            i++;
+        }
+        return out.replace(/\s+/g,' ').trim();
     }
 
     /** The atoms a page-level selection resolves against, as the grammar reads them. */
@@ -12929,10 +13014,27 @@ function betaColorOf(a){
     var b=a.beta;
     return (typeof b==='number'&&isFinite(b))?scalarColor(b,betaRangeUsed.lo,betaRangeUsed.hi):null;
 }
-function applyBetaColoring(on){
+/**
+ * Turn the Beta colouring on or off, optionally at a stated range.
+ *
+ * `stated` is what a `color Beta range <lo> <hi>` command asked for. Without it
+ * the range is the data's own. It has to be a parameter rather than a local
+ * assignment around the call: `applyBetaColoring(true)` re-derives the range from
+ * the atoms every time (the button's own behaviour, so a frame switch recolours
+ * against the frame on screen), and setting `betaRangeUsed` before calling it
+ * was overwritten by exactly that re-derivation — a command that reported
+ * "Beta colouring over 10 to 40" drew the structure at its data range instead.
+ */
+function applyBetaColoring(on,stated){
     if(on){
-        var range=betaRange();
-        if(!range)return;
+        var range=(stated&&typeof stated.lo==='number'&&typeof stated.hi==='number'&&
+                   isFinite(stated.lo)&&isFinite(stated.hi)&&stated.hi>stated.lo)
+            ?{lo:stated.lo,hi:stated.hi}
+            :betaRange();
+        // Nothing to colour from: no beta column and no range stated. The button
+        // stays off, as it always has, and the caller is told the request could
+        // not be honoured (it answers its own message about it).
+        if(!range)return false;
         betaRangeUsed=range;
     }
     betaColorOn=on&&!!betaRangeUsed;
@@ -12944,6 +13046,7 @@ function applyBetaColoring(on){
     modeInfoEl.textContent=betaColorOn
         ?('Beta colouring: '+betaRangeUsed.lo.toFixed(3)+' – '+betaRangeUsed.hi.toFixed(3))
         :(MODE_INFO[currentMode]||currentMode);
+    return true;
 }
 (function(){
     var btn=document.getElementById('beta-btn');
@@ -17002,6 +17105,18 @@ if(NORMAL_MODES&&NORMAL_MODES.length>0){
 if(ROUTES&&ROUTES.length>0){
     routeReopenEl.classList.add('show');
 }
+// The representation card of a script is built here, before the first layout,
+// because it opens with the document: `syncPanelChips` shows a card whose
+// `panelMinState.rep` is clear, and `updateRepButton` marks its icon as the way
+// in. Showing a card whose rows had never been written drew a narrow empty box
+// on the first frame of every script, and the icon's first click folded that
+// empty box away — so the recipe only appeared after a click, an unclick and a
+// second click. Building it first means the card is filled the moment it is
+// shown, which is what its own header ("Representations, n/m shown") promises.
+if(VMD&&VMD.molecules[vmdMolIdx]&&VMD.molecules[vmdMolIdx].reps&&
+        VMD.molecules[vmdMolIdx].reps.length>0){
+    rebuildRepPanel();
+}
 layoutPanels();
 
 function formatAtomList(indices,atoms){
@@ -17142,7 +17257,11 @@ function syncPanelChips(){
     var surfaces=surfaceSegments().length;
     var ep=document.getElementById('egg-panel');
     if(ep){
-        if(!surfaces)ep.classList.remove('show');
+        // A list whose rows have not been written yet is not a list: showing
+        // the element before rebuildSurfacePanel() has filled it draws an empty
+        // strip. Its own build toggles `show` as its last step, so this only
+        // decides what happens in the window before that.
+        if(!surfaces||!ep.firstChild)ep.classList.remove('show');
         else ep.classList.toggle('show',!st.egg);
     }
     updateSurfaceButton();
@@ -17152,7 +17271,14 @@ function syncPanelChips(){
         VMD.molecules[vmdMolIdx].reps.length>0);
     var rp=document.getElementById('rep-panel');
     if(rp){
-        if(!repRows)rp.classList.remove('show');
+        // The rows are written by rebuildRepPanel(), and the card used to be
+        // given its `show` class without them: opening a script therefore drew
+        // an empty box, which read as "selected but blank", and the first click
+        // on the icon folded that empty box away (the second click was the one
+        // that ran the build). Both conditions now have to hold — the payload
+        // states reps AND the box holds them — so an unbuilt card stays hidden
+        // and the icon opens it in one click, whatever path left it empty.
+        if(!repRows||!rp.firstChild)rp.classList.remove('show');
         else rp.classList.toggle('show',!st.rep);
     }
     updateRepButton();

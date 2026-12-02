@@ -43,7 +43,6 @@ import {
     resolveSelection, resolveVmdScene, vmdColor, VDW_RADII, DEFAULT_VDW_RADIUS, VMD_COLOR_IDS
 } from './vmdVisualization';
 import { SelectionAtom } from './selectionExpression';
-
 /**
  * The atom fields a command reads.
  *
@@ -194,8 +193,9 @@ export const VMD_COMMANDS: { group: string; items: VmdCommandHelp[] }[] = [
                 examples: ['axes location off']
             },
             {
-                usage: 'display style <Lines|VDW|CPK|Licorice|Ball-and-Stick|Points>',
-                text: 'The viewer\'s whole-structure display style (the View card\'s picker).',
+                usage: 'display style <Lines|VDW|CPK|Licorice|Ball-and-Stick|Points|Polyhedra>',
+                text: 'The viewer\'s whole-structure display style (the View card\'s picker). Lines and ' +
+                    'Points have no equivalent here and are drawn as Stick, which the answer reports.',
                 examples: ['display style CPK']
             }
         ]
@@ -253,7 +253,8 @@ export const VMD_COMMANDS: { group: string; items: VmdCommandHelp[] }[] = [
             },
             {
                 usage: 'color <Beta|Occupancy> [range <lo> <hi>]',
-                text: 'Colour the whole structure from a per-atom scalar.',
+                text: 'Colour the whole structure from a per-atom scalar (the PDB temperature factor ' +
+                    'or occupancy column). `range` fixes the two ends of the ramp.',
                 examples: ['color Beta', 'color Beta range -10 40']
             },
             {
@@ -424,14 +425,20 @@ class CommandError extends Error {
  * The viewer's own display styles, by every name a person might type for them.
  *
  * `display style` is the port's spelling of the View card's picker, so it takes
- * the reference renderer's style names and maps them onto the three (four, in a
- * crystal) styles this viewer really draws. A name that maps to nothing is
- * refused rather than silently drawn as ball-and-stick.
+ * the reference renderer's style names and maps them onto the styles this
+ * viewer really draws. A name that maps to nothing is refused rather than
+ * silently drawn as ball-and-stick.
+ *
+ * The map has exactly one entry per `DISPLAY_STYLES` key in the page
+ * (`ball`, `spacefill`, `stick`, `polyhedra`). The viewer has no wireframe
+ * style, so `Lines`/`Points` — which have no equivalent either — are *not*
+ * mapped: the previous `lines` value was accepted here and then dropped by
+ * `setDisplayStyle`, which checks the key against the page's own table. A
+ * command that answers "display style Lines" and changes nothing is exactly the
+ * silent no-op the port must not produce, so those two names are refused with
+ * the style the reader probably meant.
  */
 const VIEW_STYLES: { [name: string]: string } = {
-    lines: 'lines',
-    line: 'lines',
-    wireframe: 'lines',
     vdw: 'spacefill',
     spacefill: 'spacefill',
     cpk: 'ball',
@@ -440,6 +447,21 @@ const VIEW_STYLES: { [name: string]: string } = {
     ball: 'ball',
     licorice: 'stick',
     stick: 'stick',
+    polyhedra: 'polyhedra'
+};
+
+/**
+ * The style names this viewer cannot draw, and the one that stands in for each.
+ *
+ * A name here is answered rather than refused: the request is understood, so
+ * "I do not draw Lines, use Stick" is more useful than "not a style". The
+ * substitution is reported as a warning, the way a script's own unimplemented
+ * style is.
+ */
+const SUBSTITUTED_VIEW_STYLES: { [name: string]: string } = {
+    lines: 'stick',
+    line: 'stick',
+    wireframe: 'stick',
     points: 'stick'
 };
 
@@ -469,46 +491,97 @@ function toggle(token: string | undefined, what: string): boolean {
     throw new CommandError('"' + (token || '') + '" is not on or off, which ' + what + ' needs');
 }
 
+/** One word of a command, and whether it was written as a `{…}` group. */
+interface Word {
+    /** The word with its delimiters removed. */
+    text: string;
+    /**
+     * True for a `{…}` group. Braces are *grouping*, not quoting: they keep the
+     * expression inside them together, which is what makes
+     * `select {element C} and {element O}` mean the intersection of the two
+     * groups instead of one flat line. A quoted `"…"` name is not a group — it
+     * only keeps its spaces.
+     */
+    group: boolean;
+}
+
 /**
  * The words of one command, honouring `{…}` and `"…"` grouping.
  *
- * The port is one line of text, but a selection may contain spaces and is
- * usually braced (`mol selection {protein and name CA}`), which is exactly how it
- * is written inside a script. Braces are removed here — the selection resolver
- * receives the expression without them — and a quoted name keeps its spaces.
+ * A group is closed by the brace that matches the one it opened on, so a
+ * selection that nests braces (`{same residue as {element O}}`) is one word and
+ * not two. Backslash escapes the next character, as it does in a Tcl script the
+ * line is copied from. An unterminated group is the whole rest of the line: the
+ * command is refused by the case that reads it, with a message about the value
+ * rather than about the quoting.
  */
-function words(line: string): string[] {
-    const out: string[] = [];
+function splitWords(line: string): Word[] {
+    const out: Word[] = [];
     let i = 0;
     while (i < line.length) {
         const ch = line[i];
         if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') { i++; continue; }
         if (ch === '{' || ch === '"') {
-            const close = ch === '{' ? '}' : '"';
-            const end = line.indexOf(close, i + 1);
+            // Braces nest, quotes do not: `{a {b} c}` is one group, while `"a b"`
+            // ends at the first closing quote (there is no `""` escaping in this
+            // language). Scanning for a matching close by brace depth alone
+            // would never terminate on a quote, because its opening and closing
+            // characters are the same.
+            let end = -1;
+            if (ch === '"') {
+                for (let j = i + 1; j < line.length; j++) {
+                    if (line[j] === '\\' && j + 1 < line.length) { j++; continue; }
+                    if (line[j] === '"') { end = j; break; }
+                }
+            } else {
+                let depth = 0;
+                for (let j = i; j < line.length; j++) {
+                    const c = line[j];
+                    if (c === '\\' && j + 1 < line.length) { j++; continue; }
+                    if (c === '{') depth++;
+                    else if (c === '}') { depth--; if (depth === 0) { end = j; break; } }
+                }
+            }
             if (end < 0) {
-                // An unterminated group is the whole rest of the line: the
-                // command is refused by the case that reads it, with a message
-                // about the value rather than about the quoting.
-                out.push(line.slice(i + 1));
+                out.push({ text: line.slice(i + 1).trim(), group: ch === '{' });
                 break;
             }
-            out.push(line.slice(i + 1, end));
+            out.push({ text: line.slice(i + 1, end).trim(), group: ch === '{' });
             i = end + 1;
             continue;
         }
         let j = i;
         let buf = '';
         while (j < line.length && !/\s/.test(line[j])) { buf += line[j]; j++; }
-        out.push(buf);
+        out.push({ text: buf, group: false });
         i = j;
     }
     return out;
 }
 
-/** The rest of a command as one string: a selection, or a path. */
-function rest(tokens: string[], from: number): string {
-    return tokens.slice(from).join(' ').trim();
+/** The text of every word, for the cases that read single scalar arguments. */
+function words(line: string): string[] {
+    return splitWords(line).map(function (w) { return w.text; });
+}
+
+/**
+ * The rest of a command as one selection expression.
+ *
+ * A `{…}` group keeps its meaning by becoming a parenthesised one: the
+ * selection grammar has parentheses and precedence but no braces, so dropping
+ * the braces (as the port used to) turned `{a} and {b}` into `a and b` — a
+ * narrower selection than the one that was written — and turned
+ * `{a or b} and c` into `a or b and c`, which `and` binds tighter than, i.e.
+ * the opposite precedence. The conversion is exactly the grammar's own.
+ */
+function asExpression(list: Word[], from: number): string {
+    const parts: string[] = [];
+    for (let i = from; i < list.length; i++) {
+        const w = list[i];
+        if (w.text === '') continue;
+        parts.push(w.group ? '(' + w.text + ')' : w.text);
+    }
+    return parts.join(' ').trim();
 }
 
 /** Three decimals, without a trailing `.000`. */
@@ -578,7 +651,11 @@ function colorModeOf(tokens: string[], from: number): { mode: string; arg?: numb
     if (raw === '') throw new CommandError('expected a colour mode (Name, Element, ColorID, Beta …)');
     const lower = raw.toLowerCase();
     // `ColorID` (and the reference renderer's `colorid`) take a palette index.
-    if (lower === 'colorid' || lower === 'index') {
+    // `ColorID <n>` alone takes a palette index. `index` is *not* an alias for
+    // it: the reference renderer's `mol color Index` is a scalar mode (atom
+    // ordinal → ramp, see makeColorResolver), and reading it as "palette entry
+    // 0" would paint the whole molecule one flat colour instead of a ramp.
+    if (lower === 'colorid') {
         const id = number(tokens[from + 1], 'ColorID');
         if (id < 0 || id >= VMD_COLOR_IDS.length) {
             throw new CommandError('ColorID ' + id + ' is outside the palette (0-' +
@@ -586,20 +663,44 @@ function colorModeOf(tokens: string[], from: number): { mode: string; arg?: numb
         }
         return { mode: 'ColorID', arg: Math.round(id) };
     }
-    // The modes whose name the resolver compares case-insensitively. A mode it
-    // does not implement is refused here rather than drawn as element colours,
-    // because the port is a request, not a script that has to be tolerated.
+    // `mol color Position <axis>`: the axis is 0/1/2 (X/Y/Z), which is what the
+    // resolver reads out of `colorArg`.
+    if (lower === 'position') {
+        const written = (tokens[from + 1] || '').trim();
+        if (written === '') return { mode: 'Position', arg: 0 };
+        const axis = axisIndex(written);
+        return { mode: 'Position', arg: axis };
+    }
+    // Exactly the modes `makeColorResolver` implements. A mode it does not
+    // implement is refused here rather than accepted and then drawn with
+    // element colours: this port is a request, and a request answered "yes"
+    // that changes nothing is worse than one answered "no".
     const known: { [name: string]: string } = {
         name: 'Name', element: 'Element', beta: 'Beta', occupancy: 'Occupancy',
-        resname: 'ResName', resid: 'ResID', chain: 'Chain', segname: 'SegName',
-        segment: 'SegName', structure: 'Structure', mass: 'Mass', charge: 'Charge'
+        index: 'Index', mass: 'Mass'
     };
     const mode = known[lower];
     if (!mode) {
         throw new CommandError('"' + raw + '" is not a colour mode this port reads (Name, Element, ' +
-            'ColorID, Beta, Occupancy, ResName, ResID, Chain, SegName)');
+            'ColorID, Beta, Occupancy, Index, Mass, Position)');
     }
     return { mode: mode };
+}
+
+/**
+ * The axis a `mol color Position` argument names: `0`/`X`, `1`/`Y`, `2`/`Z`.
+ *
+ * Anything else is refused rather than defaulted, for the same reason a wrong
+ * rep number is: silently colouring by X when the reader wrote something else
+ * shows a ramp that is not the one they asked for.
+ */
+function axisIndex(token: string): number {
+    const t = token.trim().toLowerCase();
+    if (t === '0' || t === 'x') return 0;
+    if (t === '1' || t === 'y') return 1;
+    if (t === '2' || t === 'z') return 2;
+    throw new CommandError('"' + token + '" is not an axis: `mol color Position` takes X, Y or Z ' +
+        '(or 0, 1, 2)');
 }
 
 /** The material a `mol material`/`mol modmaterial` command states. */
@@ -675,7 +776,8 @@ export function parseCommand(line: string, ctx: VmdCommandContext): VmdCommandRe
     if (raw === '') {
         return { command: '', ok: false, message: '', effect: { kind: 'none' } };
     }
-    const tokens = words(raw);
+    const parts = splitWords(raw);
+    const tokens = parts.map(function (w) { return w.text; });
     const verb = (tokens[0] || '').toLowerCase();
     const done = function (
         message: string, effect: VmdCommandEffect, warnings?: string[]
@@ -768,7 +870,11 @@ export function parseCommand(line: string, ctx: VmdCommandContext): VmdCommandRe
 
         // ----------------------------------------------------------- select ---
         if (verb === 'select') {
-            const expression = rest(tokens, 1);
+            // The expression keeps the meaning its braces give it (see
+            // asExpression): a braced group is a clause of its own, so
+            // `select {element C} and {element O}` is the intersection of the
+            // two, not one flat line.
+            const expression = asExpression(parts, 1);
             if (expression === '') throw new CommandError('select needs a selection expression');
             const resolved = resolveSelection(expression, selectionAtomsOf(ctx.atoms));
             const count = resolved.indices === null ? ctx.atoms.length : resolved.indices.length;
@@ -858,11 +964,23 @@ export function parseCommand(line: string, ctx: VmdCommandContext): VmdCommandRe
             if (sub === 'style') {
                 const written = (tokens[2] || '').toLowerCase();
                 const style = VIEW_STYLES[written];
-                if (!style) {
-                    throw new CommandError('display style takes Lines, VDW, CPK, Licorice, ' +
-                        'Ball-and-Stick or Points, not "' + (tokens[2] || '') + '"');
+                if (style) {
+                    return done('display style ' + tokens[2], { kind: 'view', view: { style: style } });
                 }
-                return done('display style ' + tokens[2], { kind: 'view', view: { style: style } });
+                // A name the viewer has no drawing for is *substituted*, not
+                // accepted-and-dropped: the answer says which style is really
+                // drawn, and the substitution is reported the way a script's
+                // own unimplemented style is.
+                const stand = SUBSTITUTED_VIEW_STYLES[written];
+                if (stand) {
+                    return done(
+                        'display style ' + tokens[2] + ' is drawn as ' + stand,
+                        { kind: 'view', view: { style: stand } },
+                        ['this viewer has no "' + tokens[2].trim() + '" style: it is drawn as ' +
+                            stand + ', which is the closest picture it builds']);
+                }
+                throw new CommandError('display style takes VDW, CPK, Licorice, Ball-and-Stick, ' +
+                    'Lines or Points, not "' + (tokens[2] || '') + '"');
             }
             throw new CommandError('display takes projection, depthcueing or style here');
         }
@@ -888,7 +1006,7 @@ export function parseCommand(line: string, ctx: VmdCommandContext): VmdCommandRe
                     'structure file, so it has no script representations to change. ' +
                     '`display style` changes how it is drawn');
             }
-            return molCommand(sub, tokens, ctx, done);
+            return molCommand(sub, tokens, parts, ctx, done);
         }
 
         // ----------------------------------------------------------- unknown ---
@@ -906,6 +1024,7 @@ export function parseCommand(line: string, ctx: VmdCommandContext): VmdCommandRe
 function molCommand(
     sub: string,
     tokens: string[],
+    parts: Word[],
     ctx: VmdCommandContext,
     done: (message: string, effect: VmdCommandEffect, warnings?: string[]) => VmdCommandResult
 ): VmdCommandResult {
@@ -933,7 +1052,7 @@ function molCommand(
         return done('new representations will be coloured by ' + describeColor(rep), { kind: 'none' });
     }
     if (sub === 'selection') {
-        const expression = rest(tokens, 2);
+        const expression = asExpression(parts, 2);
         if (expression === '') throw new CommandError('mol selection needs a selection expression');
         const resolved = resolveSelection(expression, selectionAtomsOf(ctx.atoms));
         const rep = pending();
@@ -1010,7 +1129,7 @@ function molCommand(
                 kind: 'reps', reps: { changed: [{ index: index, rep: rep }] }
             });
         }
-        const expression = rest(tokens, at);
+        const expression = asExpression(parts, at);
         if (expression === '') throw new CommandError('mol modselect needs a selection expression');
         const resolved = resolveSelection(expression, selectionAtomsOf(ctx.atoms));
         if (resolved.indices !== null && resolved.indices.length === 0) {
@@ -1210,6 +1329,26 @@ export function selectionAtomsOf(atoms: CommandAtom[]): SelectionAtom[] {
     });
 }
 
+/**
+ * How many atoms a selection expression covers, and which ones when it is a
+ * proper subset: exactly what the payload's own `atoms`/`indices` pair states.
+ *
+ * A rep the port changed has to be answered with the same two fields the script
+ * reader's payload carries, because the Reps card prints the count and its row
+ * highlights the indices. Resolving it here — once, with the one resolver — is
+ * what keeps a rep added by `mol addrep` reading like the same rep in a script.
+ */
+export function repAtomCoverage(selection: string, atoms: CommandAtom[]): {
+    atoms: number; indices?: number[];
+} {
+    const list = selectionAtomsOf(atoms);
+    const resolved = resolveSelection(selection || 'all', list);
+    if (resolved.indices === null) return { atoms: atoms.length };
+    const out: { atoms: number; indices?: number[] } = { atoms: resolved.indices.length };
+    if (resolved.indices.length !== atoms.length) out.indices = resolved.indices.slice();
+    return out;
+}
+
 // ============================================================ applying a rep ===
 
 /**
@@ -1276,6 +1415,12 @@ export interface VmdRepDraw {
     atomCpk: boolean[];
     /** Per atom: the material's opacity, or null for opaque. */
     atomOpacity: (number | null)[];
+    /**
+     * Per atom: the translucent shell a material stack draws around the ball,
+     * or null. It travels with the rest of the drawing because a rep command
+     * can add or remove one, exactly as the script's own list can.
+     */
+    atomShell: (VmdShellDraw | null)[];
     /** Per bond: the cylinder radius in Angstrom, or null for the viewer's own. */
     bondRadii: (number | null)[];
     /** Per bond: the material's opacity, or null for opaque. */
@@ -1284,6 +1429,23 @@ export interface VmdRepDraw {
     legend: VmdScalarLegend | null;
     /** What the resolution had to substitute, as the panel reports it. */
     warnings: VmdWarning[];
+}
+
+/** The shell payload the page draws around an atom's own ball. */
+export interface VmdShellDraw {
+    opacity: number;
+    color: string;
+    scale?: number;
+    radius?: number;
+}
+
+/**
+ * The parts of a script's own state a rep list is resolved against, beyond the
+ * reps themselves: the colour-scale method and the `color change rgb` overrides.
+ */
+export interface VmdSceneState {
+    colorScaleMethod?: string;
+    colorOverrides?: { [id: number]: string };
 }
 
 /** One rep of the payload the page holds. */
@@ -1321,6 +1483,55 @@ export interface VmdRepsApplied {
 }
 
 /**
+ * The fields a `mol representation/color/selection/material` line sets.
+ *
+ * Only the fields the line *names* are present, so a caller can layer several
+ * of these lines on top of each other — that is exactly how the reference
+ * renderer builds the recipe the next `mol addrep` copies. Reading the same line
+ * here and in the interpreter means the pending state and the answer cannot
+ * describe two different reps, which is what a second hand-rolled tokenizer
+ * (`split(/\s+/)`, no braces, no quotes) did: it stored `element C}` for a
+ * braced selection and kept the quotes of a quoted material name.
+ *
+ * Returns undefined for a line that is not one of the four.
+ */
+export function pendingRepFromLine(line: string): Partial<VmdRep> | undefined {
+    const parts = splitWords((line || '').replace(/^\uFEFF/, '').trim());
+    const tokens = parts.map(function (w) { return w.text; });
+    if ((tokens[0] || '').toLowerCase() !== 'mol') return undefined;
+    const sub = (tokens[1] || '').toLowerCase();
+    if (sub === 'representation') {
+        const style = tokens[2];
+        if (!style) return undefined;
+        return { style: style, styleArgs: styleArgsOf(tokens, 3) };
+    }
+    if (sub === 'color') {
+        if (!tokens[2]) return undefined;
+        // The same table `mol color` itself uses, so a mode this port refuses is
+        // never stored as the pending one either.
+        let colour: { mode: string; arg?: number };
+        try {
+            colour = colorModeOf(tokens, 2);
+        } catch (e) {
+            return undefined;
+        }
+        const out: Partial<VmdRep> = { colorMode: colour.mode };
+        if (colour.arg !== undefined) out.colorArg = colour.arg;
+        return out;
+    }
+    if (sub === 'selection') {
+        const expression = asExpression(parts, 2);
+        if (expression === '') return undefined;
+        return { selection: expression };
+    }
+    if (sub === 'material') {
+        if (!tokens[2]) return undefined;
+        return { material: materialOf(tokens[2]) };
+    }
+    return undefined;
+}
+
+/**
  * Resolve a rep list into the drawing properties the page applies.
  *
  * The port needs the same answer the script reader produces — an atom's sphere
@@ -1328,15 +1539,27 @@ export interface VmdRepsApplied {
  * the card's text would not change the picture. `resolveVmdScene` is that one
  * resolver, so this is a thin adapter over it rather than a second implementation
  * that could drift.
+ *
+ * `scene` carries the parts of the *script's* own state that colour a rep and
+ * are not in the rep records: `color change rgb <id> <r> <g> <b>` overrides and
+ * the colour-scale method. Leaving them out re-resolved every ColorID rep to the
+ * palette's built-in colour, so the first `mol …` command in a script that
+ * redefined a palette entry repainted the molecule in colours the file does not
+ * name.
  */
 export function resolveRepDraw(
-    atoms: CommandAtom[], bonds: CommandBond[], reps: VmdRep[], colorScaleMethod?: string
+    atoms: CommandAtom[], bonds: CommandBond[], reps: VmdRep[], scene?: VmdSceneState
 ): VmdRepDraw {
+    const state = scene || {};
     const resolved = resolveVmdScene(
         atoms,
         bonds,
         { sourceFile: '', sourceType: '', label: '', reps: reps },
-        { molecules: [], colorScaleMethod: colorScaleMethod || 'RGB' }
+        {
+            molecules: [],
+            colorScaleMethod: state.colorScaleMethod || 'RGB',
+            colorOverrides: state.colorOverrides
+        }
     );
     return {
         atomScales: resolved.atomScales.map(function (v) { return v === null ? 0 : v; }),
@@ -1344,6 +1567,12 @@ export function resolveRepDraw(
         atomRadii: resolved.atomRadii.slice(),
         atomCpk: resolved.atomCpk.slice(),
         atomOpacity: resolved.atomOpacity.slice(),
+        // The stacked "solid core inside a glass shell" picture is part of what
+        // a rep list describes: a `mol modmaterial … Glass` that adds one, or a
+        // `mol modstyle` that removes the inner rep, has to reach the page's
+        // shells — and a shell left over from the script's own list has to be
+        // cleared when no rep asks for it any more.
+        atomShell: resolved.atomShell.slice(),
         bondRadii: resolved.bondRadii.slice(),
         bondOpacity: resolved.bondOpacity.slice(),
         legend: resolved.legend,
