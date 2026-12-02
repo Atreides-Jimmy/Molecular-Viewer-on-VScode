@@ -27,6 +27,12 @@ export function parseMol2(content: string): MolecularData {
     /** SYBYL types that name no element (`LP`, `Any`, …), for the warning. */
     const skippedTypes = new Set<string>();
     let skippedRows = 0;
+    // `@<TRIPOS>SUBSTRUCTURE` names each residue and the atoms it holds:
+    // `1 LIG1 1 GROUP 0 ** 0 **** Root`. The id → name map is applied to the
+    // atoms after the whole file is read, because the block usually follows the
+    // atom block it describes. A MOL2 without the block leaves the fields unset
+    // rather than inventing one residue per atom.
+    const substructureNames = new Map<number, string>();
 
     while (i < lines.length) {
         const line = lines[i].trim();
@@ -69,6 +75,19 @@ export function parseMol2(content: string): MolecularData {
                     if (!isNaN(x) && !isNaN(y) && !isNaN(z)) {
                         const atom: Atom = { element, x, y, z, index: atomIndex };
                         if (ghost) atom.ghost = true;
+                        // `@<TRIPOS>ATOM` columns 2 and 8 name the atom and the
+                        // residue (substructure) it belongs to
+                        // (`N1 0.0 0.0 0.0 N.3 1 LIG1 0.0`). They are what a
+                        // `name`/`resname` selection reads, and they were being
+                        // read and dropped.
+                        const atomName = (parts[1] || '').trim();
+                        if (atomName !== '') atom.atomName = atomName;
+                        const resName = (parts[7] || '').trim();
+                        if (resName !== '') atom.resName = resName;
+                        // Column 7 is the substructure id, which is the `resid`
+                        // a selection compares; column 8 is its name.
+                        const resId = parseInt(parts[6], 10);
+                        if (isFinite(resId)) atom.resSeq = resId;
                         atoms.push(atom);
                         const id = parseInt(parts[0], 10);
                         if (!isNaN(id) && idToIndex[id] === undefined) idToIndex[id] = atomIndex;
@@ -124,9 +143,52 @@ export function parseMol2(content: string): MolecularData {
                 i++;
             }
             continue;
+        } else if (line.startsWith('@<TRIPOS>SUBSTRUCTURE')) {
+            // `@<TRIPOS>SUBSTRUCTURE` names each residue/substructure:
+            //   `1 LIG1 1 GROUP 0 ** 0 **** Root`
+            // Column 1 is the id the atom block's residue column refers to and
+            // column 2 the name a `resname` selection reads. Only those two are
+            // taken: the rest of the record (`root_atom`, type, dictionary
+            // fields, the trailing atom list some writers add) varies between
+            // writers, so reading a slot by position would attach the wrong
+            // string to a structure from a different tool.
+            i++;
+            while (i < lines.length && lines[i].trim() !== '' && !lines[i].trim().startsWith('@<TRIPOS>')) {
+                const parts = lines[i].trim().split(/\s+/);
+                if (parts.length >= 2) {
+                    const id = parseInt(parts[0], 10);
+                    const name = (parts[1] || '').trim();
+                    // `****` is the format's "no value", not a residue called
+                    // "****": a name a selection could never be written for.
+                    if (isFinite(id) && name !== '' && name !== '****') substructureNames.set(id, name);
+                }
+                i++;
+            }
+            continue;
         }
 
         i++;
+    }
+
+    // The substructure table is applied after the whole file is read, because
+    // the block conventionally follows the atoms it describes. It names the
+    // residue of each atom by the id the atom block already stated, and gives
+    // every atom of a substructure the segment name the block carries (a MOL2
+    // substructure is the closest thing the format has to a VMD segment). An
+    // atom whose residue id names a substructure the file does not list keeps
+    // what its own row stated.
+    if (substructureNames.size > 0) {
+        for (const atom of atoms) {
+            const resId = atom.resSeq;
+            if (resId === undefined) continue;
+            const name = substructureNames.get(resId);
+            if (name === undefined) continue;
+            // The atom row's own residue name wins: it is the same string in a
+            // well-formed file, and in a file that disagrees the row is the
+            // closer statement about that atom.
+            if (!atom.resName) atom.resName = name;
+            atom.segName = name;
+        }
     }
 
     const warnings: string[] = [];

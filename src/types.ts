@@ -70,6 +70,30 @@ export interface Atom {
      * on every atom whose site the file lists no aniso record for.
      */
     uAniso?: number[];
+    /**
+     * The topology fields a residue-aware selection needs: the atom name as the
+     * file writes it (`CA`, `H1`, `SG`), the residue name (`ALA`, `HOH`, `LIG`),
+     * the residue sequence number (`42`), the chain id (`A`) and the segment
+     * name (a MOL2 `SUBSTRUCTURE` name, a PDB segment when one is stated).
+     *
+     * These are all *optional* and are filled only by the formats that state
+     * them — a PDB `ATOM`/`HETATM` record, a MOL2 atom row plus its
+     * `SUBSTRUCTURE` block, a CIF `_atom_site_label` / `_atom_site_label_comp_id`
+     * / `_atom_site_label_seq_id` / `_atom_site_label_asym_id` columns. A format
+     * without residue structure (XYZ, Gaussian output, POSCAR) leaves them
+     * undefined, and the payload carries them only when present, so nothing
+     * downstream pays for a field the file never stated.
+     *
+     * `resSeq` is a number because VMD's `resid` compares it as one (`resid 42`
+     * and `resid 42 to 50`); a PDB's blank or hybrid-36 sequence number is left
+     * undefined rather than read as 0, which would make every unnumbered atom
+     * answer `resid 0`.
+     */
+    atomName?: string;
+    resName?: string;
+    resSeq?: number;
+    chain?: string;
+    segName?: string;
 }
 
 export interface Bond {
@@ -126,6 +150,16 @@ export interface AsymAtom {
     symmetryOps: number[];
     /** `_atom_site_disorder_group` for this site, when the file states one. */
     disorderGroup?: string;
+    /**
+     * The site's residue topology as the file lists it (`label_comp_id`,
+     * `label_seq_id`, `label_asym_id`), when it states one. Kept on the
+     * asymmetric unit as well as on every image, so a save-back writes the
+     * residue a selection names and the switch between expansions does not
+     * lose it.
+     */
+    resName?: string;
+    resSeq?: number;
+    chain?: string;
     /**
      * The site's anisotropic displacement tensor as the file lists it
      * (`[U11, U22, U33, U12, U13, U23]`, Cartesian Angstrom squared), before
@@ -273,6 +307,55 @@ export interface VmdRep {
     /** `mol scaleminmax <mol> <rep> <min> <max>` colour-scale range, if written. */
     scaleMin?: number;
     scaleMax?: number;
+    /** `mol showrep <mol> <rep> off` — kept in the recipe, not drawn. */
+    hidden?: boolean;
+}
+
+/**
+ * What a reported difference between a script and the picture is about.
+ *
+ * A script states a drawing recipe; where this viewer cannot reproduce a part
+ * of it, the substitution is reported instead of applied in silence (the
+ * project's rule: report, never silently replace). The kind is what lets the
+ * panel group the reports — every unimplemented style is one group, every
+ * unread command is another — and jump from a report to the representation or
+ * the molecule it is about.
+ */
+export type VmdWarningKind =
+    | 'style'
+    | 'color'
+    | 'material'
+    | 'selection'
+    | 'command'
+    | 'file';
+
+/** One statement of a script this viewer could not honour, and what it is about. */
+export interface VmdWarning {
+    /** The sentence the panel shows. */
+    text: string;
+    /** Which family of statement was substituted or dropped. */
+    kind: VmdWarningKind;
+    /**
+     * 0-based index of the representation the report is about, in the
+     * molecule's `reps` list — the row the representations card selects.
+     */
+    rep?: number;
+    /** 0-based index of the molecule the report is about, in `scene.molecules`. */
+    molecule?: number;
+}
+
+/** One trajectory file a script appends with `mol addfile`. */
+export interface VmdFrameFile {
+    /** File as written (`traj.dcd`), resolved against the script. */
+    file: string;
+    /** `type` argument, when the script states one. */
+    type: string;
+    /** `first` frame of the file to load (0-based); absent = the first. */
+    first?: number;
+    /** `last` frame (0-based, -1 = the last frame); absent = the last. */
+    last?: number;
+    /** `step` frame stride; absent = every frame. */
+    step?: number;
 }
 
 /** One `mol new` molecule of a VMD visualization script. */
@@ -284,6 +367,59 @@ export interface VmdMolecule {
     /** Display label (source file name, plus the molecule ordinal). */
     label: string;
     reps: VmdRep[];
+    /** `mol addfile` files, in the order the script appends their frames. */
+    frameFiles?: VmdFrameFile[];
+    /**
+     * `mol new … first <n> last <n> step <n>`: the frame range of a structure
+     * file that itself holds several frames. A single-frame file ignores it,
+     * exactly as the reference renderer does.
+     */
+    firstFrame?: number;
+    lastFrame?: number;
+    frameStep?: number;
+    /**
+     * `mol new … filebonds <0|1>`: whether the file's own bond records (PDB
+     * `CONECT`, a MOL2 bond block, a CIF `_geom_bond` loop) are used. Absent
+     * means the reference renderer's default, which is to use them.
+     */
+    fileBonds?: boolean;
+    /**
+     * `mol new … autobonds <0|1>`: whether bonds are perceived from the
+     * geometry when the file states none. Absent means the default, which is to
+     * perceive them.
+     */
+    autoBonds?: boolean;
+}
+
+/**
+ * The colour-scale range a script's scalar colouring actually uses, and where
+ * that range came from.
+ *
+ * A `mol color Beta` (or Occupancy/Index/Position/Mass) representation paints
+ * every atom from one number, and the picture is unreadable without knowing
+ * which numbers the two ends of the ramp stand for. The host resolves the range
+ * while it resolves the colours, so the page can draw the same ramp it painted
+ * the atoms with instead of guessing one.
+ */
+export interface VmdScalarLegend {
+    /** `mol color <mode>` the range belongs to (Beta, Occupancy, Index, …). */
+    mode: string;
+    /** Low end of the ramp in use. */
+    min: number;
+    /** High end of the ramp in use. */
+    max: number;
+    /** `script` when `mol scaleminmax` stated it, `data` when the selection did. */
+    source: 'script' | 'data';
+    /**
+     * The `color scale method` the ramp was drawn with: 'RGB', 'BGR', or
+     * 'OTHER' when the script asked for a method this viewer does not
+     * implement (RYB, HSV) and the RGB ramp was drawn in its place.
+     */
+    method: 'RGB' | 'BGR' | 'OTHER';
+    /** The method the script wrote, when it is not the one drawn. */
+    writtenMethod?: string;
+    /** The representation that owns the range (its scalar colour wins). */
+    rep: number;
 }
 
 /** Everything a VMD visualization script says about how to draw the structure. */
@@ -295,6 +431,38 @@ export interface VmdScene {
     colorScaleMethod: string;
     /** `color change rgb <id> <r> <g> <b>` overrides, keyed by colour id. */
     colorOverrides?: { [id: number]: string };
+    /**
+     * `display projection Perspective|Orthographic` — the camera the script
+     * opened its scene in. Absent when the script never states one, in which
+     * case the viewer's own default (perspective) stands and the View card's
+     * control starts there.
+     */
+    projection?: 'perspective' | 'orthographic';
+    /**
+     * `display depthcueing <0|1>` (and the `display depthcue <0|1>` spelling some
+     * scripts use) — whether the reference renderer fades distant geometry
+     * toward the background. Absent when the script states none.
+     */
+    depthCue?: boolean;
+    /**
+     * `display depthcue start <f>` / `end <f>`: the near and far fractions of
+     * the view distance where the fade begins and completes. Absent when the
+     * script states neither, in which case the reference renderer's own defaults
+     * (0.5 and 1.0) are used.
+     */
+    depthCueStart?: number;
+    depthCueEnd?: number;
+    /**
+     * Statements in the script this viewer cannot honour (a trajectory appended
+     * with `mol addfile`, a molecule hidden with `mol off`, an unresolved Tcl
+     * variable in a path …). Reported in the panel and the status bar instead
+     * of being dropped in silence.
+     *
+     * Structured since 1.0.6: each entry names what family of statement it is
+     * about and, where it is about one, the representation and the molecule,
+     * so the panel can group the reports and jump to what they describe.
+     */
+    warnings?: VmdWarning[];
 }
 
 export interface OptStep {

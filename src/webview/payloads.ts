@@ -1,6 +1,8 @@
 // Payload shapes exchanged between the host and the webview page, and the
 // element colours both sides use.
-import { MolecularData, NormalMode, OptStep, OptThresholds, LogPathways } from '../types';
+import {
+    MolecularData, NormalMode, OptStep, OptThresholds, LogPathways, VmdScalarLegend, VmdWarning
+} from '../types';
 import { LogFrame, OrcaFrame, RouteSection, LogChargeSet, LogSummary } from '../parsers/index';
 
 export const ATOM_COLORS: { [key: string]: string } = {
@@ -71,8 +73,46 @@ export interface VmdAtomPayload {
     ghost?: boolean;
     /** Sphere size as a multiplier on the viewer's own radius; 0 = not drawn. */
     vmdScale?: number;
+    /**
+     * Sphere radius in Å from a VDW representation (van der Waals radius times
+     * the script's sphere scale), already an absolute size. It takes
+     * precedence over `vmdScale`; undefined means the script's sphere is a
+     * relative style (or there is none).
+     */
+    vmdRadius?: number;
+    /** The winning rep is CPK: its ball is a normal-sized sphere the View card's CPK scale multiplies. */
+    vmdCpk?: boolean;
     /** van der Waals radius in Å — the reference length a `Surf` probe adds to. */
     vdw: number;
+    /**
+     * Opacity the winning representation's material states: `Opaque` = 1,
+     * `Transparent` ≈ 0.45, `Glass` ≈ 0.3. Absent means fully opaque, which is
+     * what every material the viewer does not model means.
+     */
+    vmdOpacity?: number;
+    /**
+     * A translucent shell drawn around this atom's own opaque sphere, when the
+     * script stacks a smaller solid rep under a larger see-through one. Absent
+     * on every atom no such pair covers.
+     */
+    vmdShell?: VmdShellPayload;
+    /** The residue topology of the atom, present only when the file states it. */
+    atomName?: string;
+    resName?: string;
+    resSeq?: number;
+    chain?: string;
+    segName?: string;
+}
+
+/** A translucent shell the page draws around an atom's own opaque sphere. */
+export interface VmdShellPayload {
+    /** Opacity the shell is drawn at (0.30 for Glass, 0.45 for Transparent). */
+    opacity: number;
+    color: string;
+    /** Sphere size as a multiplier on the viewer's own radius (relative styles). */
+    scale?: number;
+    /** Sphere radius in Å for a VDW shell (an absolute size). */
+    radius?: number;
 }
 
 export interface VmdBondPayload {
@@ -81,6 +121,8 @@ export interface VmdBondPayload {
     order: number;
     /** Cylinder radius in Å from the script; undefined = the viewer's own. */
     vmdR?: number;
+    /** Opacity the bond's own material states (see `VmdAtomPayload.vmdOpacity`). */
+    vmdOpacity?: number;
 }
 
 /** One translucent surface patch (a `Surf` representation). */
@@ -88,12 +130,19 @@ export interface VmdSegmentPayload {
     color: string;
     indices: number[];
     probe: number;
+    /** The representation that draws the patch ("Surf 3"), the row name the
+     *  list falls back to when the patch matches no egg. */
+    label?: string;
+    /** 0-based index of the representation in the molecule's `reps` list. */
+    rep?: number;
     /** The egg this patch draws, when the structure sits next to an egg/unit file. */
     egg?: { name: string; units: number[]; level?: string };
 }
 
 export interface VmdRepPayload {
     style: string;
+    /** Numeric arguments of the style (`CPK 0.7 0.3 12 12` → [0.7, 0.3, 12, 12]). */
+    styleArgs: number[];
     colorMode: string;
     colorArg?: number;
     scaleMin?: number;
@@ -102,6 +151,15 @@ export interface VmdRepPayload {
     selection: string;
     /** Number of atoms this representation selects. */
     atoms: number;
+    /**
+     * The atoms this representation selects, when it is a proper subset of the
+     * molecule. Absent means "every atom", which is what a rep that selects all
+     * of them does; the page then highlights the whole structure instead of
+     * shipping a list that repeats the atom count.
+     */
+    indices?: number[];
+    /** `mol showrep … off`: kept in the recipe, not drawn. */
+    hidden?: boolean;
 }
 
 export interface VmdMoleculePayload {
@@ -112,7 +170,15 @@ export interface VmdMoleculePayload {
     bonds: VmdBondPayload[];
     segments: VmdSegmentPayload[];
     reps: VmdRepPayload[];
-    warnings: string[];
+    /** What the script asked for that this viewer substituted or dropped. */
+    warnings: VmdWarning[];
+    /**
+     * The scalar colour ramp the molecule's spheres are painted with, when a
+     * representation colours them from a scalar channel. The page draws the
+     * ramp from it, so the numbers the two ends of the gradient stand for are
+     * visible instead of being implied by the colours.
+     */
+    legend?: VmdScalarLegend;
     /** The molecule's own electronic state, as its file states it. */
     charge?: number;
     multiplicity?: number;
@@ -122,12 +188,41 @@ export interface VmdMoleculePayload {
     gjfMeta?: MolecularData['gjfMeta'];
     /** Parser warnings of the molecule's file (distinct from `warnings`). */
     parseWarnings?: string[];
+    /**
+     * Frames the script appended with `mol addfile` (and, when the structure
+     * file itself is a multi-frame output, its frames), xyz-only and read
+     * against this molecule's atoms — the same table a trajectory document
+     * carries, so the page's frame navigation and the script's recipe coexist.
+     */
+    frames?: TrajectoryFramePayload[];
+    /** The files the frames came from, for the panel. */
+    frameSource?: string;
 }
 
 export interface VmdPayload {
     molecules: VmdMoleculePayload[];
     colorScaleMethod: string;
-    warnings: string[];
+    /**
+     * `color change rgb <id> <r> <g> <b>` overrides, keyed by palette id.
+     *
+     * The script's own palette edits: the resolved per-atom colours already have
+     * them applied, but a representation command re-resolves the rep list, and
+     * without these the re-resolved ColorID reps would fall back to the built-in
+     * palette. Held here so the port can hand them back to the same resolver.
+     */
+    colorOverrides?: { [id: number]: string };
+    /**
+     * The camera and depth settings the script states, so the page opens on the
+     * projection and the depth cue the script wrote instead of on this viewer's
+     * own default. Both are only a starting value: the View card's controls
+     * change them afterwards and the script is never re-read.
+     */
+    projection?: 'perspective' | 'orthographic';
+    depthCue?: boolean;
+    depthCueStart?: number;
+    depthCueEnd?: number;
+    /** What the script itself asked for that this viewer substituted or dropped. */
+    warnings: VmdWarning[];
 }
 
 /** Everything one structure file contributes, whichever way it was reached. */
@@ -165,6 +260,13 @@ export interface TrajectoryFramePayload {
     cell?: number[][];
     time?: number;
     step?: number;
+    /** Single-point energy of a frame that came from a program output, for the
+     *  convergence charts; absent for a binary trajectory's frames. */
+    energy?: number;
+    /** The optimizer step an output frame belongs to (1-based), when it states one. */
+    optStep?: number;
+    /** The scan point a frame belongs to, when the output is a relaxed scan. */
+    scanPoint?: number;
 }
 
 /** A trajectory and the template structure its frames are drawn with. */

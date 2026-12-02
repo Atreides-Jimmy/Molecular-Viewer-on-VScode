@@ -10,12 +10,12 @@ import {
     readFchkColumn, FchkOrbitals, detectBinaryTrajectory, isTrajectoryFileName,
     looksLikeBinaryTrajectory, parseStructuredProgramOutput
 } from '../parsers/index';
-import { ensureBonds } from '../tools/bondDetector';
+import { ensureBonds, detectBonds } from '../tools/bondDetector';
 import { addHydrogens } from '../tools/addHydrogens';
 import { beginOptimization, MmHistoryPoint, MmOptimizeResult, MmSession } from '../tools/mmOptimizer';
 import { smilesTo3dSafe, validateSmiles } from '../tools/smilesTo3d';
 import { CavitySurfaceTask, GridQuality, OrbitalSurfaceTask, SurfaceTask } from '../tools/orbitalMesh';
-import { MolecularData, AtomGroup, OptStep, NormalMode, OptThresholds, VmdScene, OrbitalLevels, SolventCavity, LogPathways } from '../types';
+import { MolecularData, AtomGroup, OptStep, NormalMode, OptThresholds, VmdScene, VmdMolecule, VmdRep, OrbitalLevels, SolventCavity, LogPathways } from '../types';
 import {
     LoadProgress, decodeText, readFileWithProgress, LOAD_PROGRESS_MIN_BYTES,
     VIEW_PROGRESS_MIN_ATOMS, fileSize, wantsLoadProgress, yieldToHost, progressRange,
@@ -30,9 +30,14 @@ import {
     parseTextTrajectoryFrames, pickTextTrajectoryFrame, latticeCellParameters, PickedTextFrame
 } from './trajectoryDocuments';
 import { loadStructureFile, loadFchkStructure } from './structureLoader';
-import { buildVmdMoleculePayload, resolveVmdSource, readEggMetadata, EggMeta } from './vmdPayload';
+import { buildVmdMoleculePayload, resolveVmdSource, readEggMetadata, loadVmdFrames, EggMeta } from './vmdPayload';
 import { askImportChoice, postImportCopies } from './importHelpers';
 import { renderViewerPage } from './page';
+import {
+    VmdCommandContext, VmdCommandResult, VmdRepsApplied, VmdRepPayload, VmdMoleculeDelete,
+    CommandAtom, parseCommand, applyRepChange, resolveRepDraw, defaultRepOf, repAtomCoverage,
+    pendingRepFromLine
+} from '../parsers/vmdCommand';
 
 /**
  * One Molecular Mechanics run in flight for a webview panel.
@@ -164,9 +169,223 @@ const SAVE_AS_FORMATS: { [extension: string]: string } = {
     '.inp': 'orca'
 };
 
+/**
+ * Apply a `mol new` line's bond policy to a loaded structure.
+ *
+ * The reference renderer reads bonds from two sources: the file's own bond
+ * records (`filebonds`) and a distance-based perception pass (`autobonds`).
+ * This viewer's loader always did both — `ensureBonds` keeps a file's authored
+ * bonds and perceives the rest — which is the renderer's default and the
+ * behaviour every script that says nothing expects. A script that turns either
+ * one off gets it turned off here:
+ *
+ *   * `filebonds 0` drops the file's bond records, so the bonds are perceived
+ *     from the geometry instead (`hasExplicitBonds` cleared);
+ *   * `autobonds 0` keeps exactly the bonds the file states and perceives
+ *     nothing, so a file that states none ends up unbonded;
+ *   * both off is unbonded, which is what the renderer draws.
+ *
+ * The `statedBonds` merge (`SSBOND`) follows the file's bond records, because
+ * that is what it is: a bond the file states.
+ */
+function applyMolBondPolicy(data: MolecularData, molecule: VmdMolecule): void {
+    const fileBonds = molecule.fileBonds;
+    const autoBonds = molecule.autoBonds;
+    if (fileBonds === undefined && autoBonds === undefined) return;
+    const keepFile = fileBonds !== false;
+    const perceive = autoBonds !== false;
+    if (keepFile && perceive) return;
+    if (!keepFile) {
+        // The file's records go first: what is left is the geometry.
+        data.bonds = [];
+        data.hasExplicitBonds = false;
+        data.statedBonds = undefined;
+        if (data.crystal) data.crystal.fileBonds = undefined;
+        if (!perceive) return;
+        data.bonds = detectBonds(data.atoms, data.charge);
+        return;
+    }
+    // `autobonds 0`: only what the file stated survives. A file that states no
+    // bond records has nothing to keep, so the structure is drawn unbonded.
+    if (!data.hasExplicitBonds) {
+        data.bonds = [];
+    }
+    data.statedBonds = undefined;
+    if (data.crystal && !data.crystal.fileBonds) data.crystal.baseBonds = [];
+}
+
+/**
+ * The frame range `mol new … first/last/step` names inside a file that holds
+ * `count` frames.
+ *
+ * The numbers are 0-based and `last` may be -1 for "the last frame", which is
+ * what the toolchain's own scripts write. A range outside the file is clamped
+ * rather than rejected: the frames that do exist are the ones that can be shown,
+ * and the caller reports when the range selects none of them.
+ */
+function frameRangeOf(molecule: VmdMolecule, count: number): { first: number; last: number; step: number } {
+    let first = typeof molecule.firstFrame === 'number' && molecule.firstFrame >= 0 ? molecule.firstFrame : 0;
+    let last = typeof molecule.lastFrame === 'number' && molecule.lastFrame >= 0
+        ? molecule.lastFrame : count - 1;
+    if (first >= count) first = count - 1;
+    if (last >= count) last = count - 1;
+    if (last < first) last = first;
+    const step = typeof molecule.frameStep === 'number' && molecule.frameStep > 0 ? molecule.frameStep : 1;
+    return { first: Math.max(0, first), last: Math.max(0, last), step: step };
+}
+
+// --- The command input port: the host side of one line of input ---
+//
+// The page's port is a dialog with a text field; everything a command *means*
+// is decided here, because a command changes how the structure is drawn and that
+// answer has to be the one the script reader gives. These helpers convert
+// between the payload shapes the page already holds and the rep records the
+// command interpreter reads, and they clamp the view state a command is resolved
+// against to something the document really has.
+
+/** A whole number in `[0, count)`, from a value a message may not have shaped. */
+function clampIndex(value: unknown, count: number): number {
+    const n = typeof value === 'number' && isFinite(value) ? Math.floor(value) : 0;
+    if (count <= 0) return 0;
+    if (n < 0) return 0;
+    if (n >= count) return count - 1;
+    return n;
+}
+
+/** A rep record out of the payload shape the page holds. */
+function repPayloadToRep(rep: {
+    style: string; styleArgs: number[]; colorMode: string; material: string; selection: string;
+    colorArg?: number; scaleMin?: number; scaleMax?: number; hidden?: boolean;
+}): VmdRep {
+    const item: VmdRep = {
+        style: rep.style,
+        styleArgs: rep.styleArgs ? rep.styleArgs.slice() : [],
+        colorMode: rep.colorMode,
+        selection: rep.selection,
+        material: rep.material
+    };
+    if (typeof rep.colorArg === 'number') item.colorArg = rep.colorArg;
+    if (typeof rep.scaleMin === 'number') item.scaleMin = rep.scaleMin;
+    if (typeof rep.scaleMax === 'number') item.scaleMax = rep.scaleMax;
+    if (rep.hidden === true) item.hidden = true;
+    return item;
+}
+
+/** A rep record as the page's own payload shape. */
+function repToPayload(rep: VmdRep, atoms?: CommandAtom[]): VmdRepPayload {
+    const item: VmdRepPayload = {
+        style: rep.style,
+        styleArgs: rep.styleArgs ? rep.styleArgs.slice() : [],
+        colorMode: rep.colorMode,
+        material: rep.material,
+        selection: rep.selection,
+        // The card prints "<n> atoms" per rep. The payload the script reader
+        // builds sets it from the resolved selection; a rep the port changed has
+        // to state it too, or every row the port touches reports "0 atoms".
+        atoms: atoms ? atoms.length : 0
+    };
+    if (typeof rep.colorArg === 'number') item.colorArg = rep.colorArg;
+    if (typeof rep.scaleMin === 'number') item.scaleMin = rep.scaleMin;
+    if (typeof rep.scaleMax === 'number') item.scaleMax = rep.scaleMax;
+    if (rep.hidden === true) item.hidden = true;
+    // The atom count and the per-rep indices come from the same resolver the
+    // script reader uses, so a rep the port added selects exactly what the same
+    // line in the script would, and the card's row can highlight it.
+    if (atoms) {
+        const cover = repAtomCoverage(rep.selection, atoms);
+        item.atoms = cover.atoms;
+        if (cover.indices) item.indices = cover.indices;
+    }
+    return item;
+}
+
+/** A rep record copied, so a command never edits the document's own list. */
+function copyRepRecord(rep: VmdRep): VmdRep {
+    return repPayloadToRep(rep);
+}
+
+/**
+ * The pending rep a `mol representation/color/selection/material` line sets.
+ *
+ * Those four commands change what the *next* `mol addrep` will be, not what is
+ * on screen, so their result carries no effect. The state still has to be
+ * remembered between two lines — a person types them one at a time — and it is
+ * remembered per document, so two panels do not share it.
+ *
+ * This is a re-read of the same line the interpreter just answered, through the
+ * same tokenizer and the same colour-mode/material tables: a second, hand-rolled
+ * split (`text.split(/\s+/)`) disagreed with the interpreter on every quoted or
+ * braced argument, so `mol selection {element C}` stored `element C}` and a
+ * quoted material kept its quotes. The types come from the parser, so the pending
+ * state and the answer can never describe two different reps.
+ */
+function pendingRepOf(text: string, ctx: VmdCommandContext): VmdRep | undefined {
+    const parsed = pendingRepFromLine(text);
+    if (!parsed) return undefined;
+    // The command only sets the *fields it names*; the rest come from the state
+    // the previous lines left, which is what makes the four commands composable.
+    const base = ctx.defaults ? copyRepRecord(ctx.defaults) : {
+        style: 'Lines', styleArgs: [] as number[], colorMode: 'Name',
+        selection: 'all', material: 'Opaque'
+    } as VmdRep;
+    if (parsed.style !== undefined) {
+        base.style = parsed.style;
+        base.styleArgs = parsed.styleArgs || [];
+    }
+    if (parsed.colorMode !== undefined) {
+        base.colorMode = parsed.colorMode;
+        if (parsed.colorArg !== undefined) base.colorArg = parsed.colorArg;
+        else delete base.colorArg;
+    }
+    if (parsed.selection !== undefined) base.selection = parsed.selection;
+    if (parsed.material !== undefined) base.material = parsed.material;
+    return base;
+}
+
 export class MolecularViewerProvider implements vscode.CustomEditorProvider<MolecularDocument> {
     /** The panel showing each open document (one, see the registration). */
     private readonly panels = new Map<MolecularDocument, EditorPanel>();
+    /**
+     * The pending rep of each document's command port: the state
+     * `mol representation/color/selection/material` set, which the next
+     * `mol addrep` copies. Kept per document so two panels never share it, and
+     * dropped when the document is, exactly like the panel that owns it.
+     */
+    private readonly commandDefaults = new Map<MolecularDocument, VmdRep>();
+    /**
+     * The representation list each molecule of a document's command port has
+     * *now*, as the commands have changed it.
+     *
+     * The payload's `reps` is what the script stated; the port can add, delete
+     * and modify reps, and the reference renderer's own commands are cumulative
+     * — `mol addrep` twice leaves two reps, `mol delrep 1` then `mol showrep 0`
+     * addresses the list *after* the deletion. Re-reading the payload on every
+     * line made each command start from the script's original list, so a second
+     * `addrep` replaced the first and a `delrep` was undone by the next command.
+     * The list the page is drawing is therefore kept here, per molecule, and it
+     * is the one every later command is resolved against.
+     *
+     * Keyed by the payload's own molecule index, which is stable: `mol delete`
+     * renumbers what the *page* shows, not the payload's entries.
+     */
+    private readonly commandReps = new Map<MolecularDocument, VmdRep[][]>();
+    /**
+     * The molecules a document's command port has deleted, as indices into the
+     * *script's* own molecule list (as the host parsed it).
+     *
+     * `mol delete` is the one port command that changes *which* molecules exist,
+     * so it cannot be a page-only view state like `mol showrep`: the next
+     * command's `mol <n>` / `mol delete top` has to be numbered against the list
+     * that is really on screen. The host is the authority on that list — it built
+     * the payload — so the deletions are recorded here and the two space
+     * translations happen in `runCommand`.
+     *
+     * Kept per document and dropped with it, exactly like `commandDefaults`.
+     * Cleared by nothing else: a revert or an external reload builds a new panel
+     * and a new document, and a port command is a view state that never reaches
+     * Save, so the file stays what the script wrote.
+     */
+    private readonly deletedMolecules = new Map<MolecularDocument, number[]>();
     private readonly changeEmitter = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<MolecularDocument>>();
     /**
      * Fired once per edit the page makes, so the editor knows the document is
@@ -277,8 +496,24 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
     async revertCustomDocument(document: MolecularDocument, token: vscode.CancellationToken): Promise<void> {
         const fresh = await this.openDocument(document.uri, token);
         document.setContent(fresh);
+        this.forgetCommandState(document);
         const panel = this.panels.get(document);
         if (panel) await panel.reload();
+    }
+
+    /**
+     * Drop what the command port remembers about a document.
+     *
+     * The pending rep, the deleted molecules and the rep lists the port made all
+     * describe *the script that was read*. A revert, an external reload or the
+     * page's own Reload replaces that script, so keeping them would number the
+     * next command against a molecule list — and resolve it against a rep list —
+     * that the file no longer has.
+     */
+    private forgetCommandState(document: MolecularDocument): void {
+        this.commandDefaults.delete(document);
+        this.commandReps.delete(document);
+        this.deletedMolecules.delete(document);
     }
 
     /**
@@ -439,7 +674,15 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             // one selectable molecule in the viewer, and the first one that
             // loads is also the document's structure so Save As, Diff and the
             // editing tools keep working on a real coordinate file.
-            const tclResult = parseTcl(textContent);
+            //
+            // Its `source` chain is expanded first, so a script that keeps its
+            // colours, materials or reps in a second file is read whole. The
+            // expansion is the same include mechanism the LAMMPS, CP2K and
+            // ABINIT readers use (relative paths, a depth cap of 8, a cycle
+            // guard, a warning per file that does not resolve), so an include
+            // that fails is reported on the structure instead of dropping the
+            // colours in silence.
+            const tclResult = parseTcl(parseText);
             // The script is a few kilobytes; the structures it names are the
             // work. One large source (or several that add up) gets the same
             // notification an opened structure does, while a small scene still
@@ -783,8 +1026,7 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
      * are skipped with a warning instead of failing the whole script, and the
      * first one that does load becomes the document's structure.
      */
-    private async loadTclScene(scene: VmdScene, scriptUri: vscode.Uri, reportFraction?: (fraction: number, message?: string) => void): Promise<{
-        payload: VmdPayload;
+    private async loadTclScene(scene: VmdScene, scriptUri: vscode.Uri, reportFraction?: (fraction: number, message?: string) => void): Promise<{        payload: VmdPayload;
         data: MolecularData;
         frames: (LogFrame | OrcaFrame)[];
         optSteps?: OptStep[];
@@ -799,13 +1041,34 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
         const payload: VmdPayload = {
             molecules: [],
             colorScaleMethod: scene.colorScaleMethod || 'RGB',
-            warnings: []
+            // The script's own palette edits (`color change rgb`). The atoms'
+            // resolved colours already carry them, but a port command re-resolves
+            // the rep list, so they have to travel: without them a single
+            // `mol modstyle` would repaint every ColorID rep in the built-in
+            // palette the file explicitly overrode.
+            colorOverrides: scene.colorOverrides ? Object.assign({}, scene.colorOverrides) : undefined,
+            // The camera and depth settings the script states. They are a
+            // starting value only — the View card's controls change them and the
+            // script is never re-read — so a script that opens orthographic with
+            // depth cueing on opens that way here, and a user can still switch.
+            projection: scene.projection,
+            depthCue: scene.depthCue,
+            depthCueStart: scene.depthCueStart,
+            depthCueEnd: scene.depthCueEnd,
+            // Statements in the script itself (a trajectory appended with
+            // `mol addfile`, a molecule hidden with `mol off`, an unresolved Tcl
+            // variable in a path …) travel with the scene so the panel can name
+            // what was not drawn as written.
+            warnings: scene.warnings ? scene.warnings.slice() : []
         };
 
         let first: LoadedStructure | undefined;
 
-        // eggFile candidates are scored and picked once per (directory, structure)
-        // pair, so a multi-molecule script sharing one structure asks a single time.
+        // The egg metadata of each (directory, structure) pair is read once and
+        // reused, so a multi-molecule script sharing one structure does not
+        // re-read it per molecule. Which eggFile* is used is decided inside
+        // readEggMetadata by scoring it against this structure's surface
+        // patches; no prompt is shown.
         const eggMetaCache = new Map<string, Promise<EggMeta | undefined>>();
 
         for (let i = 0; i < scene.molecules.length; i++) {
@@ -817,22 +1080,108 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             }
             const sourceUri = resolveVmdSource(scriptUri, molecule.sourceFile);
             if (!sourceUri) {
-                payload.warnings.push('mol new without a structure file was skipped');
+                payload.warnings.push({
+                    text: 'mol new without a structure file was skipped',
+                    kind: 'file', molecule: i
+                });
                 continue;
             }
             let loaded: LoadedStructure;
             try {
-                loaded = await loadStructureFile(sourceUri);
+                // The `type` the script stated is a hint: a format this loader
+                // knows selects its reader whatever the extension says, and an
+                // unknown one is reported on the structure while the file is
+                // still detected from its extension and content.
+                loaded = await loadStructureFile(sourceUri, molecule.sourceType);
             } catch (e) {
                 const msg = e instanceof Error ? e.message : String(e);
-                payload.warnings.push('could not read ' + molecule.sourceFile + ': ' + msg);
+                payload.warnings.push({
+                    text: 'could not read ' + molecule.sourceFile + ': ' + msg,
+                    kind: 'file', molecule: i
+                });
                 continue;
             }
             if (loaded.error || loaded.data.atoms.length === 0) {
-                payload.warnings.push('no structure found in ' + molecule.sourceFile);
+                payload.warnings.push({
+                    text: 'no structure found in ' + molecule.sourceFile,
+                    kind: 'file', molecule: i
+                });
                 continue;
             }
+            // `mol new … filebonds 0|1` and `autobonds 0|1` decide how the
+            // bonds of this molecule are read: filebonds off drops the file's
+            // own bond records (a PDB `CONECT` table, a MOL2 bond block), and
+            // autobonds off refuses to perceive the ones the file does not
+            // state. Absent means the reference renderer's default — use the
+            // file's bonds, then perceive the rest — which is what the loader
+            // already did.
+            applyMolBondPolicy(loaded.data, molecule);
             if (!first) first = loaded;
+            // The frames the molecule can navigate: the geometry of a structure
+            // file that itself states several (a log opened through a script),
+            // then every `mol addfile` source in the order the script wrote it.
+            // They are xyz-only and read against this structure's atoms, so the
+            // script's colours, sizes and surfaces apply to every frame.
+            const frames: TrajectoryFramePayload[] = [];
+            const frameSources: string[] = [];
+            if (loaded.frames.length > 1) {
+                // `mol new … first/last/step` names the frames of the structure
+                // file itself. A single-frame file ignores the range, exactly as
+                // the reference renderer does; a multi-frame one is read through
+                // it, and a range that keeps one frame still keeps that frame.
+                const range = frameRangeOf(molecule, loaded.frames.length);
+                let kept = 0;
+                for (let fi = range.first; fi <= range.last; fi += range.step) {
+                    const frame = loaded.frames[fi];
+                    if (!frame) continue;
+                    if (frame.atoms.length !== loaded.data.atoms.length) {
+                        payload.warnings.push({
+                            text: molecule.sourceFile + ' has a frame with ' +
+                                frame.atoms.length + ' atoms where the structure has ' +
+                                loaded.data.atoms.length + ': that frame was skipped',
+                            kind: 'file', molecule: i
+                        });
+                        continue;
+                    }
+                    const xyz: number[] = [];
+                    for (const atom of frame.atoms) xyz.push(atom.x, atom.y, atom.z);
+                    const item: TrajectoryFramePayload = {
+                        stepLabel: frame.stepLabel || ('Frame ' + (kept + 1)),
+                        xyz: xyz
+                    };
+                    const meta = frame as {
+                        cell?: number[][]; energy?: number; optStep?: number; scanPoint?: number;
+                    };
+                    if (meta.cell) item.cell = meta.cell;
+                    if (typeof meta.energy === 'number') item.energy = meta.energy;
+                    if (typeof meta.optStep === 'number') item.optStep = meta.optStep;
+                    if (typeof meta.scanPoint === 'number') item.scanPoint = meta.scanPoint;
+                    frames.push(item);
+                    kept++;
+                }
+                if (frames.length > 0) frameSources.push(molecule.sourceFile);
+            } else if (loaded.frames.length === 1 && molecule.firstFrame !== undefined &&
+                (molecule.firstFrame > 0 || (molecule.lastFrame !== undefined && molecule.lastFrame === 0))) {
+                // A single-frame structure with a range that excludes frame 0
+                // names no frame at all. The structure is still on screen — it
+                // is the only geometry the file holds — and the range is
+                // reported rather than silently applied to nothing.
+                payload.warnings.push({
+                    text: 'mol new first ' + molecule.firstFrame +
+                        ' selects no frame of ' + molecule.sourceFile + ', which holds one: ' +
+                        'its only structure is shown',
+                    kind: 'file', molecule: i
+                });
+            }
+            for (const spec of molecule.frameFiles || []) {
+                const result = await loadVmdFrames(scriptUri, spec, loaded.data.atoms.length);
+                for (const note of result.warnings) {
+                    payload.warnings.push({ text: note, kind: 'file', molecule: i });
+                }
+                if (result.frames.length === 0) continue;
+                frames.push(...result.frames);
+                frameSources.push(spec.file);
+            }
             // 只有画 egg 的脚本才需要去找 eggFile/unitfile。
             const wantsEggs = molecule.reps.some(function (r) { return /^surf/i.test(r.style); });
             const eggMeta = wantsEggs ? await readEggMetadata(sourceUri, eggMetaCache, {
@@ -843,7 +1192,7 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             }) : undefined;
             payload.molecules.push(buildVmdMoleculePayload(molecule, loaded.data, scene, function (element) {
                 return ATOM_COLORS[element] || '#FF1493';
-            }, eggMeta));
+            }, eggMeta, frames.length > 0 ? frames : undefined, frameSources.join(', ')));
         }
 
         if (!first) {
@@ -925,6 +1274,13 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             for (const frame of document.frames) viewAtoms += frame.atoms.length;
             if (document.trajectoryFrames) {
                 for (const frame of document.trajectoryFrames) viewAtoms += Math.floor(frame.xyz.length / 3);
+            }
+            // A VMD scene's own trajectories travel inside its payload, and a
+            // long `mol addfile` is just as much work to serialise.
+            if (document.vmdPayload) {
+                for (const molecule of document.vmdPayload.molecules) {
+                    for (const frame of molecule.frames || []) viewAtoms += Math.floor(frame.xyz.length / 3);
+                }
             }
             return viewAtoms >= VIEW_PROGRESS_MIN_ATOMS
                 ? await vscode.window.withProgress({
@@ -1414,6 +1770,10 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             // Whatever the editor was waiting for can no longer be answered.
             bridge.dispose();
             if (this.panels.get(document) === bridge) this.panels.delete(document);
+            // The port's per-document state describes a picture that is going
+            // away; a Map keyed by the document would otherwise hold it (and the
+            // document with it) for the life of the extension host.
+            if (!this.panels.has(document)) this.forgetCommandState(document);
             if (fileWatcher) {
                 fileWatcher.dispose();
                 fileWatcher = undefined;
@@ -1499,6 +1859,7 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                         try {
                             const fresh = await this.openDocument(document.uri, new vscode.CancellationTokenSource().token);
                             document.setContent(fresh);
+                            this.forgetCommandState(document);
                             await reloadPage();
                         } catch (e2: any) {
                             vscode.window.showErrorMessage('Reload failed: ' + (e2 && e2.message ? e2.message : e2));
@@ -1661,7 +2022,11 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                                 warnings: loaded.data.warnings
                             };
                         } else if (diffExt === 'tcl') {
-                            const tclResult = parseTcl(diffText);
+                            // The comparison side reads the script's `source`
+                            // chain too (diffParseText is the expanded text), so
+                            // both halves of a comparison see the same colours a
+                            // script keeps in a second file.
+                            const tclResult = parseTcl(diffParseText);
                             // The script is tiny; the structures it names decide
                             // whether loading them is worth a notification.
                             let tclBytes = 0;
@@ -2385,8 +2750,324 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                 case 'error':
                     vscode.window.showErrorMessage(message.text);
                     break;
+                // --- The command input port ---
+                //
+                // The page owns the box, the history and the keyboard; the host
+                // owns the *meaning* of a command, because a command changes
+                // what the structure is drawn as and that answer has to be the
+                // same one the script reader gives. The page posts the line with
+                // the view state it is looking at (which molecule, which frame),
+                // and gets back an effect to apply plus the sentence to print.
+                case 'vmdCommand': {
+                    const text = typeof message.text === 'string' ? message.text : '';
+                    const view = (message.view && typeof message.view === 'object')
+                        ? message.view as { [key: string]: unknown } : {};
+                    let result: unknown;
+                    try {
+                        result = this.runCommand(document, text, view);
+                    } catch (e: any) {
+                        result = {
+                            command: text.trim(), ok: false,
+                            message: 'the command could not be run: ' + (e && e.message ? e.message : e),
+                            effect: { kind: 'none' }
+                        };
+                    }
+                    post({ command: 'vmdCommandResult', id: message.id, result: result });
+                    break;
+                }
             }
         });
+    }
+
+    /**
+     * Interpret one command line against the document's own structure.
+     *
+     * The state a command is resolved against is the *document's*, not the
+     * page's: the molecule the page says it is showing selects which of the
+     * script's molecules the representation commands address, and the atoms the
+     * selections resolve against are that molecule's atoms as the host parsed
+     * them. The page's edits are deliberately not consulted — a command typed
+     * into the port names a representation of the file, and a selection that
+     * answered differently after every edit would make the port's own history
+     * unreadable.
+     *
+     * The one exception is `select`, whose whole job is to mark atoms *on
+     * screen*: the page resolves that against the atoms it is drawing, with the
+     * selection grammar this host ships, so a structure that was edited in the
+     * view selects what is really there.
+     */
+    private runCommand(
+        document: MolecularDocument,
+        text: string,
+        view: { [key: string]: unknown }
+    ): VmdCommandResult {
+        const scene = document.vmdPayload;
+        // Two numberings meet here. The script's own molecule list is what the
+        // payload was built from; `mol delete` removes entries from what the
+        // page shows (see `deletedMolecules`). Every command is phrased in the
+        // *visible* numbering — the one the molecule selector and the `mol <n>`
+        // message use — and resolved against the payload entry it names.
+        //
+        // The page states its own list (`view.molecules`, the stable payload id
+        // of each molecule it is showing). It is the authority: the page refuses
+        // a deletion it cannot apply (in Diff mode, on a crystal), and its ids are
+        // what keep this host's record from drifting away from the picture when
+        // that happens. `liveMoleculeIndices` is the fallback for a page that
+        // states none — an older page, or a message the harness sent by hand.
+        const alive = this.liveMoleculeIndices(document, view.molecules);
+        const visibleCount = alive.length > 0 ? alive.length : 1;
+        const visibleIndex = clampIndex(view.molecule, visibleCount);
+        const moleculeIndex = alive.length > 0 ? alive[visibleIndex] : 0;
+        const moleculeCount = visibleCount;
+        const payload = scene ? scene.molecules[moleculeIndex] : undefined;
+        const atoms = payload ? payload.atoms : document.data.atoms;
+        const bonds = payload ? payload.bonds : document.data.bonds;
+        const frameCount = payload && payload.frames && payload.frames.length > 0
+            ? payload.frames.length
+            : (document.data.steps && document.data.steps.length > 0
+                ? document.data.steps.length
+                : (document.trajectoryFrames ? document.trajectoryFrames.length : 1));
+        const frameIndex = clampIndex(view.frame, frameCount);
+        // The rep list a representation command is resolved against: the list
+        // the page is drawing (what earlier port commands produced), falling
+        // back to the payload's own for a molecule no command has touched yet.
+        const repState = this.repStateOf(document);
+        const reps = payload
+            ? (repState[moleculeIndex] || payload.reps.map(repPayloadToRep))
+            : undefined;
+        // The pending state's seed is the first molecule the page still shows —
+        // not the script's first, which a `mol delete` may have removed.
+        const visibleMolecules: VmdMolecule[] = [];
+        if (scene) {
+            for (const index of alive) {
+                const molecule = scene.molecules[index];
+                if (!molecule) continue;
+                visibleMolecules.push({
+                    sourceFile: molecule.sourceFile, sourceType: '', label: molecule.label,
+                    reps: molecule.reps.map(repPayloadToRep)
+                });
+            }
+        }
+        const ctx: VmdCommandContext = {
+            atoms: atoms,
+            bonds: bonds,
+            reps: reps,
+            defaults: this.commandDefaults.get(document) || (scene ? defaultRepOf({
+                molecules: visibleMolecules,
+                colorScaleMethod: scene.colorScaleMethod
+            }) : undefined),
+            molecules: moleculeCount,
+            molecule: visibleIndex,
+            frame: frameIndex,
+            frames: frameCount,
+            isScript: !!scene && scene.molecules.length > 0,
+            colorScaleMethod: scene ? scene.colorScaleMethod : undefined
+        };
+        const result = parseCommand(text, ctx);
+
+        // A command that only *sets* the pending rep state changes nothing on
+        // screen, so it is remembered rather than applied: `mol representation
+        // CPK` followed by `mol addrep` is how the reference renderer is told
+        // what to add, and the two commands are often typed separately.
+        if (result.ok && result.effect.kind === 'none') {
+            const pending = pendingRepOf(text, ctx);
+            if (pending) this.commandDefaults.set(document, pending);
+        }
+
+        // A representation command is answered with the drawing properties the
+        // *whole* rep list resolves to, so the page never has to resolve a
+        // selection or a style itself. The list here is the command's result
+        // applied to the document's own reps, which is what the picture becomes.
+        if (result.ok && result.effect.kind === 'reps' && reps) {
+            const next = reps.map(function (r) { return copyRepRecord(r); });
+            applyRepChange(next, result.effect.reps);
+            // The list the command produced is what the page now draws, so it is
+            // what the *next* command is resolved against (the reference
+            // renderer's commands are cumulative).
+            repState[moleculeIndex] = next;
+            // The drawing is resolved against the molecule's *payload* atoms:
+            // those carry the colours and sizes the script already produced, and
+            // a rep the port adds must not re-derive the ones it did not touch.
+            // The script's own colour state travels with it, so a
+            // `color change rgb` override is not silently undone by the first
+            // command that touches any rep.
+            const draw = resolveRepDraw(atoms, bonds, next, {
+                colorScaleMethod: ctx.colorScaleMethod,
+                colorOverrides: scene ? scene.colorOverrides : undefined
+            });
+            const effect: VmdRepsApplied = {
+                kind: 'reps',
+                // `repToPayload` needs the atom count as well as the style: the
+                // Reps card prints it, and a rep with no `indices` is what the
+                // card's own "select this rep's atoms" reads as "all".
+                reps: next.map(function (r) { return repToPayload(r, atoms); }),
+                draw: draw,
+                molecule: visibleIndex
+            };
+            return Object.assign({}, result, { effect: effect });
+        }
+
+        // `mol delete` is the one command that changes which molecules exist.
+        // The interpreter counted them in the *visible* numbering, so its answer
+        // is translated here into the payload's own indices, and the deletion is
+        // recorded before the page is told — the page filters its list by those
+        // ids, and states the result on the next line it sends.
+        if (result.ok && result.effect.kind === 'moleculeDelete') {
+            return Object.assign({}, result, {
+                effect: {
+                    kind: 'moleculeDelete' as const,
+                    molecules: this.applyMoleculeDeletion(
+                        document, result.effect.molecules, alive, visibleIndex)
+                }
+            });
+        }
+        return result;
+    }
+
+    /**
+     * Record a `mol delete` and answer in the payload's own numbering.
+     *
+     * `alive` is the visible-position → payload-index map the command was
+     * resolved against. The interpreter states positions, because that is what
+     * `mol delete 2` and `mol delete top` mean to a reader looking at the
+     * selector; the page's payload is indexed by the script's own `mol new`
+     * order, so the answer is translated here, once.
+     *
+     * The page is told three things and no more: which positions go, which ones
+     * survive, and which survivor to show. The survivors are also stated by
+     * payload index (`survivingIds`), so the page filters its list by identity —
+     * an answer that arrives twice, or after the page has already dropped an
+     * entry, then cannot remove the wrong molecule.
+     */
+    private applyMoleculeDeletion(
+        document: MolecularDocument,
+        change: VmdMoleculeDelete,
+        alive: number[],
+        visibleIndex: number
+    ): VmdMoleculeDelete {
+        const scene = document.vmdPayload;
+        const total = scene ? scene.molecules.length : 1;
+        const gone: number[] = [];
+        for (const position of change.molecules || []) {
+            if (position >= 0 && position < alive.length) {
+                const index = alive[position];
+                if (gone.indexOf(index) < 0) gone.push(index);
+            }
+        }
+        if (gone.length === 0) {
+            // Nothing the list really has. An answer with no deletion at all —
+            // an empty `molecules` is a no-op to the page, where "every position
+            // is gone" would empty the scene.
+            return {
+                molecules: [], surviving: alive.slice(), remaining: alive.length,
+                molecule: 0, survivingIds: alive.slice()
+            };
+        }
+        const previous = this.deletedMolecules.get(document) || [];
+        for (const index of gone) {
+            if (previous.indexOf(index) < 0) previous.push(index);
+        }
+        // A scene emptied by deletions is put back to one molecule. The
+        // interpreter already refuses the deletion that would empty it, so this
+        // is unreachable for a single command — but the record is what the next
+        // command is numbered against, and leaving it describing a scene with no
+        // molecules would make every later line answer "molecule 1 is outside
+        // 1-0".
+        if (total > 1 && previous.length >= total) {
+            previous.length = total - 1;
+        }
+        this.deletedMolecules.set(document, previous);
+        // The survivors are computed from the *page's own list*: `alive` is what
+        // it is showing, and an entry the page dropped earlier is not in it. That
+        // is what keeps an answer about the list the page really has, rather than
+        // about the host's accumulated idea of it.
+        const surviving: number[] = [];
+        const survivingIds: number[] = [];
+        for (let i = 0; i < alive.length; i++) {
+            if (gone.indexOf(alive[i]) < 0) { surviving.push(i); survivingIds.push(alive[i]); }
+        }
+        // Which molecule the page should show afterwards. The molecule on screen
+        // keeps its place when it survives — a deletion elsewhere must not move
+        // the picture the user is looking at — and only when the molecule it was
+        // showing is the one that went does the survivor that took its place
+        // become the answer. That is the rule the page applies itself, stated
+        // here too so the two cannot disagree.
+        const shownId = alive[visibleIndex];
+        const keptAt = survivingIds.indexOf(shownId);
+        const wanted = typeof change.molecule === 'number' && isFinite(change.molecule)
+            ? Math.round(change.molecule) : 0;
+        const target = keptAt >= 0
+            ? keptAt
+            : Math.max(0, Math.min(surviving.length - 1, wanted));
+        return {
+            molecules: change.molecules.slice(),
+            surviving: surviving,
+            remaining: surviving.length,
+            molecule: target,
+            survivingIds: survivingIds
+        };
+    }
+
+    /**
+     * The representation list of each molecule, as the port has *made* it.
+     *
+     * The payload states what the script wrote; a port command changes the list
+     * and the page draws the change. The reference renderer's own `mol`
+     * commands are cumulative (`mol addrep` twice leaves two reps, and a later
+     * `mol delrep 1` numbers the list the earlier command produced), so a line
+     * has to be resolved against the list the page is showing rather than
+     * against the script's original one. Rebuilding it from the payload per line
+     * silently dropped every earlier command's effect.
+     *
+     * The record is per document and per payload molecule index (which a
+     * `mol delete` does not renumber — it renumbers what the *page* shows). It
+     * is dropped when the document is re-read, because that list describes a
+     * script that no longer exists.
+     */
+    private repStateOf(document: MolecularDocument): VmdRep[][] {
+        let state = this.commandReps.get(document);
+        if (!state) {
+            state = [];
+            this.commandReps.set(document, state);
+        }
+        return state;
+    }
+
+    /**
+     * The payload indices of the molecules the page still shows, in order.
+     *
+     * `stated` is the page's own list of stable ids, when it sent one. It is
+     * preferred over the host's own record because the page can refuse a
+     * deletion (Diff mode, a crystal) after the host has already counted it: the
+     * picture is the truth, so a line is answered against what is really there.
+     * An id the payload does not have is dropped rather than trusted — a page
+     * that has moved on cannot name a molecule this document never had.
+     *
+     * For anything that is not a script this is `[0]`: the document is one
+     * structure and there is no list to filter. A scene whose entries have all
+     * been deleted answers `[]`, which `runCommand` reads as "one molecule, index
+     * 0" — the state the document was opened in, so a command still answers
+     * rather than crashing the port.
+     */
+    private liveMoleculeIndices(document: MolecularDocument, stated?: unknown): number[] {
+        const scene = document.vmdPayload;
+        if (!scene || scene.molecules.length === 0) return [0];
+        if (Array.isArray(stated) && stated.length > 0) {
+            const fromPage: number[] = [];
+            for (const value of stated) {
+                if (typeof value !== 'number' || !isFinite(value)) continue;
+                const index = Math.floor(value);
+                if (index < 0 || index >= scene.molecules.length) continue;
+                if (fromPage.indexOf(index) < 0) fromPage.push(index);
+            }
+            if (fromPage.length > 0) return fromPage;
+        }
+        const gone = this.deletedMolecules.get(document);
+        const out: number[] = [];
+        for (let i = 0; i < scene.molecules.length; i++) {
+            if (!gone || gone.indexOf(i) < 0) out.push(i);
+        }
+        return out;
     }
 
     /** Where a Save dialog starts: the folder the structure came from, with the suggested name. */
