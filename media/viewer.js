@@ -4380,16 +4380,31 @@ function applyVmdSegmentVisibility(){
     }
     needsRender=true;
 }
+/**
+ * The surface icon's own state: shown only while the molecule draws patches,
+ * and marked while its list is open.
+ *
+ * The icon is a fixed glyph, not a label, so the *name* of the list ("Eggs" or
+ * "Surfaces") lives in its tooltip and in the list's own head rather than in the
+ * icon's text. That is what lets the rail keep one size whether a script draws
+ * eggs, plain Surf patches or nothing at all.
+ */
 function updateSurfaceButton(){
     var btn=document.getElementById('egg-btn');
     if(!btn)return;
     wireSurfaceButton();
     var list=surfaceSegments();
-    btn.style.display=list.length>0?'inline-block':'none';
-    if(list.length===0)return;
+    var has=list.length>0;
+    btn.hidden=!has;
+    if(!has){btn.classList.remove('on');btn.setAttribute('aria-expanded','false');return}
     var name=surfaceListName(list);
-    btn.textContent=name;
-    btn.title='Show or hide the '+(name==='Eggs'?'eggs':'surface patches');
+    btn.title=(name==='Eggs'?'Eggs':'Surfaces')+' ('+list.length+')'+
+        (panelMinState.egg?'':' - click to open');
+    btn.setAttribute('aria-label',name);
+    var open=!!(document.getElementById('egg-panel')&&
+        document.getElementById('egg-panel').classList.contains('show'));
+    btn.classList.toggle('on',open);
+    btn.setAttribute('aria-expanded',open?'true':'false');
 }
 function updateSurfacePanelState(list){
     var panel=document.getElementById('egg-panel');
@@ -4418,14 +4433,13 @@ function rebuildSurfacePanel(){
     var list=surfaceSegments();
     updateSurfaceButton();
     if(list.length===0){
-        // The current molecule draws no patches: no panel, no chip, choices
+        // The current molecule draws no patches: no panel, no icon, choices
         // forgotten.
         panel.classList.remove('show');
-        var chip0=document.getElementById('egg-reopen');
-        if(chip0)chip0.classList.remove('show');
         vmdHiddenSegments={};
         surfaceSoloSeg=-1;
         surfaceHoverSeg=-1;
+        updateSurfaceButton();
         return;
     }
     // A Solo that no longer names a listed patch ends: a structure change can
@@ -4498,15 +4512,10 @@ function rebuildSurfacePanel(){
         if(grouped)html+='</div>';
     }
     panel.innerHTML=html;
-    // The chip folding the list carries the same name as the panel.
-    var chip=document.getElementById('egg-reopen');
-    if(chip){
-        chip.textContent=name;
-        chip.title=name==='Eggs'?'Open the egg list':'Open the surface list';
-    }
     // A minimized list stays folded while the structure is rebuilt underneath
-    // it; only an explicit open (the toolbar button or the chip) unfolds it.
+    // it; only an explicit open (the rail's icon) unfolds it.
     panel.classList.toggle('show',!panelMinState.egg);
+    updateSurfaceButton();
     var boxes=panel.querySelectorAll('input[type=checkbox]');
     for(var b=0;b<boxes.length;b++){
         boxes[b].addEventListener('change',function(ev){
@@ -4644,6 +4653,7 @@ function openSurfacePanel(){
     panelMinState.egg=false;
     rebuildSurfacePanel();
     layoutPanels();
+    updateSurfaceButton();
 }
 var surfaceBtnWired=false;
 function wireSurfaceButton(){
@@ -4651,9 +4661,25 @@ function wireSurfaceButton(){
     var btn=document.getElementById('egg-btn');
     if(!btn)return;
     surfaceBtnWired=true;
-    // 工具栏按钮永远"打开"面板 (幂等): 关闭只由面板内的 × 负责, 这样任何
-    // 时候都有地方可以再打开。重复点击只是刷新面板内容。
-    btn.addEventListener('click',function(){openSurfacePanel()});
+    // The icon toggles its list: a click opens it, a second click folds it away
+    // again. That is what makes the icon a control of its own rather than a
+    // one-way door — the list's own × does the same thing, so a reader who
+    // opened it can shut it from either end.
+    btn.addEventListener('click',function(){toggleSurfacePanel()});
+}
+
+/** Open the surface list, or fold it away when it is already open. */
+function toggleSurfacePanel(){
+    var panel=document.getElementById('egg-panel');
+    if(panel&&panel.classList.contains('show')&&!panelMinState.egg){
+        panelMinState.egg=true;
+        panel.classList.remove('show');
+        syncPanelChips();
+        layoutPanels();
+        updateSurfaceButton();
+        return;
+    }
+    openSurfacePanel();
 }
 
 // ===== Scalar colour legend =====
@@ -4806,6 +4832,31 @@ function truncateText(text,max){
     if(text.length<=max)return text;
     return text.substring(0,max-1)+'…';
 }
+/**
+ * The representation icon's own state: shown only while the molecule on screen
+ * is a script that states representations, and marked while its card is open.
+ *
+ * The icon is a fixed glyph, so the count and the fact that the card can be
+ * opened live in its tooltip; the card itself names the recipe.
+ */
+function updateRepButton(){
+    var btn=document.getElementById('rep-btn');
+    if(!btn)return;
+    wireRepButton();
+    var m=(VMD&&VMD.molecules[vmdMolIdx])||null;
+    var reps=(m&&m.reps)||[];
+    var listable=!!(m&&reps.length>0);
+    btn.hidden=!listable;
+    if(!listable){btn.classList.remove('on');btn.setAttribute('aria-expanded','false');return}
+    var panel=document.getElementById('rep-panel');
+    var open=!!(panel&&panel.classList.contains('show'));
+    btn.title='Representations ('+reps.length+')'+(open?'':' - click to open');
+    var shown=0;
+    for(var i=0;i<reps.length;i++)if(vmdRepShown(i,reps[i]))shown++;
+    btn.setAttribute('aria-label','Representations, '+shown+' of '+reps.length+' shown');
+    btn.classList.toggle('on',open);
+    btn.setAttribute('aria-expanded',open?'true':'false');
+}
 function rebuildRepPanel(){
     var panel=document.getElementById('rep-panel');
     var btn=document.getElementById('rep-btn');
@@ -4814,15 +4865,13 @@ function rebuildRepPanel(){
     var reps=(m&&m.reps)||[];
     // A structure that is not a script has no representations to list, and a
     // script that adds none keeps the viewer's own default drawing: neither
-    // gets a card, a chip or a toolbar button.
+    // gets a card or an icon.
     var listable=!!(m&&reps.length>0);
-    btn.style.display=listable?'inline-block':'none';
     if(!listable){
         panel.classList.remove('show');
-        var chip0=document.getElementById('rep-reopen');
-        if(chip0)chip0.classList.remove('show');
         vmdRepHidden={};
         vmdRepSolo=-1;
+        updateRepButton();
         return;
     }
     // A Solo that no longer names a rep (the molecule changed under it) ends.
@@ -4861,12 +4910,8 @@ function rebuildRepPanel(){
     }
     html+='</div>';
     panel.innerHTML=html;
-    var chip=document.getElementById('rep-reopen');
-    if(chip){
-        chip.textContent='Reps';
-        chip.title='Open the representation list ('+reps.length+')';
-    }
     panel.classList.toggle('show',!panelMinState.rep);
+    updateRepButton();
     // The checkbox hides or shows exactly its own representation. It is the
     // page's own view state: `mol showrep` already ran on the host, and nothing
     // here writes back to the document.
@@ -4959,6 +5004,7 @@ function openRepPanel(){
     panelMinState.rep=false;
     rebuildRepPanel();
     layoutPanels();
+    updateRepButton();
 }
 // The picture follows the card: a hidden rep contributes nothing (its atoms
 // lose their sphere and its patches are hidden), which is what `mol showrep
@@ -5088,7 +5134,23 @@ function wireRepButton(){
     var btn=document.getElementById('rep-btn');
     if(!btn)return;
     repBtnWired=true;
-    btn.addEventListener('click',function(){openRepPanel()});
+    // The icon toggles its card: a click opens it, a second click folds it away.
+    // The card's own × does the same, so either end can shut it.
+    btn.addEventListener('click',function(){toggleRepPanel()});
+}
+
+/** Open the representation card, or fold it away when it is already open. */
+function toggleRepPanel(){
+    var panel=document.getElementById('rep-panel');
+    if(panel&&panel.classList.contains('show')&&!panelMinState.rep){
+        panelMinState.rep=true;
+        panel.classList.remove('show');
+        syncPanelChips();
+        layoutPanels();
+        updateRepButton();
+        return;
+    }
+    openRepPanel();
 }
 // The card is part of what a molecule switch replaces: the rows, the Solo and
 // the hidden set all describe the molecule that was on screen.
@@ -6180,7 +6242,7 @@ var currentMode='view';
 // it, and syncPanelChips() is the one place that turns the flags (plus the
 // mode and the loaded data) into display, so a panel and its chip can never
 // both be visible and neither can be lost.
-var panelMinState={crystal:false,egg:false,rep:false,view:false,bake:false,select:false,neigh:false,rotate:false,xrd:false,cav:false};
+var panelMinState={crystal:false,egg:false,rep:false,scale:false,view:false,bake:false,select:false,neigh:false,rotate:false,xrd:false,cav:false};
 var selectedAtoms=[];
 var originalCoords=null;
 // The snapshot a measurement dialog pushed when it opened. Its Cancel and its
@@ -9021,11 +9083,787 @@ function hideFileNotice(){
     if(close)close.addEventListener('click',function(){hideFileNotice()});
 })();
 
+// ===== Command input port =====
+//
+// A small box for the reference renderer's own commands, so a reader can ask for
+// something the script does not say ("draw this as CPK", "select the backbone",
+// "turn the depth cue on") without editing the file or hunting for the toolbar
+// button that hides it.
+//
+// The port is deliberately thin: it owns the dialog, the history, the
+// completions and the keyboard, and it owns *no* command semantics. A line is
+// posted to the host, which interprets it against the document's own structure
+// and answers with an effect; this block applies that effect with the very
+// functions the toolbar and the View card call. That split is what makes a
+// command mean exactly what the corresponding control means - `display style
+// CPK` calls setDisplayStyle, `axes location off` hides the indicator the View
+// card toggles - instead of a second implementation that could drift away.
+//
+// The one command resolved here is `select`: it marks atoms *on screen*, so it
+// is resolved against the atoms being drawn (after any edit), with the selection
+// grammar the host ships as source. Everything else is the host's answer.
+//
+// The scalar colouring a `color Occupancy` command turns on lives outside this
+// block, above every reader: the scene build reads it through
+// commandScalarColorOf on the first rebuild after the command.
+var commandScalarOn=false;
+var commandScalarMode='Occupancy';
+var commandScalarRange=null;
+function commandScalarColorOf(a){
+    if(!commandScalarOn||!commandScalarRange)return null;
+    var v=a?(a[commandScalarMode==='Occupancy'?'occupancy':'beta']):null;
+    if(typeof v!=='number'||!isFinite(v))return null;
+    return scalarColor(v,commandScalarRange.lo,commandScalarRange.hi);
+}
+(function(){
+    var overlay=document.getElementById('cmd-overlay');
+    var inputEl=document.getElementById('cmd-input');
+    var runEl=document.getElementById('cmd-run');
+    var closeEl=document.getElementById('cmd-close');
+    var suggestEl=document.getElementById('cmd-suggest');
+    var outputEl=document.getElementById('cmd-output');
+    if(!overlay||!inputEl||!outputEl)return;
+
+    // The table the host shipped: what it accepts and how each command is
+    // spelled. The help and the completions are built from it, so a command the
+    // host refuses can never be offered here as one it accepts. The port's two
+    // payloads ride inside the data block (see page.ts), so a page built by a
+    // host that shipped neither simply has no port rather than half of one.
+    var HOST=(window.__MV_HOST__||{});
+    var PORT=(HOST.data&&HOST.data.port)||{};
+    var TABLE=PORT.commands||[];
+    // The selection grammar, as the host ships it: a `select` line is resolved
+    // here against the atoms on screen, and it has to mean what the host's own
+    // resolver means. A page that could not evaluate the source asks the host
+    // instead, which resolves the same expression against the file.
+    var SELECT=null;
+    try{
+        if(typeof PORT.selection==='string'&&PORT.selection!=='')SELECT=new Function('return '+PORT.selection)();
+    }catch(e){SELECT=null}
+    // A host that shipped no table offers no box: the button hides itself and
+    // the shortcut does nothing, rather than opening a field that cannot run.
+    if(TABLE.length===0)return;
+
+    // The history is a ring: the port is a scratchpad, and a hundred lines is
+    // more than one session of it ever holds. `histPos` walks it with the arrow
+    // keys; -1 is "the line being typed", which is restored when the walk comes
+    // back to the bottom.
+    var HIST_MAX=100;
+    var history=[];
+    var histPos=-1;
+    var draft='';
+    var nextId=0;
+    var pending={};             // request id -> the timer that gives up on it
+    var busy=false;             // a command is in flight: Enter waits for it
+    var lastRequest=0;          // the id of the newest line sent
+    var suggestRows=[];         // the rows currently drawn in #cmd-suggest
+    var suggestSel=-1;          // which row the arrow keys are on
+    var isOpen=false;
+
+    /** Whether the port is on screen. Read by the page's `modalOpen`. */
+    function portOpen(){return isOpen}
+
+    /**
+     * One line in the output log.
+     *
+     * `kind` is `cmd` for the line as typed, `ok`/`bad`/`warn` for an answer,
+     * `note` for anything else. A `cmd` row is clickable: clicking it puts the
+     * line back in the field, which is what makes the log a place to work from
+     * rather than a transcript to read.
+     */
+    function writeLine(text,kind){
+        var row=document.createElement('div');
+        row.className='co-row'+(kind?' co-'+kind:'');
+        row.textContent=text;
+        if(kind==='cmd'){
+            row.title='Click to put this command back in the box';
+            row.addEventListener('click',function(){
+                // The echo carries the prompt (`> mol addrep`); the field must
+                // get the line alone, or pressing Enter again would send the
+                // prompt along with it.
+                inputEl.value=text.replace(/^>\s*/,'');
+                inputEl.focus();
+                inputEl.setSelectionRange(inputEl.value.length,inputEl.value.length);
+            });
+        }
+        outputEl.appendChild(row);
+        outputEl.scrollTop=outputEl.scrollHeight;
+        // The log is a scratchpad, not a file: the oldest lines go once it is
+        // long enough that scrolling back would be the only way to read them.
+        while(outputEl.childNodes.length>400)outputEl.removeChild(outputEl.firstChild);
+    }
+
+    /** A group heading and its commands, for `help`. */
+    function writeHelp(word){
+        var any=false;
+        for(var g=0;g<TABLE.length;g++){
+            var group=TABLE[g];
+            var items=[];
+            for(var i=0;i<group.items.length;i++){
+                var item=group.items[i];
+                if(!word||item.usage.toLowerCase().indexOf(word)>=0||
+                    item.text.toLowerCase().indexOf(word)>=0)items.push(item);
+            }
+            if(items.length===0)continue;
+            any=true;
+            var head=document.createElement('div');
+            head.className='co-group';
+            head.textContent=group.group;
+            outputEl.appendChild(head);
+            for(var j=0;j<items.length;j++){
+                var usage=document.createElement('div');
+                usage.className='co-row co-help';
+                var code=document.createElement('span');
+                code.className='co-usage';
+                code.textContent=items[j].usage;
+                usage.appendChild(code);
+                usage.appendChild(document.createTextNode('  '+items[j].text));
+                outputEl.appendChild(usage);
+            }
+        }
+        if(!any)writeLine('No command mentions "'+word+'". Type `help` for the whole list.','note');
+        outputEl.scrollTop=outputEl.scrollHeight;
+    }
+
+    /** Every command of the table, flattened, with the group it belongs to. */
+    var FLAT=(function(){
+        var out=[];
+        for(var g=0;g<TABLE.length;g++){
+            for(var i=0;i<TABLE[g].items.length;i++)out.push({group:TABLE[g].group,item:TABLE[g].items[i]});
+        }
+        return out;
+    })();
+
+    /**
+     * The commands a partially typed line could still become.
+     *
+     * The match is on whole words, and the last typed word may be a prefix:
+     * `mol mod` finds `mol modstyle`/`mol modcolor`/..., `display dep` finds the
+     * depth-cue forms, and `mol c` finds `mol color` but *not* `mol modcolor`
+     * (a substring match would offer it, and taking it would replace what the
+     * reader typed). An empty line offers nothing (the placeholder already says
+     * what to type) and a line that matches nothing hides the list rather than
+     * showing an empty box.
+     */
+    function suggestionsFor(text){
+        var typed=(text||'').trim().toLowerCase();
+        if(typed==='')return [];
+        var words=typed.split(/\s+/);
+        var out=[];
+        for(var i=0;i<FLAT.length;i++){
+            var usage=FLAT[i].item.usage.toLowerCase().split(/\s+/);
+            var at=0,ok=true;
+            for(var w=0;w<words.length;w++){
+                var found=-1;
+                for(var u=at;u<usage.length;u++){
+                    var token=usage[u];
+                    // The last typed word is the one still being written, so it
+                    // matches a prefix; every earlier one had to be finished.
+                    var hit=(w===words.length-1)?token.indexOf(words[w])===0:token===words[w];
+                    if(hit){found=u;break}
+                }
+                if(found<0){ok=false;break}
+                at=found+1;
+            }
+            if(ok)out.push(FLAT[i]);
+            if(out.length>=8)break;
+        }
+        return out;
+    }
+
+    /** A usage line without its `<placeholders>` and `[options]`: as it can run. */
+    function bareUsage(usage){
+        return usage.replace(/\s*<[^>]*>/g,'').replace(/\s*\[[^\]]*\]/g,'').replace(/\s+/g,' ').trim();
+    }
+
+    /** Draw the completion list for what is in the field. */
+    function renderSuggestions(){
+        var rows=suggestionsFor(inputEl.value);
+        suggestRows=rows;
+        suggestSel=-1;
+        suggestEl.innerHTML='';
+        if(rows.length===0){
+            suggestEl.classList.remove('show');
+            inputEl.setAttribute('aria-expanded','false');
+            return;
+        }
+        for(var i=0;i<rows.length;i++){
+            var row=document.createElement('div');
+            row.className='cs-row';
+            row.setAttribute('role','option');
+            row.setAttribute('data-idx',String(i));
+            var usage=document.createElement('span');
+            usage.className='cs-usage';
+            usage.textContent=rows[i].item.usage;
+            var text=document.createElement('span');
+            text.className='cs-text';
+            text.textContent=rows[i].item.text;
+            row.appendChild(usage);
+            row.appendChild(text);
+            // A click takes the command into the field (placeholders dropped),
+            // which is the fastest way from "I remember it exists" to "it ran":
+            // the reader then edits the arguments and presses Enter.
+            row.addEventListener('mousedown',function(ev){
+                ev.preventDefault();
+                var idx=parseInt(this.getAttribute('data-idx'),10);
+                if(isNaN(idx)||!suggestRows[idx])return;
+                inputEl.value=bareUsage(suggestRows[idx].item.usage);
+                inputEl.focus();
+                inputEl.setSelectionRange(inputEl.value.length,inputEl.value.length);
+                renderSuggestions();
+            });
+            suggestEl.appendChild(row);
+        }
+        suggestEl.classList.add('show');
+        inputEl.setAttribute('aria-expanded','true');
+    }
+
+    /** Move the highlight in the completion list, wrapping at both ends. */
+    function moveSuggestion(delta){
+        if(suggestRows.length===0)return false;
+        var next=suggestSel+delta;
+        if(next<0)next=suggestRows.length-1;
+        if(next>=suggestRows.length)next=0;
+        suggestSel=next;
+        var rows=suggestEl.querySelectorAll('.cs-row');
+        for(var i=0;i<rows.length;i++)rows[i].classList.toggle('cs-on',i===suggestSel);
+        if(rows[suggestSel]&&rows[suggestSel].scrollIntoView)rows[suggestSel].scrollIntoView({block:'nearest'});
+        return true;
+    }
+
+    /** Take the highlighted completion into the field. */
+    function acceptSuggestion(){
+        if(suggestSel<0||!suggestRows[suggestSel])return false;
+        inputEl.value=bareUsage(suggestRows[suggestSel].item.usage);
+        inputEl.setSelectionRange(inputEl.value.length,inputEl.value.length);
+        renderSuggestions();
+        return true;
+    }
+
+    /** The view state a command is resolved against, as the host needs it. */
+    function viewState(){
+        return {
+            molecule:(typeof vmdMolIdx==='number'?vmdMolIdx:0),
+            frame:(typeof currentFrame==='number'?currentFrame:0)
+        };
+    }
+
+    /** Show the box, with the field focused and its contents selected. */
+    function openPort(seed){
+        if(isOpen)return;
+        isOpen=true;
+        overlay.classList.add('show');
+        renderSuggestions();
+        inputEl.focus();
+        inputEl.select();
+        if(typeof seed==='string'&&seed!==''){
+            inputEl.value=seed;
+            inputEl.setSelectionRange(seed.length,seed.length);
+            renderSuggestions();
+        }
+    }
+
+    /** Hide the box and hand the keyboard back to the page. */
+    function closePort(){
+        if(!isOpen)return;
+        isOpen=false;
+        overlay.classList.remove('show');
+        suggestEl.classList.remove('show');
+        inputEl.classList.remove('cmd-bad');
+        inputEl.setAttribute('aria-expanded','false');
+        needsRender=true;
+    }
+
+    /** The message the status bar shows when a command finishes. */
+    function say(text){
+        if(typeof text!=='string'||text==='')return;
+        if(modeInfoEl)modeInfoEl.textContent=text;
+    }
+
+    /**
+     * Apply the effect the host answered with.
+     *
+     * Every branch calls the function the matching control calls, so a command
+     * and a click can never do different things. The branches are guarded: an
+     * effect that arrives for a state the page has left is dropped rather than
+     * applied to the wrong structure.
+     */
+    function applyEffect(effect){
+        if(!effect||typeof effect!=='object')return;
+        var kind=effect.kind;
+        if(kind==='view'){
+            var v=effect.view||{};
+            if(typeof v.style==='string'&&v.style!==''&&typeof setDisplayStyle==='function')setDisplayStyle(v.style);
+            if(typeof v.projection==='string'&&typeof setProjection==='function')setProjection(v.projection);
+            if(typeof v.depthCue==='boolean'&&typeof setDepthCue==='function')setDepthCue(v.depthCue);
+            var fogChanged=false;
+            if(typeof v.depthCueStart==='number'){depthCueStart=v.depthCueStart;fogChanged=true}
+            if(typeof v.depthCueEnd==='number'){depthCueEnd=v.depthCueEnd;fogChanged=true}
+            if(fogChanged&&typeof syncDepthCue==='function'){syncDepthCue();needsRender=true}
+            if(typeof v.background==='string'&&v.background!==''){
+                try{
+                    scene.background=new THREE.Color(v.background);
+                    if(typeof syncFogColor==='function')syncFogColor();
+                    needsRender=true;
+                }catch(e){}
+            }
+            if(typeof v.axes==='boolean'){
+                var axesEl=document.getElementById('axes-indicator');
+                if(axesEl)axesEl.style.display=v.axes?'block':'none';
+            }
+            if(typeof layoutPanels==='function')layoutPanels();
+            return;
+        }
+        if(kind==='camera'){
+            var c=effect.camera||{};
+            if(typeof c.scaleBy==='number'&&c.scaleBy>0){
+                camDist=Math.max(1,Math.min(500,camDist*c.scaleBy));
+                if(diffMode)diffCamDist=Math.max(1,Math.min(500,diffCamDist*c.scaleBy));
+                camera.position.set(0,0,camDist);
+                needsRender=true;
+            }
+            if(c.rotate&&typeof c.rotate.degrees==='number'){
+                var rad=c.rotate.degrees*Math.PI/180;
+                var axis=new THREE.Vector3(c.rotate.axis==='x'?1:0,c.rotate.axis==='y'?1:0,c.rotate.axis==='z'?1:0);
+                var q=new THREE.Quaternion().setFromAxisAngle(axis,rad);
+                rotQuat.premultiply(q);rotQuat.normalize();
+                if(typeof updateTransform==='function')updateTransform();
+                needsRender=true;
+            }
+            if(c.translate&&typeof c.translate.dx==='number'&&typeof c.translate.dy==='number'){
+                panX+=c.translate.dx;panY+=c.translate.dy;
+                if(typeof updateTransform==='function')updateTransform();
+                needsRender=true;
+            }
+            if(c.reset===true){
+                var resetBtn=document.getElementById('reset-btn');
+                if(resetBtn)resetBtn.click();
+                needsRender=true;
+            }
+            return;
+        }
+        if(kind==='frame'){
+            if(effect.frame&&typeof effect.frame.step==='number')stepFrame(effect.frame.step);
+            else if(typeof effect.frame==='number')switchFrame(effect.frame);
+            return;
+        }
+        if(kind==='molecule'){
+            if(typeof effect.molecule==='number')switchMolecule(effect.molecule);
+            return;
+        }
+        if(kind==='select'){
+            applyCommandSelection(effect.indices,effect.expression);
+            return;
+        }
+        if(kind==='scalar'){
+            applyCommandScalar(effect.scalar||{});
+            return;
+        }
+        if(kind==='reps'){
+            applyCommandReps(effect);
+            return;
+        }
+    }
+
+    /**
+     * Mark the atoms a `select` line names.
+     *
+     * `indices === null` is the whole structure, which is what the selection
+     * grammar answers for `all` and for an expression that covers every atom.
+     * The mark is the page's ordinary selection, so the measurement tools,
+     * Delete, MM and Copy act on it exactly as if it had been clicked.
+     */
+    function applyCommandSelection(indices,expression){
+        if(typeof selectedAtoms==='undefined')return;
+        if(indices===null){
+            if(typeof selectAllAtoms==='function')selectAllAtoms();
+            return;
+        }
+        selectedAtoms=indices.slice();
+        originalCoords=null;
+        if(typeof highlightSelected==='function')highlightSelected();
+        if(typeof mmSelectionChanged==='function')mmSelectionChanged();
+        var n=selectedAtoms.length;
+        if(selInfoEl)selInfoEl.textContent='Selected: '+(typeof formatAtomList==='function'
+            ?formatAtomList(selectedAtoms):n+' atoms')+' ('+n+' atom'+(n===1?'':'s')+')';
+        needsRender=true;
+    }
+
+    /**
+     * Colour the whole structure from a per-atom scalar.
+     *
+     * Beta is the page's own Beta colouring (the toolbar's button), which reads
+     * its range from the atoms on screen; a stated range fixes the two ends.
+     * Occupancy has no toolbar equivalent, so it is kept in the state declared
+     * above this block, which the scene build reads through commandScalarColorOf
+     * - one colour map at a time, which is the rule the page already applies
+     * between Beta and the charge map.
+     */
+    function applyCommandScalar(scalar){
+        var mode=scalar.mode;
+        var hasRange=typeof scalar.min==='number'&&typeof scalar.max==='number';
+        if(mode==='Beta'){
+            if(typeof applyBetaColoring!=='function')return;
+            commandScalarOn=false;
+            if(hasRange)betaRangeUsed={lo:scalar.min,hi:scalar.max};
+            applyBetaColoring(true);
+            return;
+        }
+        if(mode==='Occupancy'){
+            if(typeof betaColorOn!=='undefined'&&betaColorOn){
+                // The two switches would both claim the sphere, and the last one
+                // to run would win silently: the toolbar's Beta colouring ends.
+                betaColorOn=false;
+                var bb=document.getElementById('beta-btn');
+                if(bb)bb.classList.remove('active');
+            }
+            commandScalarOn=true;
+            commandScalarMode='Occupancy';
+            commandScalarRange=hasRange?{lo:scalar.min,hi:scalar.max}:occupancyRangeOf();
+            if(!commandScalarRange){
+                commandScalarOn=false;
+                writeLine('this structure states no occupancy: there is nothing to colour','bad');
+                return;
+            }
+            if(typeof rebuildScene==='function')rebuildScene(!!TRAJ_FRAMES);
+            needsRender=true;
+            return;
+        }
+    }
+
+    /** The occupancy range the structure actually states, or null. */
+    function occupancyRangeOf(){
+        var lo=Infinity,hi=-Infinity,any=false;
+        for(var i=0;i<MD.atoms.length;i++){
+            var o=MD.atoms[i].occupancy;
+            if(typeof o==='number'&&isFinite(o)){any=true;if(o<lo)lo=o;if(o>hi)hi=o}
+        }
+        return any&&hi>lo?{lo:lo,hi:hi}:null;
+    }
+
+    /**
+     * Apply a representation command's answer: the rep list and the drawing it
+     * resolves to.
+     *
+     * The page's own copy of the molecule's reps is replaced (so the card lists
+     * what the command produced), the payload's per-atom drawing is replaced
+     * with the resolved one (so the spheres and sticks really change), and the
+     * scene is rebuilt through the one path every other edit uses. Nothing is
+     * written back to the document: the port is a view state, exactly as the
+     * card's own rep checkboxes are, and Save As still writes the file's
+     * structure.
+     */
+    function applyCommandReps(effect){
+        if(!VMD||!VMD.molecules[vmdMolIdx])return;
+        var idx=typeof effect.molecule==='number'?effect.molecule:vmdMolIdx;
+        if(idx!==vmdMolIdx)return;      // the molecule changed while it was in flight
+        var m=VMD.molecules[idx];
+        if(!m||!effect.reps)return;
+        var draw=effect.draw||null;
+        // The card's own hide/show choices are keyed by rep index, and a command
+        // that deletes or reorders reps makes those keys describe other rows, so
+        // they are dropped rather than applied to the wrong ones.
+        if(typeof resetRepPanelState==='function')resetRepPanelState();
+        m.reps=effect.reps;
+        if(draw&&m.atoms){
+            for(var i=0;i<m.atoms.length;i++){
+                var src=m.atoms[i];
+                if(!src)continue;
+                // The visibility pass re-reads these from the payload's own
+                // records, so the resolved values are written where it reads
+                // them: the atom's script-derived drawing fields.
+                if(typeof draw.atomScales[i]==='number')src.vmdScale=draw.atomScales[i];
+                else delete src.vmdScale;
+                if(draw.atomColors[i])src.color=draw.atomColors[i];
+                if(typeof draw.atomRadii[i]==='number')src.vmdRadius=draw.atomRadii[i];
+                else delete src.vmdRadius;
+                if(draw.atomCpk[i])src.vmdCpk=true;
+                else delete src.vmdCpk;
+                if(typeof draw.atomOpacity[i]==='number')src.vmdOpacity=draw.atomOpacity[i];
+                else delete src.vmdOpacity;
+            }
+            if(m.bonds){
+                for(var b=0;b<m.bonds.length;b++){
+                    var bond=m.bonds[b];
+                    if(!bond)continue;
+                    if(typeof draw.bondRadii[b]==='number')bond.vmdR=draw.bondRadii[b];
+                    else delete bond.vmdR;
+                    if(typeof draw.bondOpacity[b]==='number')bond.vmdOpacity=draw.bondOpacity[b];
+                    else delete bond.vmdOpacity;
+                }
+            }
+            if(draw.legend)m.legend=draw.legend;
+            else delete m.legend;
+        }
+        // The atoms on screen are a copy of the payload's (see vmdCopyRecords),
+        // so the new drawing has to be pushed into them: the visibility pass is
+        // what normally does it, and it also has to run so a rep the command hid
+        // stops being drawn.
+        if(typeof applyVmdRepVisibility==='function')applyVmdRepVisibility();
+        else if(typeof rebuildScene==='function')rebuildScene(!!TRAJ_FRAMES);
+        if(typeof rebuildRepPanel==='function')rebuildRepPanel();
+        if(typeof updateMolInfo==='function')updateMolInfo();
+        needsRender=true;
+        if(typeof layoutPanels==='function')layoutPanels();
+    }
+
+    /**
+     * Send one line to the host.
+     *
+     * The answer is matched to its request by id: the box is not modal to the
+     * host's message loop, and a slow command must not have its answer printed
+     * over a newer one. `busy` holds the next Enter until the answer arrives,
+     * which is what keeps the log in the order the commands were typed.
+     */
+    function runCommand(text){
+        var line=(text||'').trim();
+        if(line==='')return;
+        if(busy){
+            say('The previous command is still running');
+            return;
+        }
+        // The echo is what makes the log read as a terminal transcript: the
+        // prompt, then the line as it was run. The prompt is the same one the
+        // field shows, so a line copied out of the log looks like the line that
+        // was typed.
+        writeLine('> '+line,'cmd');
+        rememberLine(line);
+        inputEl.value='';
+        renderSuggestions();
+        // `help` is answered here, from the table the host shipped: the text is
+        // the host's own, and asking for it over the channel would be a round
+        // trip for a string this page already holds.
+        var tokens=line.split(/\s+/);
+        var verb=(tokens[0]||'').toLowerCase();
+        if(verb==='help'||verb==='?'){
+            writeHelp((tokens[1]||'').toLowerCase());
+            say('Command help');
+            return;
+        }
+        // A `select` line is resolved here, against the atoms on screen, so an
+        // edited structure selects what is really there. The grammar is the
+        // host's own source; a page that could not evaluate it asks the host
+        // instead, which resolves the same expression against the file.
+        if(verb==='select'&&SELECT&&typeof SELECT.resolveSelection==='function'){
+            var expr=line.replace(/^\s*select\b/i,'').replace(/^\{|\}$/g,'').trim();
+            if(expr===''){
+                writeLine('select needs a selection expression','bad');
+                say('Command refused: select needs a selection expression');
+                return;
+            }
+            var resolved=SELECT.resolveSelection(expr,selectionAtomsForCommand());
+            applyCommandSelection(resolved.indices,expr);
+            var count=resolved.indices===null?MD.atoms.length:resolved.indices.length;
+            writeLine(count===0
+                ?'the selection "'+expr+'" covers no atom of this structure'
+                :'selected '+count+' atom'+(count===1?'':'s')+' ('+expr+')',
+                count===0?'bad':'ok');
+            if(resolved.warning)writeLine(resolved.warning,'warn');
+            say('Command: selected '+count+' atom'+(count===1?'':'s'));
+            return;
+        }
+        busy=true;
+        var id=++nextId;
+        lastRequest=id;
+        // A host that never answers (a panel that lost its bridge) must not
+        // leave the box refusing every later line: the wait is bounded, and the
+        // message says what happened rather than leaving the prompt silent.
+        pending[id]=setTimeout(function(){
+            if(!pending[id])return;
+            delete pending[id];
+            busy=false;
+            writeLine('the extension host did not answer: reopen the view and try again','bad');
+        },15000);
+        vscodeApi.postMessage({command:'vmdCommand',id:id,text:line,view:viewState()});
+    }
+
+    /** The atoms a page-level selection resolves against, as the grammar reads them. */
+    function selectionAtomsForCommand(){
+        var out=[];
+        for(var i=0;i<MD.atoms.length;i++){
+            var a=MD.atoms[i];
+            var item={element:a.element,x:a.x,y:a.y,z:a.z,index:i};
+            if(a.atomName!==undefined)item.atomName=a.atomName;
+            if(a.resName!==undefined)item.resName=a.resName;
+            if(typeof a.resSeq==='number')item.resSeq=a.resSeq;
+            if(a.chain!==undefined)item.chain=a.chain;
+            if(a.segName!==undefined)item.segName=a.segName;
+            if(typeof a.beta==='number')item.beta=a.beta;
+            if(typeof a.occupancy==='number')item.occupancy=a.occupancy;
+            out.push(item);
+        }
+        return out;
+    }
+
+    /** Push one line onto the history, dropping the oldest past the cap. */
+    function rememberLine(line){
+        if(history.length>0&&history[history.length-1]===line)return;
+        history.push(line);
+        while(history.length>HIST_MAX)history.shift();
+        histPos=-1;
+        draft='';
+    }
+
+    /** Walk the history with the arrow keys, keeping the typed line at the bottom. */
+    function historyMove(delta){
+        if(history.length===0)return false;
+        if(histPos<0)draft=inputEl.value;
+        var next=histPos+delta;
+        if(next<0)next=history.length-1;
+        if(next>=history.length)next=-1;
+        histPos=next;
+        inputEl.value=next<0?draft:history[next];
+        inputEl.setSelectionRange(inputEl.value.length,inputEl.value.length);
+        renderSuggestions();
+        return true;
+    }
+
+    /** Take the host's answer: print it, apply its effect, release the next Enter. */
+    function handleResult(id,result){
+        var timer=typeof id==='number'?pending[id]:undefined;
+        if(timer){clearTimeout(timer);delete pending[id]}
+        // A late answer to a superseded line is printed (it is still something
+        // the user asked for) but does not apply its effect: the page has moved
+        // on, and applying it would describe a state it no longer shows.
+        var stale=typeof id==='number'&&id!==lastRequest;
+        busy=false;
+        if(!result||typeof result!=='object'){
+            writeLine('the command port received an answer it could not read','bad');
+            return;
+        }
+        var message=typeof result.message==='string'?result.message:'';
+        if(result.ok){
+            if(message!=='')writeLine(message,'ok');
+            if(!stale&&result.effect&&result.effect.kind&&result.effect.kind!=='none')applyEffect(result.effect);
+            if(Array.isArray(result.warnings)){
+                for(var i=0;i<result.warnings.length;i++){
+                    if(typeof result.warnings[i]==='string')writeLine(result.warnings[i],'warn');
+                }
+            }
+            if(message!=='')say('Command: '+message);
+            inputEl.classList.remove('cmd-bad');
+        }else{
+            writeLine(message||'the command was refused','bad');
+            say('Command refused: '+(message||'see the command box'));
+            inputEl.classList.add('cmd-bad');
+        }
+    }
+
+    // --- the dialog's own wiring -------------------------------------------
+
+    inputEl.addEventListener('input',function(){
+        inputEl.classList.remove('cmd-bad');
+        renderSuggestions();
+    });
+    inputEl.addEventListener('keydown',function(e){
+        // Every key belongs to the field while it has focus: the page's own
+        // shortcuts (Esc, Ctrl+Z, Delete, the arrows' rotation) must not act on
+        // the structure behind a half-typed command.
+        e.stopPropagation();
+        if(e.key==='Enter'){
+            e.preventDefault();
+            // A highlighted completion is taken first: Enter on a list the
+            // reader is walking means "this one", and a second Enter runs it.
+            if(acceptSuggestion())return;
+            runCommand(inputEl.value);
+            return;
+        }
+        if(e.key==='Tab'){
+            e.preventDefault();
+            if(!acceptSuggestion())moveSuggestion(1);
+            return;
+        }
+        if(e.key==='ArrowDown'){
+            e.preventDefault();
+            // A list the reader is walking takes the arrow; otherwise the arrow
+            // walks the history. `suggestSel` decides which: a list that is
+            // merely *open* (nothing highlighted yet) still belongs to the
+            // history, so the arrows never silently take over the field.
+            if(suggestRows.length>0&&suggestSel>=0)moveSuggestion(1);
+            else historyMove(1);
+            return;
+        }
+        if(e.key==='ArrowUp'){
+            e.preventDefault();
+            if(suggestRows.length>0&&suggestSel>=0)moveSuggestion(-1);
+            else historyMove(-1);
+            return;
+        }
+        if(e.key==='Escape'){
+            e.preventDefault();
+            // Esc backs out of the list first, then out of the box: a reader
+            // looking at the completions does not lose them to the key that
+            // closes the list.
+            if(suggestEl.classList.contains('show')){
+                suggestEl.classList.remove('show');
+                inputEl.setAttribute('aria-expanded','false');
+                return;
+            }
+            closePort();
+            return;
+        }
+    });
+    if(runEl)runEl.addEventListener('click',function(){runCommand(inputEl.value);inputEl.focus()});
+    if(closeEl)closeEl.addEventListener('click',function(){closePort()});
+    // A click on the backdrop closes the box; a click inside it does not.
+    overlay.addEventListener('mousedown',function(e){if(e.target===overlay)closePort()});
+
+    // The page's door to the port: the toolbar button and the keyboard
+    // shortcut both call this, and the message listener reaches `handleResult`
+    // through it, so a page that failed to build the box never answers a
+    // command (the host's answer is dropped) instead of throwing.
+    window.__MV_COMMAND_PORT__={open:openPort,close:closePort,run:runCommand,
+        isOpen:portOpen,handleResult:handleResult};
+})();
+
+// The side tools' own door to the command box: the first icon of the rail. It
+// is a small glyph rather than a toolbar button because opening a command line
+// is not a mode the viewer is in — it is something a reader reaches for, uses,
+// and closes again — and it says its key in the tooltip so a reader who learns
+// the icon also learns the shortcut. A page whose box did not build hides the
+// icon rather than offering a control that does nothing.
+(function(){
+    var btn=document.getElementById('cmd-btn');
+    if(!btn)return;
+    var port=window.__MV_COMMAND_PORT__;
+    if(!port||typeof port.open!=='function'){btn.hidden=true;return}
+    // The command box speaks the reference renderer's `mol …` / `display …`
+    // language, which addresses the representations a visualization script
+    // states. Only a `.tcl` document has those, so only it is offered the box:
+    // a coordinate file would open a prompt whose every `mol` command is
+    // refused, and `display style` alone is the View card's own picker.
+    if(!VMD){btn.hidden=true;return}
+    btn.title='VMD command box ('+KEY_MOD+'+Alt+V)';
+    btn.addEventListener('click',function(){port.open('mol ')});
+    // The icon reports whether its dialog is up, exactly as the other two do,
+    // so the rail reads as one set of controls. The box closes through its own
+    // paths (Esc, the ×, the backdrop), so the state is read back from the
+    // overlay rather than tracked here: one source, no drift.
+    var overlay=document.getElementById('cmd-overlay');
+    if(!overlay)return;
+    var sync=function(){
+        var open=overlay.classList.contains('show');
+        btn.classList.toggle('on',open);
+        btn.setAttribute('aria-expanded',open?'true':'false');
+    };
+    if(typeof MutationObserver==='function'){
+        new MutationObserver(sync).observe(overlay,{attributes:true,attributeFilter:['class']});
+    }
+    sync();
+})();
+
 window.addEventListener('message',function(event){
     var msg=event.data;
     // A message the host did not shape must not throw here and take the rest
     // of the listener down with it.
     if(!msg||typeof msg!=='object'||typeof msg.command!=='string')return;
+    // The command port's answer: printed, applied and matched to the line that
+    // asked for it by its id.
+    if(msg.command==='vmdCommandResult'){
+        var port=window.__MV_COMMAND_PORT__;
+        if(port&&typeof port.handleResult==='function')port.handleResult(msg.id,msg.result);
+        return;
+    }
     if(msg.command==='diffResult'){
         if(msg.cancelled){
             modeInfoEl.textContent=MODE_INFO[currentMode]||currentMode;
@@ -14692,6 +15530,11 @@ function atomDrawColor(a){
     }
     var q=chargeColorOf(a);
     if(q)return q;
+    // A `color Occupancy` command's map is read here, beside the two colour
+    // maps the toolbar owns: one map at a time, and the command's is the one
+    // that wins while it is on (see applyCommandScalar).
+    var cs=commandScalarColorOf(a);
+    if(cs)return cs;
     return betaColorOf(a)||a.color;
 }
 function chargeValueText(v){
@@ -15978,17 +16821,18 @@ function syncPanelChips(){
     if(cp)cp.style.display=(CRY&&!st.crystal)?'block':'none';
     panelChip('crystal-reopen',!!CRY&&st.crystal);
     // The surface list only exists while the molecule draws patches: without
-    // rows there is neither a panel nor a chip to fold it into.
+    // rows there is neither a panel nor an icon to open it from. The rail's
+    // icon takes the place the folded-away chip used to hold, so it is
+    // refreshed here rather than from a second path.
     var surfaces=surfaceSegments().length;
     var ep=document.getElementById('egg-panel');
     if(ep){
         if(!surfaces)ep.classList.remove('show');
         else ep.classList.toggle('show',!st.egg);
     }
-    panelChip('egg-reopen',surfaces>0&&st.egg);
+    updateSurfaceButton();
     // The representation card exists while the molecule on screen is a script
-    // that states representations: without rows there is neither a panel nor a
-    // chip to fold it into.
+    // that states representations.
     var repRows=!!(VMD&&VMD.molecules[vmdMolIdx]&&VMD.molecules[vmdMolIdx].reps&&
         VMD.molecules[vmdMolIdx].reps.length>0);
     var rp=document.getElementById('rep-panel');
@@ -15996,7 +16840,11 @@ function syncPanelChips(){
         if(!repRows)rp.classList.remove('show');
         else rp.classList.toggle('show',!st.rep);
     }
-    panelChip('rep-reopen',repRows&&st.rep);
+    updateRepButton();
+    // The scale card is the fourth dialog of the rail: it is refreshed with the
+    // others so a structure that stops drawing CPK balls or Surf patches takes
+    // its icon and its card with it.
+    syncScalePanel();
     var inView=currentMode==='view';
     var vp=document.getElementById('view-panel');
     if(vp)vp.style.display=(inView&&!st.view)?'block':'none';
@@ -16056,7 +16904,11 @@ function syncPanelChips(){
     on('rotate-reopen',function(){panelRestore('rotate')});
     on('xrd-reopen',function(){xrdOpenPanel()});
     on('cav-reopen',function(){cavityOpenPanel()});
+    // The surface list and the representation card are opened from the rail's
+    // icons now; the two handlers below stay for the chips a document saved by
+    // an older build can still carry, and so a keyboard path keeps working.
     on('egg-reopen',function(){openSurfacePanel()});
+    wireScaleButton();
     on('rep-close',function(){panelMinimize('rep')});
     on('rep-reopen',function(){openRepPanel()});
 })();
@@ -16106,11 +16958,16 @@ function layoutPanels(){
         // The representation list shares the same top-right stack; it is a
         // reading of the script's recipe, so it sits beside the surface list.
         {id:'rep-panel',pr:1,anc:'tr'},
+        // The scale card is the rail's fourth dialog: the same corner, the same
+        // stack, so it gives way to the icons and to the lists beside it.
+        {id:'scale-panel',pr:1,anc:'tr'},
         {id:'diff-panel',pr:2,anc:'br'},
         {id:'diff-reopen',pr:2,anc:'br',chip:true},
         {id:'crystal-reopen',pr:2,anc:'tr',chip:true},
-        {id:'egg-reopen',pr:2,anc:'tr',chip:true},
-        {id:'rep-reopen',pr:2,anc:'tr',chip:true},
+        // The side tools are the top-right corner's own column: they are
+        // placed first so the panels they open, and the chips that share the
+        // corner, are laid out around them instead of over them.
+        {id:'side-tools',pr:0,anc:'tr',fixed:true},
         // Auto Rotate and Edit Coordinates are two cards, each with its own
         // collision box, stacked bottom-up in that reading order.
         {id:'bake-panel',pr:3,anc:'br'},
@@ -16166,8 +17023,13 @@ function layoutPanels(){
         // panel (the Molecular Mechanics panel keeps a height the user
         // dragged): the original value goes back before measuring.
         if(el.__lpMaxH!==undefined){el.style.maxHeight=el.__lpMaxH;el.__lpMaxH=undefined;}
-        el.style.top='';el.style.bottom='';el.style.left='';el.style.right='';
-        el.style.transform='';el.style.maxWidth='';el.style.fontSize='';
+        // A fixed box keeps the corner its own CSS gives it: clearing its
+        // offsets would move it back to the flow origin and the reservation
+        // below would describe a place the rail is not.
+        if(!d.fixed){
+            el.style.top='';el.style.bottom='';el.style.left='';el.style.right='';
+            el.style.transform='';el.style.maxWidth='';el.style.fontSize='';
+        }
         if(window.getComputedStyle(el).display==='none')return;
         vis.push({d:d,el:el,sz:measure(el),keepTop:keepTop,keepLeft:keepLeft});
     });
@@ -16364,6 +17226,16 @@ function layoutPanels(){
     for(var i=0;i<vis.length;i++){
         var el=vis[i].el,d=vis[i].d;
         var sz=measure(el);
+        // A fixed box (the side-tools rail) is not placed at all: it keeps the
+        // corner its own CSS gives it, and it is registered as occupied so
+        // every panel and chip laid out afterwards gives way to it. Measuring
+        // it first is what makes that reservation use its real size.
+        if(d.fixed){
+            var fr=el.getBoundingClientRect();
+            var fbox={l:fr.left-cRect.left,t:fr.top-cRect.top,r:fr.right-cRect.left,b:fr.bottom-cRect.top};
+            placed.push(fbox);
+            continue;
+        }
         if(sz.h>cH-2*margin){capHeight(el,cH-2*margin);sz=measure(el);}
         if(sz.w>cW-2*margin){el.style.maxWidth=Math.floor(cW-2*margin)+'px';sz=measure(el);}
         var slot=null;
@@ -23956,7 +24828,80 @@ function syncViewRow(row,show){
         setTimeout(function(){layoutPanels()},0);
     }
 }
-function vmdCpkOnScreen(){
+// ===== The sphere & surface scale panel =====
+// The CPK ball size and the Surf probe size are multipliers on the sizes a
+// script states, and they used to sit inside the View card. They are not view
+// modes — a reader opens them, drags a slider, and closes them again — so they
+// have their own card, opened from the rail's fourth icon beside the command
+// box, the representation list and the surface list.
+//
+// The card is offered only while the structure on screen really draws the
+// geometry a slider sizes: `vmdCpkOnScreen` for a CPK ball, `vmdSurfOnScreen`
+// for a Surf patch. A plain coordinate file draws neither, so its icon never
+// appears — which is what keeps the rail from offering a dialog that would be
+// empty.
+var scaleBtnWired=false;
+/** Whether either slider has something to size on the molecule on screen. */
+function scalePanelAvailable(){
+    return vmdCpkOnScreen()||vmdSurfOnScreen();
+}
+/** Put the scale icon and its card in step with what is on screen. */
+function syncScalePanel(){
+    var panel=document.getElementById('scale-panel');
+    var btn=document.getElementById('scale-btn');
+    if(!panel||!btn)return;
+    var available=scalePanelAvailable();
+    btn.hidden=!available;
+    if(!available){
+        // Nothing to size: the card closes and is not offered, so the rail
+        // keeps only the icons that can do something.
+        panel.classList.remove('show');
+        panelMinState.scale=false;
+        btn.classList.remove('on');
+        btn.setAttribute('aria-expanded','false');
+        return;
+    }
+    panel.classList.toggle('show',!panelMinState.scale);
+    var open=panel.classList.contains('show');
+    btn.classList.toggle('on',open);
+    btn.setAttribute('aria-expanded',open?'true':'false');
+    var parts=[];
+    if(vmdCpkOnScreen())parts.push('CPK ball');
+    if(vmdSurfOnScreen())parts.push('Surf probe');
+    btn.title='Sphere and surface scale: '+parts.join(' and ')+(open?'':' - click to open');
+    btn.setAttribute('aria-label','Sphere and surface scale: '+parts.join(' and '));
+}
+/** Open the scale card, or fold it away when it is already open. */
+function toggleScalePanel(){
+    var panel=document.getElementById('scale-panel');
+    if(!panel)return;
+    if(panel.classList.contains('show')&&!panelMinState.scale){
+        panelMinState.scale=true;
+        panel.classList.remove('show');
+    }else{
+        panelMinState.scale=false;
+        panel.classList.add('show');
+    }
+    syncScalePanel();
+    layoutPanels();
+}
+function wireScaleButton(){
+    if(scaleBtnWired)return;
+    var btn=document.getElementById('scale-btn');
+    if(!btn)return;
+    scaleBtnWired=true;
+    btn.addEventListener('click',function(){toggleScalePanel()});
+}
+// The card's own close button does what the icon does: it folds the card away,
+// and the icon stays lit off so the rail says the card is closed.
+(function(){
+    var close=document.getElementById('scale-close');
+    if(close)close.addEventListener('click',function(){
+        panelMinState.scale=true;
+        syncScalePanel();
+        layoutPanels();
+    });
+})();function vmdCpkOnScreen(){
     for(var i=0;i<MD.atoms.length;i++){
         var a=MD.atoms[i];
         // A ghost is drawn as its marker, which the slider does not size; the
@@ -23985,6 +24930,9 @@ function syncCpkControl(){
     }
     row.classList.toggle('off',!ball);
     if(val)val.textContent='×'+vmdCpkFactor.toFixed(2);
+    // The card is offered only while this row (or the Surf one) has something
+    // to size, so it is put in step wherever the rows are.
+    syncScalePanel();
 }
 // Apply the factor to the spheres already on screen: their handles are what the
 // instanced layer draws from, so rewriting the radii and re-syncing one layer
@@ -24094,6 +25042,7 @@ function syncSurfControl(){
         grid.title=on?'The grid a Surf patch is extracted on: Coarse opens a patch at once, Fine draws the finest':
             'The molecule on screen draws no Surf surface';
     }
+    syncScalePanel();
 }
 // The grid level a patch is extracted on. It is a view setting like the probe
 // scale - the saved file and the payload never see it - and changing it while
@@ -25126,7 +26075,7 @@ function stepMolecule(delta){
 var IS_MAC=/^(Mac|iPhone|iPad|iPod)/.test(navigator.platform||'');
 var KEY_MOD=IS_MAC?'Cmd':'Ctrl';
 function keyTargetEditable(t){if(!t)return false;var n=t.tagName;return n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||t.isContentEditable===true}
-function modalOpen(){return !!(modalOverlay&&modalOverlay.classList.contains('show'))}
+function modalOpen(){return !!(modalOverlay&&modalOverlay.classList.contains('show'))||!!(window.__MV_COMMAND_PORT__&&window.__MV_COMMAND_PORT__.isOpen&&window.__MV_COMMAND_PORT__.isOpen())}
 /**
  * Esc: back out of exactly one state, in the order the user built them up.
  * Every step takes back something the user started and nothing else — a
@@ -25168,7 +26117,33 @@ function escapeOneLevel(){
 })();
 document.addEventListener('keydown',function(e){
     if(e.key==='Escape'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
+        // The command box is the outermost thing a reader can be in, and Esc
+        // closes it before it takes away a tool or a selection: the box's own
+        // keydown handler stops the event, so this only runs when the focus has
+        // already left the field.
+        var port=window.__MV_COMMAND_PORT__;
+        if(port&&port.isOpen&&port.isOpen()){e.preventDefault();port.close();return}
         if(escapeOneLevel()){e.preventDefault();return}
+    }
+    // The command box's own shortcut: Ctrl/Cmd+Alt+V is unused by the editor
+    // and by every panel, and it is easy to reach. It is settled before the
+    // dialog guard below so it also works while a measurement dialog is open —
+    // the box is a dialog of its own, and opening it is not an edit.
+    //
+    // It is offered only for a visualization script, the one document the box's
+    // `mol …` language can address (see the icon's own gate above): a key that
+    // opens a prompt whose every representation command is refused would be
+    // worse than no key at all.
+    if(VMD&&(e.ctrlKey||e.metaKey)&&e.altKey&&!e.shiftKey&&!e.repeat&&
+        ((e.key||'').toLowerCase()==='v'||e.code==='KeyV')){
+        var commandPort=window.__MV_COMMAND_PORT__;
+        if(commandPort){
+            e.preventDefault();
+            e.stopPropagation();
+            if(commandPort.isOpen())commandPort.close();
+            else commandPort.open('mol ');
+            return;
+        }
     }
     // The undo/redo key is judged by its own press-and-release, not by what the
     // platform calls a repeat: some environments keep sending fresh-looking

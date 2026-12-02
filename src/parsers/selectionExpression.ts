@@ -677,3 +677,127 @@ export function resolveSelection(selection: string, atoms: SelectionAtom[]): Sel
     }
     return { indices: indices, warning: warning };
 }
+
+/**
+ * The grammar as one self-contained expression, for the webview to evaluate.
+ *
+ * The command port (`vmdCommand.ts`) resolves a selection in the *host*, against
+ * the atoms the document parsed, and that answer is what the page applies — so
+ * the two never disagree about what `select protein` means. This serialisation
+ * exists for the one thing the host cannot do: a selection re-resolved against
+ * the atoms *on screen*, after an edit added or deleted atoms, or in a view whose
+ * molecule was switched. It is built the same way `BOND_PERCEPTION_SOURCE` is —
+ * every function emitted as its own source text inside one scope, with the
+ * tables it references declared alongside it — so both sides run one grammar and
+ * a keyword added to this file reaches the page with no second edit.
+ *
+ * The functions are listed explicitly rather than discovered, because the set is
+ * what the emitted scope declares: a function that is missing here would be a
+ * free variable in the page, where it would surface only when someone typed the
+ * keyword that reaches it. The build below checks that every identifier a body
+ * references is one the scope defines, so a body that gains a dependency on a
+ * function not listed here fails at module load instead of in the page.
+ */
+export const SELECTION_SOURCE: string = (function buildSource(): string {
+    // The tables the emitted functions read. They are plain object literals, so
+    // they travel as JSON.
+    const tables: { [name: string]: unknown } = {
+        NAME_KEYWORDS: {
+            name: 'atomName',
+            resname: 'resName',
+            chain: 'chain',
+            segname: 'segName'
+        },
+        RESID_KEYWORDS: { resid: true, residue: true },
+        AXES: { x: 'x', y: 'y', z: 'z' },
+        UNIMPLEMENTED_KEYWORDS: {
+            protein: 'protein',
+            backbone: 'backbone',
+            sidechain: 'sidechain',
+            alpha: 'alpha (a helix assignment)',
+            helix: 'helix',
+            sheet: 'sheet',
+            turn: 'turn',
+            coil: 'coil',
+            nucleic: 'nucleic',
+            water: 'water',
+            ion: 'ion',
+            molecule: 'molecule (a bond-connected component)',
+            fragment: 'fragment',
+            mass: 'mass',
+            charge: 'charge',
+            radius: 'radius',
+            beta: 'beta',
+            occupancy: 'occupancy',
+            user: 'user',
+            atomtype: 'type (the force-field atom type)',
+            resindex: 'resindex',
+            pdb: 'pdb',
+            ppbc: 'pbctools',
+            spline: 'spline'
+        }
+    };
+    // The classes and functions of this module, in dependency order. A class is
+    // emitted with its methods intact, which is why it is one entry rather than
+    // one per method.
+    const pieces: { name: string; text: string }[] = [
+        { name: 'UnsupportedSelection', text: UnsupportedSelection.toString() },
+        { name: 'tokenizeSelection', text: tokenizeSelection.toString() },
+        { name: 'SelectionParser', text: SelectionParser.toString() },
+        { name: 'residueKey', text: residueKey.toString() },
+        { name: 'toInteger', text: toInteger.toString() },
+        { name: 'addRange', text: addRange.toString() },
+        { name: 'compareNumbers', text: compareNumbers.toString() },
+        { name: 'indicesOf', text: indicesOf.toString() },
+        { name: 'resolveSelection', text: resolveSelection.toString() }
+    ];
+    const parts: string[] = [];
+    parts.push('(function(){');
+    for (const name of Object.keys(tables)) {
+        parts.push('var ' + name + '=' + JSON.stringify(tables[name]) + ';');
+    }
+    const declared: { [name: string]: boolean } = {};
+    for (const name of Object.keys(tables)) declared[name] = true;
+    for (const piece of pieces) declared[piece.name] = true;
+    // The checks below look for identifiers, and a comment that names one
+    // (`VMD's \`type\` is the force-field atom type`) is not a reference. The
+    // comments are stripped from a *copy* used only for the check; the text that
+    // is emitted is the original, comments included.
+    const stripComments = function (text: string): string {
+        return text
+            .replace(/\/\*[\s\S]*?\*\//g, '')
+            .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+    };
+    for (const piece of pieces) {
+        const code = stripComments(piece.text);
+        // Every identifier a body references has to be in the emitted scope. The
+        // check is deliberately narrow — the names this module's own pieces are
+        // called — so a helper added without an entry here is caught rather than
+        // becoming a free variable in the page.
+        const referenced = code.match(/\b(?:SelectionParser|UnsupportedSelection|tokenizeSelection|residueKey|toInteger|addRange|compareNumbers|indicesOf|resolveSelection)\b/g) || [];
+        for (const name of referenced) {
+            if (!declared[name]) {
+                throw new Error('selection source refers to a name the page does not define: ' + name);
+            }
+        }
+        // The tables are referenced bare (`NAME_KEYWORDS`, not
+        // `exports.NAME_KEYWORDS`); a table used but not emitted would be the
+        // one mistake this check exists for.
+        const caps = code.match(/\b[A-Z][A-Z0-9_]{2,}\b/g) || [];
+        for (const name of caps) {
+            if (!declared[name]) {
+                throw new Error('selection source refers to a table the page does not define: ' + name);
+            }
+        }
+        parts.push(piece.text);
+    }
+    parts.push('return {resolveSelection:resolveSelection};');
+    parts.push('})()');
+    const source = parts.join('\n');
+    // The page puts this text inside a <script> element, and the HTML parser
+    // ends that element at the first `</script`, even inside a string or comment.
+    if (/<\/script/i.test(source)) {
+        throw new Error('selection source contains a </script> sequence');
+    }
+    return source;
+})();

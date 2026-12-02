@@ -55,6 +55,25 @@ input,textarea{-webkit-user-select:text;user-select:text}
 #mm-reopen.busy{border-color:var(--vscode-textLink-foreground,#3794ff);color:var(--vscode-textLink-foreground,#3794ff)}
 #axes-indicator{position:absolute;bottom:12px;left:12px;width:90px;height:90px;z-index:25;pointer-events:none}
 #axes-indicator svg{width:100%;height:100%}
+/* ===== The side tools: the command box, the representation list and the
+   surface list =====
+   These three are things a reader *opens*, not modes a reader *is in*, so they
+   are not toolbar buttons competing with View/Bond Length/… for the row: they
+   are three small icons stacked on the right edge of the view, out of the way of
+   the toolbar and of the structure's own panel. The rail sits above the View
+   card's corner (which the panel layout already keeps clear) and stays a fixed
+   size, so opening a dialog never moves it.
+
+   An icon is drawn rather than borrowed from an emoji font: it has to read at
+   16 px, follow the theme's foreground colour (currentColor), and stay legible
+   when the row is disabled for a structure that has nothing to list. */
+#side-tools{position:absolute;top:8px;right:8px;z-index:53;display:flex;flex-direction:column;gap:4px;padding:4px;border-radius:6px;border:1px solid var(--vscode-panel-border,#444);background:rgba(0,0,0,0.55);pointer-events:auto}
+#side-tools .stbtn{display:flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:1px solid transparent;border-radius:4px;background:transparent;color:var(--vscode-editor-foreground,#ccc);cursor:pointer}
+#side-tools .stbtn:hover{background:var(--vscode-button-hoverBackground,#1177bb);color:#fff}
+#side-tools .stbtn:focus-visible{outline:1px solid var(--vscode-focusBorder,#007fd4);outline-offset:1px}
+#side-tools .stbtn.on{background:var(--vscode-button-background,#0e639c);border-color:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff)}
+#side-tools .stbtn[hidden]{display:none}
+#side-tools svg{display:block}
 /* The crystal card is a fixed 210 px column, the same width as the View and
    Edit Coordinates cards below it. Its width used to be shrink-to-fit, and its
    six action buttons are inline-level with width:100%, so intrinsic sizing
@@ -89,7 +108,7 @@ input,textarea{-webkit-user-select:text;user-select:text}
 #crystal-panel .hk-row label{width:34px}
 #crystal-panel .hk-row input{flex:1 1 0;width:auto;min-width:0;padding:1px 2px}
 #crystal-panel .hk-val{margin:1px 0 0 34px;font-size:10px;line-height:1.35;color:var(--vscode-descriptionForeground,#999);white-space:normal}
-#egg-panel{position:absolute;top:8px;right:8px;background:rgba(0,0,0,0.6);border:1px solid var(--vscode-panel-border,#444);border-radius:4px;padding:8px 10px;font-size:11px;color:var(--vscode-editor-foreground,#ccc);z-index:25;display:none;min-width:200px;max-width:calc(100% - 16px);max-height:calc(100% - 70px);overflow-y:auto}
+#egg-panel{position:absolute;top:8px;right:8px;background:rgba(0,0,0,0.72);border:1px solid var(--vscode-panel-border,#444);border-radius:6px;padding:8px 10px;font-size:11px;color:var(--vscode-editor-foreground,#ccc);z-index:54;display:none;min-width:210px;max-width:calc(100% - 16px);max-height:calc(100% - 70px);overflow-y:auto;box-shadow:0 8px 26px rgba(0,0,0,0.5)}
 #egg-panel.show{display:block}
 #egg-panel .ep-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;font-weight:600}
 #egg-panel .ep-head .ep-actions{display:flex;gap:4px;align-items:center}
@@ -124,8 +143,20 @@ input,textarea{-webkit-user-select:text;user-select:text}
    representation has: its number, style+arguments, colour swatch and mode, the
    selection expression and the atom count, with a Solo button per row. The body
    scrolls, because a protein script can state dozens of reps. */
-#rep-panel{position:absolute;top:8px;right:8px;background:rgba(0,0,0,0.66);border:1px solid var(--vscode-panel-border,#444);border-radius:4px;padding:8px 10px;font-size:11px;color:var(--vscode-editor-foreground,#ccc);z-index:25;display:none;min-width:300px;max-width:calc(100% - 16px);max-height:calc(100% - 70px);overflow:hidden;flex-direction:column}
-#rep-panel.show{display:flex}
+#rep-panel{position:absolute;top:8px;right:8px;background:rgba(0,0,0,0.78);border:1px solid var(--vscode-panel-border,#444);border-radius:6px;padding:8px 10px;font-size:11px;color:var(--vscode-editor-foreground,#ccc);z-index:54;display:none;min-width:310px;max-width:calc(100% - 16px);max-height:calc(100% - 70px);overflow:hidden;flex-direction:column;box-shadow:0 8px 26px rgba(0,0,0,0.5)}
+#rep-panel.show{display:flex}/* ===== The sphere & surface scale panel =====
+   The CPK ball size and the Surf probe size are view settings of one family, so
+   they share one card opened from the rail's fourth icon rather than sitting
+   inside the View card. A row appears only while the structure really draws
+   that kind of geometry (see syncCpkControl / syncSurfControl), so the card is
+   empty-and-closed for a plain coordinate file. */
+#scale-panel{position:absolute;top:8px;right:8px;display:none;flex-direction:column;min-width:250px;max-width:calc(100% - 16px);max-height:calc(100% - 70px);overflow-y:auto;background:rgba(0,0,0,0.78);border:1px solid var(--vscode-panel-border,#444);border-radius:6px;padding:8px 10px;font-size:11px;color:var(--vscode-editor-foreground,#ccc);z-index:54;box-shadow:0 8px 26px rgba(0,0,0,0.5)}
+#scale-panel.show{display:flex}
+#scale-panel .sc-title{font-weight:600}
+#scale-panel .sc-note{font-size:10px;line-height:1.45;color:var(--vscode-descriptionForeground,#999);margin-top:4px}
+#scale-panel .pn-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:2px;flex:0 0 auto}
+#scale-panel .pn-close{background:none;border:none;color:var(--vscode-descriptionForeground,#999);font-size:14px;line-height:1;cursor:pointer;padding:0 2px}
+#scale-panel .pn-close:hover{color:var(--vscode-editor-foreground,#fff)}
 #rep-panel .ep-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;font-weight:600;flex:0 0 auto}
 #rep-panel .ep-head .ep-actions{display:flex;gap:4px;align-items:center}
 #rep-panel .ep-head button{background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#fff);border:1px solid var(--vscode-panel-border,#444);border-radius:3px;padding:1px 6px;font-size:10px;cursor:pointer}
@@ -303,19 +334,19 @@ input,textarea{-webkit-user-select:text;user-select:text}
 /* A CPK script's physical sphere size is adjustable under Display: the label
    and the value double as a reset, and the range reads as the multiplier it is.
    The row only exists while the molecule on screen draws CPK spheres. */
-#view-panel .vp-scale{margin-top:6px}
-#view-panel .vp-scale.hidden{display:none}
-#view-panel .vp-scale-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--vscode-editor-foreground,#ccc)}
-#view-panel .vp-scale-val{padding:0 2px;border:none;background:none;color:var(--vscode-textLink-foreground,#3794ff);font-size:11px;font-variant-numeric:tabular-nums;cursor:pointer}
-#view-panel .vp-scale-val:hover{text-decoration:underline}
-#view-panel .vp-scale input[type=range]{width:100%;margin:3px 0 0;accent-color:var(--vscode-button-background,#0e639c)}
-#view-panel .vp-scale.off .vp-scale-head{opacity:.45}
-#view-panel .vp-scale.off input[type=range]{opacity:.45;cursor:default}
+#scale-panel .vp-scale{margin-top:6px}
+#scale-panel .vp-scale.hidden{display:none}
+#scale-panel .vp-scale-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--vscode-editor-foreground,#ccc)}
+#scale-panel .vp-scale-val{padding:0 2px;border:none;background:none;color:var(--vscode-textLink-foreground,#3794ff);font-size:11px;font-variant-numeric:tabular-nums;cursor:pointer}
+#scale-panel .vp-scale-val:hover{text-decoration:underline}
+#scale-panel .vp-scale input[type=range]{width:100%;margin:3px 0 0;accent-color:var(--vscode-button-background,#0e639c)}
+#scale-panel .vp-scale.off .vp-scale-head{opacity:.45}
+#scale-panel .vp-scale.off input[type=range]{opacity:.45;cursor:default}
 /* The Surf card states two view settings: the probe scale above and the grid
    the patch is extracted on. The grid reads as a compact select under it. */
-#view-panel .vp-grid-q{margin-top:6px}
-#view-panel .vp-grid-q select{width:auto;flex:0 0 86px;padding:1px 3px;font-size:10px}
-#view-panel .vp-grid-q select:disabled{opacity:.45;cursor:default}
+#scale-panel .vp-grid-q{margin-top:6px}
+#scale-panel .vp-grid-q select{width:auto;flex:0 0 86px;padding:1px 3px;font-size:10px}
+#scale-panel .vp-grid-q select:disabled{opacity:.45;cursor:default}
 /* Center's two buttons share the card's width; the card itself sets a full
    width on plain .tbtn, which a two-button row must not inherit. */
 #view-panel .vp-btns{display:flex;gap:4px;margin-top:6px}
@@ -665,7 +696,10 @@ canvas{display:block}
 .pn-chip{display:none;position:absolute;z-index:52;padding:4px 10px;border-radius:4px;border:1px solid var(--vscode-button-border,#555);background:rgba(0,0,0,0.7);color:var(--vscode-editor-foreground,#ccc);font-size:11px;cursor:pointer;pointer-events:auto;white-space:nowrap;max-width:calc(100% - 16px);overflow:hidden;text-overflow:ellipsis}
 .pn-chip.show{display:block}
 .pn-chip:hover{background:var(--vscode-button-background,#0e639c)}
-#crystal-reopen,#egg-reopen{top:8px;right:8px}
+/* The crystal chip shares the top-right corner with the side-tools rail; the
+   panel layout pushes it clear of the rail, and this is only its resting place
+   before the first layout runs. */
+#crystal-reopen{top:8px;right:8px}
 #view-reopen,#bake-reopen{right:8px;bottom:40px}
 #select-reopen,#neigh-reopen,#int-reopen,#rotate-reopen,#xrd-reopen,#cav-reopen{left:8px;bottom:40px}
 /* A panel whose height the layout had to cap scrolls inside itself instead of
@@ -686,3 +720,59 @@ canvas{display:block}
 #file-notice .fn-btn:hover{background:var(--vscode-button-hoverBackground,#1177bb)}
 #file-notice .fn-btn.fn-quiet{background:transparent;color:inherit;opacity:0.7;padding:0 2px;font-size:14px;line-height:1}
 #file-notice .fn-btn.fn-quiet:hover{opacity:1;background:transparent}
+
+/* ===== Command input port =====
+   A small command box over the view: the reference renderer's own syntax, typed
+   instead of clicked. It is a dialog (it takes the keyboard while it is open),
+   so it sits above the panels and under nothing; the overlay is transparent
+   because the picture it commands is the thing to look at while typing. */
+/* ===== Command input port =====
+   A small terminal over the view: the reference renderer's own syntax, typed
+   instead of clicked. It reads bottom-up like a terminal — the log grows above
+   the prompt and the prompt stays where the eye and the cursor already are — and
+   it is deliberately roomy: a command is a line of text with arguments, and a
+   one-line box made every selection expression scroll sideways while it was
+   being typed. The overlay is transparent because the picture it commands is the
+   thing to look at while typing. */
+#cmd-overlay{display:none;position:fixed;top:0;left:0;right:0;bottom:0;z-index:90;align-items:flex-start;justify-content:center;padding-top:8vh;background:rgba(0,0,0,0.28)}
+#cmd-overlay.show{display:flex}
+#cmd-box{width:min(880px,calc(100vw - 32px));height:min(62vh,620px);display:flex;flex-direction:column;background:var(--vscode-editor-background,#1e1e1e);border:1px solid var(--vscode-panel-border,#444);border-radius:6px;box-shadow:0 10px 34px rgba(0,0,0,0.55);padding:10px 12px 10px;overflow:hidden}
+#cmd-box .cmd-head{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex:0 0 auto}
+#cmd-box .cmd-head #cmd-title{font-size:12px;font-weight:600;color:var(--vscode-editor-foreground,#ccc);white-space:nowrap}
+#cmd-box .cmd-hint{font-size:10px;color:var(--vscode-descriptionForeground,#999);flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#cmd-box .cmd-close{flex:0 0 auto;background:none;border:none;color:var(--vscode-descriptionForeground,#999);font-size:15px;line-height:1;cursor:pointer;padding:0 2px}
+#cmd-box .cmd-close:hover{color:var(--vscode-editor-foreground,#fff)}
+/* The log is the terminal's screen: it takes every pixel the prompt does not,
+   so a `help` listing and a long refusal are read instead of scrolled one line
+   at a time. */
+#cmd-output{flex:1 1 auto;min-height:0;overflow-y:auto;margin-bottom:6px;padding:2px 6px 2px 2px;font-size:12px;line-height:1.5;font-family:ui-monospace,Menlo,Consolas,monospace;border-top:1px solid rgba(128,128,128,0.16);border-bottom:1px solid rgba(128,128,128,0.16)}
+#cmd-output .co-row{padding:2px 4px;border-radius:3px;white-space:pre-wrap;word-break:break-word;color:var(--vscode-editor-foreground,#ccc);cursor:pointer}
+#cmd-output .co-row:hover{background:rgba(255,255,255,0.06)}
+#cmd-output .co-row.co-cmd{color:var(--vscode-textLink-foreground,#3794ff);margin-top:3px}
+#cmd-output .co-row.co-ok{color:#69db7c}
+#cmd-output .co-row.co-bad{color:var(--vscode-errorForeground,#f66)}
+#cmd-output .co-row.co-warn{color:#e8a33d}
+#cmd-output .co-row.co-help{white-space:pre-wrap;cursor:default}
+#cmd-output .co-row.co-help:hover{background:none}
+#cmd-output .co-group{font-size:10px;font-weight:600;letter-spacing:0.4px;text-transform:uppercase;color:var(--vscode-descriptionForeground,#888);margin:5px 0 1px;padding:0 4px}
+#cmd-output .co-usage{color:#ffd666}
+#cmd-output .co-empty{font-size:11px;color:var(--vscode-descriptionForeground,#888);padding:3px 4px}
+/* The prompt is one line at the bottom, and the input is a field of the same
+   monospace text with no chrome of its own: the row has to read as a terminal
+   prompt, not as a form. */
+#cmd-box .cmd-row{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+#cmd-box .cmd-prompt{flex:0 0 auto;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;font-weight:700;color:var(--vscode-textLink-foreground,#3794ff);user-select:none}
+#cmd-box #cmd-input{flex:1 1 auto;min-width:0;padding:6px 8px;background:var(--vscode-input-background,#3c3c3c);color:var(--vscode-input-foreground,#ccc);border:1px solid var(--vscode-input-border,#3c3c3c);border-radius:3px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
+#cmd-box #cmd-input:focus{outline:1px solid var(--vscode-focusBorder,#007fd4);outline-offset:0}
+#cmd-box #cmd-input.cmd-bad{border-color:var(--vscode-inputValidation-errorBorder,#f14c4c)}
+#cmd-box .cmd-run{flex:0 0 auto;padding:5px 14px;border-radius:3px;border:1px solid var(--vscode-button-background,#0e639c);background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff);font-size:11px;cursor:pointer}
+#cmd-box .cmd-run:hover{background:var(--vscode-button-hoverBackground,#1177bb)}
+/* The completion list sits under the prompt, where a terminal's own completion
+   list appears, and is bounded so it never pushes the prompt off the box. */
+#cmd-suggest{display:none;flex:0 0 auto;margin-top:5px;max-height:168px;overflow-y:auto;padding-top:3px}
+#cmd-suggest.show{display:block}
+#cmd-suggest .cs-row{display:flex;align-items:baseline;gap:8px;padding:2px 5px;border-radius:3px;cursor:pointer;font-size:11px;white-space:nowrap;overflow:hidden}
+#cmd-suggest .cs-row:hover{background:rgba(255,255,255,0.07)}
+#cmd-suggest .cs-row.cs-on{background:rgba(55,148,255,0.20)}
+#cmd-suggest .cs-usage{flex:0 0 auto;font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--vscode-editor-foreground,#ccc);max-width:56%;overflow:hidden;text-overflow:ellipsis}
+#cmd-suggest .cs-text{flex:1 1 auto;min-width:0;color:var(--vscode-descriptionForeground,#999);overflow:hidden;text-overflow:ellipsis}

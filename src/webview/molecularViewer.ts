@@ -15,7 +15,7 @@ import { addHydrogens } from '../tools/addHydrogens';
 import { beginOptimization, MmHistoryPoint, MmOptimizeResult, MmSession } from '../tools/mmOptimizer';
 import { smilesTo3dSafe, validateSmiles } from '../tools/smilesTo3d';
 import { CavitySurfaceTask, GridQuality, OrbitalSurfaceTask, SurfaceTask } from '../tools/orbitalMesh';
-import { MolecularData, AtomGroup, OptStep, NormalMode, OptThresholds, VmdScene, VmdMolecule, OrbitalLevels, SolventCavity, LogPathways } from '../types';
+import { MolecularData, AtomGroup, OptStep, NormalMode, OptThresholds, VmdScene, VmdMolecule, VmdRep, OrbitalLevels, SolventCavity, LogPathways } from '../types';
 import {
     LoadProgress, decodeText, readFileWithProgress, LOAD_PROGRESS_MIN_BYTES,
     VIEW_PROGRESS_MIN_ATOMS, fileSize, wantsLoadProgress, yieldToHost, progressRange,
@@ -33,6 +33,10 @@ import { loadStructureFile, loadFchkStructure } from './structureLoader';
 import { buildVmdMoleculePayload, resolveVmdSource, readEggMetadata, loadVmdFrames, EggMeta } from './vmdPayload';
 import { askImportChoice, postImportCopies } from './importHelpers';
 import { renderViewerPage } from './page';
+import {
+    VmdCommandContext, VmdCommandResult, VmdRepsApplied, VmdRepPayload,
+    parseCommand, applyRepChange, resolveRepDraw, defaultRepOf
+} from '../parsers/vmdCommand';
 
 /**
  * One Molecular Mechanics run in flight for a webview panel.
@@ -229,9 +233,144 @@ function frameRangeOf(molecule: VmdMolecule, count: number): { first: number; la
     return { first: Math.max(0, first), last: Math.max(0, last), step: step };
 }
 
+// --- The command input port: the host side of one line of input ---
+//
+// The page's port is a dialog with a text field; everything a command *means*
+// is decided here, because a command changes how the structure is drawn and that
+// answer has to be the one the script reader gives. These helpers convert
+// between the payload shapes the page already holds and the rep records the
+// command interpreter reads, and they clamp the view state a command is resolved
+// against to something the document really has.
+
+/** A whole number in `[0, count)`, from a value a message may not have shaped. */
+function clampIndex(value: unknown, count: number): number {
+    const n = typeof value === 'number' && isFinite(value) ? Math.floor(value) : 0;
+    if (count <= 0) return 0;
+    if (n < 0) return 0;
+    if (n >= count) return count - 1;
+    return n;
+}
+
+/** A rep record out of the payload shape the page holds. */
+function repPayloadToRep(rep: {
+    style: string; styleArgs: number[]; colorMode: string; material: string; selection: string;
+    colorArg?: number; scaleMin?: number; scaleMax?: number; hidden?: boolean;
+}): VmdRep {
+    const item: VmdRep = {
+        style: rep.style,
+        styleArgs: rep.styleArgs ? rep.styleArgs.slice() : [],
+        colorMode: rep.colorMode,
+        selection: rep.selection,
+        material: rep.material
+    };
+    if (typeof rep.colorArg === 'number') item.colorArg = rep.colorArg;
+    if (typeof rep.scaleMin === 'number') item.scaleMin = rep.scaleMin;
+    if (typeof rep.scaleMax === 'number') item.scaleMax = rep.scaleMax;
+    if (rep.hidden === true) item.hidden = true;
+    return item;
+}
+
+/** A rep record as the page's own payload shape. */
+function repToPayload(rep: VmdRep): VmdRepPayload {
+    const item: VmdRepPayload = {
+        style: rep.style,
+        styleArgs: rep.styleArgs ? rep.styleArgs.slice() : [],
+        colorMode: rep.colorMode,
+        material: rep.material,
+        selection: rep.selection,
+        // The page recomputes the count from `indices`; a rep that selects
+        // everything carries neither, exactly as the load payload states it.
+        atoms: 0
+    };
+    if (typeof rep.colorArg === 'number') item.colorArg = rep.colorArg;
+    if (typeof rep.scaleMin === 'number') item.scaleMin = rep.scaleMin;
+    if (typeof rep.scaleMax === 'number') item.scaleMax = rep.scaleMax;
+    if (rep.hidden === true) item.hidden = true;
+    return item;
+}
+
+/** A rep record copied, so a command never edits the document's own list. */
+function copyRepRecord(rep: VmdRep): VmdRep {
+    return repPayloadToRep(rep);
+}
+
+/**
+ * The pending rep a `mol representation/color/selection/material` line sets.
+ *
+ * Those four commands change what the *next* `mol addrep` will be, not what is
+ * on screen, so their result carries no effect. The state still has to be
+ * remembered between two lines — a person types them one at a time — and it is
+ * remembered per document, so two panels do not share it. The interpreter
+ * answers with the state it would add, which is what is stored here; the line is
+ * re-read through the same parser so the two can never disagree.
+ */
+function pendingRepOf(text: string, ctx: VmdCommandContext): VmdRep | undefined {
+    const tokens = text.trim().split(/\s+/);
+    const verb = (tokens[0] || '').toLowerCase();
+    const sub = (tokens[1] || '').toLowerCase();
+    if (verb !== 'mol') return undefined;
+    if (sub !== 'representation' && sub !== 'color' && sub !== 'selection' && sub !== 'material') {
+        return undefined;
+    }
+    const base = ctx.defaults ? copyRepRecord(ctx.defaults) : {
+        style: 'Lines', styleArgs: [] as number[], colorMode: 'Name',
+        selection: 'all', material: 'Opaque'
+    } as VmdRep;
+    if (sub === 'representation') {
+        if (!tokens[2]) return undefined;
+        base.style = tokens[2];
+        base.styleArgs = [];
+        for (let i = 3; i < tokens.length; i++) {
+            const v = Number(tokens[i]);
+            if (isFinite(v)) base.styleArgs.push(v);
+        }
+        return base;
+    }
+    if (sub === 'color') {
+        if (!tokens[2]) return undefined;
+        const lower = tokens[2].toLowerCase();
+        const known: { [name: string]: string } = {
+            name: 'Name', element: 'Element', beta: 'Beta', occupancy: 'Occupancy',
+            resname: 'ResName', resid: 'ResID', chain: 'Chain', segname: 'SegName',
+            segment: 'SegName', structure: 'Structure', mass: 'Mass', charge: 'Charge'
+        };
+        if (lower === 'colorid' || lower === 'index') {
+            const id = Number(tokens[3]);
+            if (!isFinite(id)) return undefined;
+            base.colorMode = 'ColorID';
+            base.colorArg = Math.round(id);
+            return base;
+        }
+        const mode = known[lower];
+        if (!mode) return undefined;
+        base.colorMode = mode;
+        delete base.colorArg;
+        return base;
+    }
+    if (sub === 'selection') {
+        const expression = tokens.slice(2).join(' ').replace(/^\{|\}$/g, '').trim();
+        if (expression === '') return undefined;
+        base.selection = expression;
+        return base;
+    }
+    if (sub === 'material') {
+        if (!tokens[2]) return undefined;
+        base.material = tokens[2].charAt(0).toUpperCase() + tokens[2].slice(1).toLowerCase();
+        return base;
+    }
+    return undefined;
+}
+
 export class MolecularViewerProvider implements vscode.CustomEditorProvider<MolecularDocument> {
     /** The panel showing each open document (one, see the registration). */
     private readonly panels = new Map<MolecularDocument, EditorPanel>();
+    /**
+     * The pending rep of each document's command port: the state
+     * `mol representation/color/selection/material` set, which the next
+     * `mol addrep` copies. Kept per document so two panels never share it, and
+     * dropped when the document is, exactly like the panel that owns it.
+     */
+    private readonly commandDefaults = new Map<MolecularDocument, VmdRep>();
     private readonly changeEmitter = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<MolecularDocument>>();
     /**
      * Fired once per edit the page makes, so the editor knows the document is
@@ -2569,8 +2708,121 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                 case 'error':
                     vscode.window.showErrorMessage(message.text);
                     break;
+                // --- The command input port ---
+                //
+                // The page owns the box, the history and the keyboard; the host
+                // owns the *meaning* of a command, because a command changes
+                // what the structure is drawn as and that answer has to be the
+                // same one the script reader gives. The page posts the line with
+                // the view state it is looking at (which molecule, which frame),
+                // and gets back an effect to apply plus the sentence to print.
+                case 'vmdCommand': {
+                    const text = typeof message.text === 'string' ? message.text : '';
+                    const view = (message.view && typeof message.view === 'object')
+                        ? message.view as { [key: string]: unknown } : {};
+                    let result: unknown;
+                    try {
+                        result = this.runCommand(document, text, view);
+                    } catch (e: any) {
+                        result = {
+                            command: text.trim(), ok: false,
+                            message: 'the command could not be run: ' + (e && e.message ? e.message : e),
+                            effect: { kind: 'none' }
+                        };
+                    }
+                    post({ command: 'vmdCommandResult', id: message.id, result: result });
+                    break;
+                }
             }
         });
+    }
+
+    /**
+     * Interpret one command line against the document's own structure.
+     *
+     * The state a command is resolved against is the *document's*, not the
+     * page's: the molecule the page says it is showing selects which of the
+     * script's molecules the representation commands address, and the atoms the
+     * selections resolve against are that molecule's atoms as the host parsed
+     * them. The page's edits are deliberately not consulted — a command typed
+     * into the port names a representation of the file, and a selection that
+     * answered differently after every edit would make the port's own history
+     * unreadable.
+     *
+     * The one exception is `select`, whose whole job is to mark atoms *on
+     * screen*: the page resolves that against the atoms it is drawing, with the
+     * selection grammar this host ships, so a structure that was edited in the
+     * view selects what is really there.
+     */
+    private runCommand(
+        document: MolecularDocument,
+        text: string,
+        view: { [key: string]: unknown }
+    ): VmdCommandResult {
+        const scene = document.vmdPayload;
+        const moleculeCount = scene && scene.molecules.length > 0 ? scene.molecules.length : 1;
+        const moleculeIndex = clampIndex(view.molecule, moleculeCount);
+        const payload = scene ? scene.molecules[moleculeIndex] : undefined;
+        const atoms = payload ? payload.atoms : document.data.atoms;
+        const bonds = payload ? payload.bonds : document.data.bonds;
+        const frameCount = payload && payload.frames && payload.frames.length > 0
+            ? payload.frames.length
+            : (document.data.steps && document.data.steps.length > 0
+                ? document.data.steps.length
+                : (document.trajectoryFrames ? document.trajectoryFrames.length : 1));
+        const frameIndex = clampIndex(view.frame, frameCount);
+        const reps = payload ? payload.reps.map(repPayloadToRep) : undefined;
+        const ctx: VmdCommandContext = {
+            atoms: atoms,
+            bonds: bonds,
+            reps: reps,
+            defaults: this.commandDefaults.get(document) || (scene ? defaultRepOf({
+                molecules: scene.molecules.map(function (m) {
+                    return {
+                        sourceFile: m.sourceFile, sourceType: '', label: m.label,
+                        reps: m.reps.map(repPayloadToRep)
+                    };
+                }),
+                colorScaleMethod: scene.colorScaleMethod
+            }) : undefined),
+            molecules: moleculeCount,
+            molecule: moleculeIndex,
+            frame: frameIndex,
+            frames: frameCount,
+            isScript: !!scene && scene.molecules.length > 0,
+            colorScaleMethod: scene ? scene.colorScaleMethod : undefined
+        };
+        const result = parseCommand(text, ctx);
+
+        // A command that only *sets* the pending rep state changes nothing on
+        // screen, so it is remembered rather than applied: `mol representation
+        // CPK` followed by `mol addrep` is how the reference renderer is told
+        // what to add, and the two commands are often typed separately.
+        if (result.ok && result.effect.kind === 'none') {
+            const pending = pendingRepOf(text, ctx);
+            if (pending) this.commandDefaults.set(document, pending);
+        }
+
+        // A representation command is answered with the drawing properties the
+        // *whole* rep list resolves to, so the page never has to resolve a
+        // selection or a style itself. The list here is the command's result
+        // applied to the document's own reps, which is what the picture becomes.
+        if (result.ok && result.effect.kind === 'reps' && reps) {
+            const next = reps.map(function (r) { return copyRepRecord(r); });
+            applyRepChange(next, result.effect.reps);
+            // The drawing is resolved against the molecule's *payload* atoms:
+            // those carry the colours and sizes the script already produced, and
+            // a rep the port adds must not re-derive the ones it did not touch.
+            const draw = resolveRepDraw(atoms, bonds, next, ctx.colorScaleMethod);
+            const effect: VmdRepsApplied = {
+                kind: 'reps',
+                reps: next.map(repToPayload),
+                draw: draw,
+                molecule: moleculeIndex
+            };
+            return Object.assign({}, result, { effect: effect });
+        }
+        return result;
     }
 
     /** Where a Save dialog starts: the folder the structure came from, with the suggested name. */
