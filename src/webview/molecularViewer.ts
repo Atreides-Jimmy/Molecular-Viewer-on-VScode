@@ -34,7 +34,7 @@ import { buildVmdMoleculePayload, resolveVmdSource, readEggMetadata, loadVmdFram
 import { askImportChoice, postImportCopies } from './importHelpers';
 import { renderViewerPage } from './page';
 import {
-    VmdCommandContext, VmdCommandResult, VmdRepsApplied, VmdRepPayload,
+    VmdCommandContext, VmdCommandResult, VmdRepsApplied, VmdRepPayload, VmdMoleculeDelete,
     parseCommand, applyRepChange, resolveRepDraw, defaultRepOf
 } from '../parsers/vmdCommand';
 
@@ -371,6 +371,23 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
      * dropped when the document is, exactly like the panel that owns it.
      */
     private readonly commandDefaults = new Map<MolecularDocument, VmdRep>();
+    /**
+     * The molecules a document's command port has deleted, as indices into the
+     * *script's* own molecule list (as the host parsed it).
+     *
+     * `mol delete` is the one port command that changes *which* molecules exist,
+     * so it cannot be a page-only view state like `mol showrep`: the next
+     * command's `mol <n>` / `mol delete top` has to be numbered against the list
+     * that is really on screen. The host is the authority on that list — it built
+     * the payload — so the deletions are recorded here and the two space
+     * translations happen in `runCommand`.
+     *
+     * Kept per document and dropped with it, exactly like `commandDefaults`.
+     * Cleared by nothing else: a revert or an external reload builds a new panel
+     * and a new document, and a port command is a view state that never reaches
+     * Save, so the file stays what the script wrote.
+     */
+    private readonly deletedMolecules = new Map<MolecularDocument, number[]>();
     private readonly changeEmitter = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<MolecularDocument>>();
     /**
      * Fired once per edit the page makes, so the editor knows the document is
@@ -2760,8 +2777,23 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
         view: { [key: string]: unknown }
     ): VmdCommandResult {
         const scene = document.vmdPayload;
-        const moleculeCount = scene && scene.molecules.length > 0 ? scene.molecules.length : 1;
-        const moleculeIndex = clampIndex(view.molecule, moleculeCount);
+        // Two numberings meet here. The script's own molecule list is what the
+        // payload was built from; `mol delete` removes entries from what the
+        // page shows (see `deletedMolecules`). Every command is phrased in the
+        // *visible* numbering — the one the molecule selector and the `mol <n>`
+        // message use — and resolved against the payload entry it names.
+        //
+        // The page states its own list (`view.molecules`, the stable payload id
+        // of each molecule it is showing). It is the authority: the page refuses
+        // a deletion it cannot apply (in Diff mode, on a crystal), and its ids are
+        // what keep this host's record from drifting away from the picture when
+        // that happens. `liveMoleculeIndices` is the fallback for a page that
+        // states none — an older page, or a message the harness sent by hand.
+        const alive = this.liveMoleculeIndices(document, view.molecules);
+        const visibleCount = alive.length > 0 ? alive.length : 1;
+        const visibleIndex = clampIndex(view.molecule, visibleCount);
+        const moleculeIndex = alive.length > 0 ? alive[visibleIndex] : 0;
+        const moleculeCount = visibleCount;
         const payload = scene ? scene.molecules[moleculeIndex] : undefined;
         const atoms = payload ? payload.atoms : document.data.atoms;
         const bonds = payload ? payload.bonds : document.data.bonds;
@@ -2772,21 +2804,29 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                 : (document.trajectoryFrames ? document.trajectoryFrames.length : 1));
         const frameIndex = clampIndex(view.frame, frameCount);
         const reps = payload ? payload.reps.map(repPayloadToRep) : undefined;
+        // The pending state's seed is the first molecule the page still shows —
+        // not the script's first, which a `mol delete` may have removed.
+        const visibleMolecules: VmdMolecule[] = [];
+        if (scene) {
+            for (const index of alive) {
+                const molecule = scene.molecules[index];
+                if (!molecule) continue;
+                visibleMolecules.push({
+                    sourceFile: molecule.sourceFile, sourceType: '', label: molecule.label,
+                    reps: molecule.reps.map(repPayloadToRep)
+                });
+            }
+        }
         const ctx: VmdCommandContext = {
             atoms: atoms,
             bonds: bonds,
             reps: reps,
             defaults: this.commandDefaults.get(document) || (scene ? defaultRepOf({
-                molecules: scene.molecules.map(function (m) {
-                    return {
-                        sourceFile: m.sourceFile, sourceType: '', label: m.label,
-                        reps: m.reps.map(repPayloadToRep)
-                    };
-                }),
+                molecules: visibleMolecules,
                 colorScaleMethod: scene.colorScaleMethod
             }) : undefined),
             molecules: moleculeCount,
-            molecule: moleculeIndex,
+            molecule: visibleIndex,
             frame: frameIndex,
             frames: frameCount,
             isScript: !!scene && scene.molecules.length > 0,
@@ -2818,11 +2858,147 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                 kind: 'reps',
                 reps: next.map(repToPayload),
                 draw: draw,
-                molecule: moleculeIndex
+                molecule: visibleIndex
             };
             return Object.assign({}, result, { effect: effect });
         }
+
+        // `mol delete` is the one command that changes which molecules exist.
+        // The interpreter counted them in the *visible* numbering, so its answer
+        // is translated here into the payload's own indices, and the deletion is
+        // recorded before the page is told — the page filters its list by those
+        // ids, and states the result on the next line it sends.
+        if (result.ok && result.effect.kind === 'moleculeDelete') {
+            return Object.assign({}, result, {
+                effect: {
+                    kind: 'moleculeDelete' as const,
+                    molecules: this.applyMoleculeDeletion(
+                        document, result.effect.molecules, alive, visibleIndex)
+                }
+            });
+        }
         return result;
+    }
+
+    /**
+     * Record a `mol delete` and answer in the payload's own numbering.
+     *
+     * `alive` is the visible-position → payload-index map the command was
+     * resolved against. The interpreter states positions, because that is what
+     * `mol delete 2` and `mol delete top` mean to a reader looking at the
+     * selector; the page's payload is indexed by the script's own `mol new`
+     * order, so the answer is translated here, once.
+     *
+     * The page is told three things and no more: which positions go, which ones
+     * survive, and which survivor to show. The survivors are also stated by
+     * payload index (`survivingIds`), so the page filters its list by identity —
+     * an answer that arrives twice, or after the page has already dropped an
+     * entry, then cannot remove the wrong molecule.
+     */
+    private applyMoleculeDeletion(
+        document: MolecularDocument,
+        change: VmdMoleculeDelete,
+        alive: number[],
+        visibleIndex: number
+    ): VmdMoleculeDelete {
+        const scene = document.vmdPayload;
+        const total = scene ? scene.molecules.length : 1;
+        const gone: number[] = [];
+        for (const position of change.molecules || []) {
+            if (position >= 0 && position < alive.length) {
+                const index = alive[position];
+                if (gone.indexOf(index) < 0) gone.push(index);
+            }
+        }
+        if (gone.length === 0) {
+            // Nothing the list really has. An answer with no deletion at all —
+            // an empty `molecules` is a no-op to the page, where "every position
+            // is gone" would empty the scene.
+            return {
+                molecules: [], surviving: alive.slice(), remaining: alive.length,
+                molecule: 0, survivingIds: alive.slice()
+            };
+        }
+        const previous = this.deletedMolecules.get(document) || [];
+        for (const index of gone) {
+            if (previous.indexOf(index) < 0) previous.push(index);
+        }
+        // A scene emptied by deletions is put back to one molecule. The
+        // interpreter already refuses the deletion that would empty it, so this
+        // is unreachable for a single command — but the record is what the next
+        // command is numbered against, and leaving it describing a scene with no
+        // molecules would make every later line answer "molecule 1 is outside
+        // 1-0".
+        if (total > 1 && previous.length >= total) {
+            previous.length = total - 1;
+        }
+        this.deletedMolecules.set(document, previous);
+        // The survivors are computed from the *page's own list*: `alive` is what
+        // it is showing, and an entry the page dropped earlier is not in it. That
+        // is what keeps an answer about the list the page really has, rather than
+        // about the host's accumulated idea of it.
+        const surviving: number[] = [];
+        const survivingIds: number[] = [];
+        for (let i = 0; i < alive.length; i++) {
+            if (gone.indexOf(alive[i]) < 0) { surviving.push(i); survivingIds.push(alive[i]); }
+        }
+        // Which molecule the page should show afterwards. The molecule on screen
+        // keeps its place when it survives — a deletion elsewhere must not move
+        // the picture the user is looking at — and only when the molecule it was
+        // showing is the one that went does the survivor that took its place
+        // become the answer. That is the rule the page applies itself, stated
+        // here too so the two cannot disagree.
+        const shownId = alive[visibleIndex];
+        const keptAt = survivingIds.indexOf(shownId);
+        const wanted = typeof change.molecule === 'number' && isFinite(change.molecule)
+            ? Math.round(change.molecule) : 0;
+        const target = keptAt >= 0
+            ? keptAt
+            : Math.max(0, Math.min(surviving.length - 1, wanted));
+        return {
+            molecules: change.molecules.slice(),
+            surviving: surviving,
+            remaining: surviving.length,
+            molecule: target,
+            survivingIds: survivingIds
+        };
+    }
+
+    /**
+     * The payload indices of the molecules the page still shows, in order.
+     *
+     * `stated` is the page's own list of stable ids, when it sent one. It is
+     * preferred over the host's own record because the page can refuse a
+     * deletion (Diff mode, a crystal) after the host has already counted it: the
+     * picture is the truth, so a line is answered against what is really there.
+     * An id the payload does not have is dropped rather than trusted — a page
+     * that has moved on cannot name a molecule this document never had.
+     *
+     * For anything that is not a script this is `[0]`: the document is one
+     * structure and there is no list to filter. A scene whose entries have all
+     * been deleted answers `[]`, which `runCommand` reads as "one molecule, index
+     * 0" — the state the document was opened in, so a command still answers
+     * rather than crashing the port.
+     */
+    private liveMoleculeIndices(document: MolecularDocument, stated?: unknown): number[] {
+        const scene = document.vmdPayload;
+        if (!scene || scene.molecules.length === 0) return [0];
+        if (Array.isArray(stated) && stated.length > 0) {
+            const fromPage: number[] = [];
+            for (const value of stated) {
+                if (typeof value !== 'number' || !isFinite(value)) continue;
+                const index = Math.floor(value);
+                if (index < 0 || index >= scene.molecules.length) continue;
+                if (fromPage.indexOf(index) < 0) fromPage.push(index);
+            }
+            if (fromPage.length > 0) return fromPage;
+        }
+        const gone = this.deletedMolecules.get(document);
+        const out: number[] = [];
+        for (let i = 0; i < scene.molecules.length; i++) {
+            if (!gone || gone.indexOf(i) < 0) out.push(i);
+        }
+        return out;
     }
 
     /** Where a Save dialog starts: the folder the structure came from, with the suggested name. */

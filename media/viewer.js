@@ -214,6 +214,13 @@ function vmdWarningList(list){
 }
 if(VMD){
     VMD.activeSegments=(VMD.molecules[0]&&VMD.molecules[0].segments)||[];
+    // Each molecule keeps the payload index it was built from, for the rest of
+    // the session. `mol delete` filters this list, so positions shift; the id is
+    // what lets the command box say which entries it is showing, and what lets
+    // the host answer `mol <n>` and `mol delete top` about the right one.
+    for(var vmdStable=0;vmdStable<VMD.molecules.length;vmdStable++){
+        if(VMD.molecules[vmdStable])VMD.molecules[vmdStable].stableId=vmdStable;
+    }
     MD.atoms=vmdCopyRecords(VMD.molecules[0]&&VMD.molecules[0].atoms);
     MD.bonds=vmdCopyRecords(VMD.molecules[0]&&VMD.molecules[0].bonds);
     // A molecule may carry its own trajectory (`mol addfile`): its xyz-only
@@ -8389,6 +8396,41 @@ function adoptUndoHistory(key){
     }
     updateUndoBtn();
 }
+/**
+ * Rewrite a parked-history table's keys after the molecule list changed shape.
+ *
+ * A key is `m<position>/f<frame>` (see undoFrameKey), so removing a molecule
+ * renumbers every molecule after it and leaves each parked history claiming a
+ * position that now belongs to a different structure. Walking the molecules in
+ * order and renaming each key to its survivor's position keeps every history
+ * with the structure it was made on; the histories of the molecules that went
+ * are dropped, because nothing on screen is theirs any more.
+ *
+ * A table that already holds the target key keeps it and drops the one being
+ * renamed onto it: two molecules can only collide when the rename is wrong, and
+ * losing one history is better than applying it to the wrong atoms.
+ */
+function remapParkedMoleculeKeys(table,survivingIds){
+    if(!table||!survivingIds)return;
+    var byOld={};
+    for(var i=0;i<survivingIds.length;i++)byOld[survivingIds[i]]=i;
+    var keys=Object.keys(table);
+    for(var k=0;k<keys.length;k++){
+        var key=keys[k];
+        var m=/^m(\d+)(\/.*)?$/.exec(key);
+        if(!m)continue;
+        var oldPos=parseInt(m[1],10);
+        var frame=m[2]||'';
+        if(!Object.prototype.hasOwnProperty.call(byOld,oldPos)){
+            delete table[key];
+            continue;
+        }
+        var newKey='m'+byOld[oldPos]+frame;
+        if(newKey===key)continue;
+        if(!Object.prototype.hasOwnProperty.call(table,newKey))table[newKey]=table[key];
+        delete table[key];
+    }
+}
 // What a saved file's title line says about where the structure came from and
 // what was done to it (the functions that build and record it are at "Save
 // provenance", next to doSave). Declared here, with the other view state, so it
@@ -9381,8 +9423,35 @@ function commandScalarColorOf(a){
     function viewState(){
         return {
             molecule:(typeof vmdMolIdx==='number'?vmdMolIdx:0),
-            frame:(typeof currentFrame==='number'?currentFrame:0)
+            frame:(typeof currentFrame==='number'?currentFrame:0),
+            // The molecules this page is showing, by the stable id each carries
+            // from the payload's own order. The box can delete a molecule, so the
+            // host cannot assume its payload list and this list are the same —
+            // and it must not guess: the id list is what makes `mol <n>`,
+            // `mol delete top` and a rep command all name the molecule that is
+            // really on screen, even after an answer the page refused to apply.
+            molecules:moleculeIds()
         };
+    }
+
+    /**
+     * The stable id of every molecule on the page, in the order they are shown.
+     *
+     * An id is assigned once, from the molecule's position in the payload the
+     * page was built with, and it never changes: filtering the list for a
+     * `mol delete` keeps each survivor's id, so the page can always say which
+     * payload entries it is showing even though its own list has been renumbered.
+     */
+    function moleculeIds(){
+        var out=[];
+        if(!VMD||!VMD.molecules)return out;
+        for(var i=0;i<VMD.molecules.length;i++){
+            var m=VMD.molecules[i];
+            if(!m)continue;
+            if(typeof m.stableId!=='number')m.stableId=i;
+            out.push(m.stableId);
+        }
+        return out;
     }
 
     /** Show the box, with the field focused and its contents selected. */
@@ -9486,6 +9555,10 @@ function commandScalarColorOf(a){
         }
         if(kind==='molecule'){
             if(typeof effect.molecule==='number')switchMolecule(effect.molecule);
+            return;
+        }
+        if(kind==='moleculeDelete'){
+            applyCommandMoleculeDelete(effect.molecules);
             return;
         }
         if(kind==='select'){
@@ -9642,6 +9715,211 @@ function commandScalarColorOf(a){
         if(typeof updateMolInfo==='function')updateMolInfo();
         needsRender=true;
         if(typeof layoutPanels==='function')layoutPanels();
+    }
+
+    /**
+     * Remove the molecules a `mol delete` line names.
+     *
+     * This is the one command that changes *which* molecules exist, so unlike
+     * every other effect it edits the payload's own list. It is still a view
+     * state: `VMD` is the resolved copy of the script the page holds, and Save As
+     * writes the structure on screen, so the file is untouched and reopening it
+     * shows every molecule the script creates.
+     *
+     * The answer states the survivors twice — by the position each one holds
+     * now, and by the payload index it keeps for good — and the page filters with
+     * the stable ids, because the list it holds is the one that is filtered. An
+     * answer that arrives twice, or after the page has already moved on, then
+     * cannot delete the wrong molecule; the position list is only the fallback
+     * for a host that could not state ids (a document that is not a script).
+     *
+     * What has to be re-established after the removal is everything that named a
+     * molecule by position: the molecule on screen, the selector's label and
+     * dropdown, the representation card, the surface list and the scalar legend
+     * (each belongs to the molecule that was showing), the parked undo history
+     * (keyed by position) and the trajectory frame table (the molecule's own).
+     * All of it goes through the one path a molecule switch already uses, so a
+     * delete cannot leave a card or a legend describing a molecule that is gone.
+     */
+    function applyCommandMoleculeDelete(change){
+        if(!VMD||!VMD.molecules||!change||typeof change!=='object')return;
+        // Every molecule on the page carries the id it was built with, and the
+        // ids are established here before anything is filtered: a delete has to
+        // compare what the host still shows with what this page shows, and the
+        // comparison is only meaningful while both are still in payload order.
+        moleculeIds();
+        var ids=[];             // payload indices that survive
+        // A stable id is the molecule's place in the payload the page was built
+        // with, so it is *not* bounded by how many molecules are left: after a
+        // deletion the list is shorter than the ids it still carries. The only
+        // check is that it is a whole number, and the filter below decides
+        // whether the page actually has that molecule.
+        if(Array.isArray(change.survivingIds)){
+            for(var i=0;i<change.survivingIds.length;i++){
+                var id=change.survivingIds[i];
+                if(typeof id==='number'&&isFinite(id)&&id>=0)ids.push(Math.floor(id));
+            }
+        }else if(Array.isArray(change.surviving)){
+            for(var j=0;j<change.surviving.length;j++){
+                var pos=change.surviving[j];
+                if(typeof pos==='number'&&pos>=0&&pos<VMD.molecules.length)ids.push(pos);
+            }
+        }else{
+            return;             // nothing stated: leave the scene alone
+        }
+        // The last molecule stays whatever the answer says: an empty scene has
+        // nothing to draw, draw nothing, and no state that describes it. The host
+        // refuses the deletion that would empty it, so this is the second wall.
+        if(ids.length===0||ids.length>=VMD.molecules.length)return;
+        // The molecule on screen is left as it is when it survives; the answer
+        // says which survivor takes its place otherwise. Every field that names
+        // it by position is re-established below rather than through
+        // switchMolecule, because a deletion is a switch that also drops an
+        // entry: switchMolecule returns early for the molecule already showing,
+        // which is exactly the case where only the *list* changed.
+        var current=VMD.molecules[vmdMolIdx];
+        if(diffMode){
+            // A comparison draws two structures and owns both halves of the
+            // view; the molecule list is not what is on screen, so removing an
+            // entry would leave the comparison describing a payload it no longer
+            // has. Said in the log as well as the status bar: the line *was*
+            // accepted by the host, and a silence here would read as a deletion
+            // that did nothing for no stated reason.
+            refuseMoleculeDelete('Molecule deletion is not available in diff mode');
+            return;
+        }
+        if(CRY){
+            refuseMoleculeDelete('Molecule deletion is not available for crystal structures');
+            return;
+        }
+        // Everything that is still writing the molecule on screen lets go before
+        // its records are replaced — the same set switchMolecule ends, because a
+        // deletion is a switch that also drops an entry.
+        if(vibActive||vibPaused)stopVibration();
+        stopFrameAutoPlay();
+        stopMoveSession();
+        mmCancelRun();
+        vdEnd();
+        if(vmdFramesOf(current))keepTrajectoryFrame(currentFrame);
+        invalidateAddHRequests();
+        // The history belongs to the molecule it was made on and is parked under
+        // that molecule's key, which carries the molecule's *position*. A delete
+        // renumbers every position after the one it drops, so the parked keys are
+        // remapped here — the alternative is a stack that is silently handed to
+        // whichever molecule later holds its number, which is exactly the bug the
+        // frame key was introduced to prevent. Histories of the molecules that go
+        // are dropped, because nothing on screen is theirs any more.
+        var undoFromKey=undoFrameKey();
+        parkUndoHistory(undoFromKey);
+        if(typeof remapParkedMoleculeKeys==='function'){
+            remapParkedMoleculeKeys(undoParked,ids);
+            remapParkedMoleculeKeys(redoParked,ids);
+        }
+        // The histories have to survive the remap; the two loops above drop the
+        // ones whose molecule is gone, which nothing will take up again.
+        // A park/remap pass can exceed the atom budget, so the same bound the
+        // switch path applies is applied again.
+        while(Object.keys(undoParked).length>1&&undoParkedAtoms()>UNDO_PARK_MAX_ATOMS){
+            var oldest=Object.keys(undoParked)[0];
+            delete undoParked[oldest];
+            delete redoParked[oldest];
+        }
+        // The list the page draws from is filtered by *stable id*, not spliced
+        // by position: the page's own list is already the filtered one, so a
+        // position would name a different molecule after the first deletion, and
+        // an id that is already gone simply matches nothing. That is what makes
+        // an answer safe to apply twice and safe to apply after the page has
+        // refused an earlier one.
+        var keep={};
+        for(var k=0;k<ids.length;k++)keep[ids[k]]=true;
+        var kept=[];
+        for(var mi=0;mi<VMD.molecules.length;mi++){
+            var molecule=VMD.molecules[mi];
+            if(!molecule)continue;
+            if(typeof molecule.stableId!=='number')molecule.stableId=mi;
+            if(keep[molecule.stableId])kept.push(molecule);
+        }
+        // Nothing matched: the answer was made for a list this page no longer
+        // has, so applying it would delete a molecule nobody asked to delete.
+        if(kept.length===0||kept.length>=VMD.molecules.length)return;
+        // Where the survivor the answer names really is, and where the molecule
+        // that was showing went: `change.molecule` is a position in the surviving
+        // list, which is the list just built, so it is read directly.
+        var target=0;
+        if(typeof change.molecule==='number'&&change.molecule>=0&&change.molecule<kept.length){
+            target=change.molecule;
+        }
+        var keptCurrent=-1;
+        if(current){
+            for(var ki=0;ki<kept.length;ki++)if(kept[ki]===current){keptCurrent=ki;break}
+        }
+        // The molecule on screen keeps its place when it survives: a deletion
+        // elsewhere must not move the picture the user is looking at. It only
+        // follows the answer when the molecule it was showing is the one that
+        // went.
+        if(keptCurrent>=0)target=keptCurrent;
+        VMD.molecules=kept;
+        MD.structureRevision=(MD.structureRevision||0)+1;
+        vmdMolIdx=target;
+        var m=VMD.molecules[vmdMolIdx];
+        MD.atoms=vmdCopyRecords(m.atoms);
+        MD.bonds=vmdCopyRecords(m.bonds);
+        MD.charge=m.charge;
+        MD.multiplicity=m.multiplicity;
+        MD.gjfMeta=m.gjfMeta||null;
+        MD.warnings=(m.parseWarnings||[]).slice();
+        MD.hasExplicitBonds=!!m.hasExplicitBonds;
+        VMD.activeSegments=m.segments||[];
+        var hasFrames=vmdAdoptFrames(m,false);
+        if(hasFrames&&m.frames[0]&&m.frames[0].atoms){
+            MD.atoms=vmdCopyRecords(m.frames[0].atoms);
+            MD.bonds=vmdCopyRecords(m.frames[0].bonds||[]);
+        }
+        vmdHiddenSegments={};
+        vmdSurfCacheKey=null;
+        vmdSurfCaches.length=0;
+        resetRepPanelState();
+        resetSelection();
+        adoptUndoHistory(undoFrameKey());
+        resetRotAxisState();
+        if(currentMode==='mmOpt'){mmLastResult=null;refreshMmPanel()}
+        clearViewPivot();
+        // The selector describes the list, not the molecule: a delete changes how
+        // many there are, so the arrows and the dropdown follow.
+        setVmdNavEnabled(VMD.molecules.length>1&&!CRY);
+        rebuildScene();
+        updateMolLabel();
+        syncFrameNav();
+        rebuildRepPanel();
+        updateMolInfo();
+        // The view survives the switch, exactly as it does for `mol <n>`: the
+        // molecules of one script are usually the same system at different
+        // stages, and re-framing would throw away the orientation a comparison
+        // was lined up in. Only a survivor of a very different size reframes.
+        var d=computeInitialCamDist();
+        var keepView=initCam>0&&d>0&&Math.abs(d-initCam)<=KEEP_VIEW_SLACK*Math.max(d,initCam);
+        initCam=d;
+        if(keepView){
+            camDist=Math.max(1,Math.min(500,camDist));
+            camera.position.set(0,0,camDist);
+        }else{
+            camDist=d;
+            camera.position.set(0,0,d);
+            panX=0;panY=0;
+        }
+        updateTransform();
+        provReset();
+        needsRender=true;
+        if(typeof layoutPanels==='function')layoutPanels();
+    }
+
+    /** Say why a deletion the host accepted was not applied, in the log and the bar. */
+    function refuseMoleculeDelete(reason){
+        // The transcript is where a reader looks for what a command did: silence
+        // there after an `ok` message from the host would look like a bug rather
+        // than a state the page is in.
+        writeLine(reason,'bad');
+        modeInfoEl.textContent=reason;
     }
 
     /**
@@ -9850,7 +10128,7 @@ function commandScalarColorOf(a){
     // through it, so a page that failed to build the box never answers a
     // command (the host's answer is dropped) instead of throwing.
     window.__MV_COMMAND_PORT__={open:openPort,close:closePort,run:runCommand,
-        isOpen:portOpen,handleResult:handleResult};
+        isOpen:portOpen,handleResult:handleResult,deleteMolecules:applyCommandMoleculeDelete};
 })();
 
 // The side tools' own door to the command box: the first icon of the rail. It

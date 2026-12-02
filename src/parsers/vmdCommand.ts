@@ -240,6 +240,13 @@ export const VMD_COMMANDS: { group: string; items: VmdCommandHelp[] }[] = [
                 examples: ['mol 2']
             },
             {
+                usage: 'mol delete <n|top>',
+                text: 'Remove a molecule from the scene (1-based, the number the selector shows; `top` ' +
+                    'is the molecule on screen). The script\'s last molecule stays: an empty scene has ' +
+                    'nothing to draw, and this port cannot load a structure back.',
+                examples: ['mol delete 2', 'mol delete top']
+            },
+            {
                 usage: 'select <expression>',
                 text: 'Select atoms with the selection language and mark them in the view.',
                 examples: ['select name CA', 'select {within 3 of element Fe}']
@@ -314,6 +321,40 @@ export interface VmdRepChange {
     removed?: number[];
 }
 
+/**
+ * The molecules a `mol delete` line removes.
+ *
+ * The conversation this answer has to carry is three facts the page cannot work
+ * out for itself without guessing: *which* molecules go, *which* ones survive,
+ * and *which* one is on screen afterwards.
+ *
+ * `molecules` is given descending, for the same reason `VmdRepChange.removed`
+ * is: each removal renumbers the ones after it, so a caller that splices a list
+ * has to walk it from the end.
+ *
+ * `surviving` is stated in the numbering the list has *now*, so the caller can
+ * filter with it rather than splicing; the host adds `survivingIds` — the same
+ * molecules by the payload's stable index — because the page's own list is
+ * filtered by identity, which cannot drift when an answer is applied twice or
+ * not at all.
+ */
+export interface VmdMoleculeDelete {
+    /** Positions to remove, descending, in the numbering the list has now. */
+    molecules: number[];
+    /** Positions that survive, in the numbering the list has now. */
+    surviving: number[];
+    /** Molecules that survive the deletion. */
+    remaining: number;
+    /** The position (in the surviving list) to show afterwards. */
+    molecule: number;
+    /**
+     * The same survivors by stable id: the payload's own molecule index, which
+     * never changes. Filled by the host on the answer; the interpreter cannot
+     * know it, because it only ever sees how many molecules there are.
+     */
+    survivingIds?: number[];
+}
+
 /** A scalar colouring request. */
 export interface VmdScalarChange {
     mode: 'Beta' | 'Occupancy';
@@ -339,6 +380,8 @@ export type VmdCommandEffect =
     | { kind: 'frame'; frame: number | { step: number } }
     /** A molecule to switch to (0-based). */
     | { kind: 'molecule'; molecule: number }
+    /** Molecules a `mol delete` line removes, and how many are left. */
+    | { kind: 'moleculeDelete'; molecules: VmdMoleculeDelete }
     /** Atoms the page should select. */
     | { kind: 'select'; indices: number[] | null; expression: string; warning: string | null }
     /** A scalar colouring of the whole structure. */
@@ -922,6 +965,9 @@ function molCommand(
             kind: 'reps', reps: { removed: [index] }
         });
     }
+    if (sub === 'delete') {
+        return deleteMolecule(tokens, ctx, done);
+    }
     if (sub === 'showrep') {
         const index = repTarget(tokens, ctx, 'showrep');
         const state = argAfterRep(tokens, 3);
@@ -977,6 +1023,111 @@ function molCommand(
         }, resolved.warning ? [resolved.warning] : undefined);
     }
     throw new CommandError('mol ' + sub + ' is not a representation command this port reads');
+}
+
+/**
+ * `mol delete <molecule|top|all>`, the one command that removes what the
+ * viewer is showing rather than changing how it is drawn.
+ *
+ * The reference renderer's own form names a molecule id; the port is addressed
+ * from the selector's own numbering (1-based, the numbers the molecule list
+ * writes beside each row), so `mol delete 2` is the molecule the list calls 2,
+ * and `top` is "the molecule on screen". Both are accepted because a script
+ * pasted into the box writes the renderer's id form while a reader looking at
+ * the list types what they see.
+ *
+ * Two refusals are deliberate rather than incidental:
+ *
+ *   * the last molecule cannot be deleted. A viewer with no structure has
+ *     nothing to draw, nothing to save and no page state that describes it, and
+ *     this port cannot load one back (`mol new` is not a port command). Saying
+ *     so is honest; an empty picture would look like a crash.
+ *   * `all` is refused for the same reason, and the message names the reason,
+ *     so a script that ends with `mol delete all` is answered rather than
+ *     half-applied.
+ *
+ * A number past the end is a typo and refused, exactly as a rep number is: the
+ * message names the range the document really has.
+ */
+function deleteMolecule(
+    tokens: string[],
+    ctx: VmdCommandContext,
+    done: (message: string, effect: VmdCommandEffect, warnings?: string[]) => VmdCommandResult
+): VmdCommandResult {
+    const token = (tokens[2] || '').trim();
+    const written = token.toLowerCase();
+    if (written === '') {
+        throw new CommandError(ctx.molecules <= 1
+            ? 'this document has one molecule, so there is nothing to delete'
+            : 'mol delete needs a molecule: `mol delete <n>` (1-' + ctx.molecules + ') or `mol delete top`');
+    }
+    if (written === 'all') {
+        throw new CommandError('mol delete all would leave no molecule to draw: this port cannot load ' +
+            'a structure back, so at least one must stay. Delete the others one at a time');
+    }
+    let index: number;
+    if (written === 'top') {
+        index = ctx.molecule;
+    } else {
+        const n = Number(token);
+        if (!isFinite(n)) {
+            throw new CommandError('"' + token + '" is not a molecule: give a number 1-' +
+                ctx.molecules + ', `top`, or `all`');
+        }
+        if (n < 1 || n > ctx.molecules) {
+            throw new CommandError('molecule ' + n + ' is outside 1-' + ctx.molecules);
+        }
+        index = Math.round(n) - 1;
+    }
+    const remaining = ctx.molecules - 1;
+    if (remaining < 1) {
+        throw new CommandError('molecule ' + (index + 1) + ' is the only one: deleting it would leave ' +
+            'nothing to draw, and this port cannot load a structure back');
+    }
+    // The survivors, in the numbering they have now, and a suggestion of which
+    // one to show: the entry after the deleted one, or the last one when the
+    // deletion was the end of the list. The host overrides `molecule` with the
+    // molecule that is really on screen — a deletion elsewhere must not move the
+    // picture — so this is only the answer for a caller that has no view state.
+    const surviving: number[] = [];
+    for (let i = 0; i < ctx.molecules; i++) if (i !== index) surviving.push(i);
+    const shown = index < surviving.length ? index : surviving.length - 1;
+    return done('deleted molecule ' + (index + 1) + ' (' + remaining + ' left)', {
+        kind: 'moleculeDelete',
+        molecules: {
+            molecules: [index], surviving: surviving,
+            remaining: remaining, molecule: shown
+        }
+    });
+}
+
+/**
+ * A molecule list with some entries removed, in place.
+ *
+ * `change.surviving` names the entries in the numbering the list has *now*, so
+ * the caller states what it keeps rather than what it drops: an entry the list
+ * does not have is ignored instead of taking the caller down, and the removals
+ * are applied from the highest position down so each splice cannot renumber a
+ * later one.
+ *
+ * Returns the removed positions, for a caller that has to say what happened.
+ */
+export function applyMoleculeDelete<T>(list: T[], change: VmdMoleculeDelete): {
+    removed: number[];
+} {
+    const removed: number[] = [];
+    if (!change.surviving) {
+        for (const idx of change.molecules || []) {
+            if (idx >= 0 && idx < list.length && removed.indexOf(idx) < 0) removed.push(idx);
+        }
+    } else {
+        for (let i = 0; i < list.length; i++) {
+            if (change.surviving.indexOf(i) < 0) removed.push(i);
+        }
+    }
+    removed.sort(function (a, b) { return b - a; });
+    for (const idx of removed) list.splice(idx, 1);
+    return { removed: removed };
 }
 
 /**
