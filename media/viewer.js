@@ -97,6 +97,28 @@ var STICK_JOINT_R=BOND_R;
 function bondPieceRadius(b){
     return (b&&typeof b.vmdR==='number')?b.vmdR:BOND_R;
 }
+// One rule for a material's opacity, shared by every reader below: only a finite
+// number strictly between 0 and 1 is a translucency. Anything else — a value the
+// file states nowhere at all, a number a formula drove to zero, a value that is
+// not a number — is drawn opaque.
+//
+// This is the door that has to be narrow, because the two wrong answers it can
+// give are both silent, and one of them is how every bond in every file once
+// disappeared: a missing material read as 0.00 draws the sticks (or the balls)
+// at zero opacity, i.e. not at all, and a structure file looks like one with no
+// bonds; a translucent value read as 1 quietly ignores the script. An absent
+// material must mean exactly what the viewer has always drawn, so the function
+// answers null — "no translucency stated" — rather than a number that could be
+// mistaken for one.
+//
+// It lives here, beside the bond radius, because it is read by the two bond
+// pools (newBondPool, bondPoolFor) and by the scene build (rebuildScene) that
+// draws the atoms: one rule, one place, above all three.
+function translucencyOf(opacity){
+    if(typeof opacity!=='number'||!isFinite(opacity))return null;
+    if(opacity<=0||opacity>=0.999)return null;
+    return opacity;
+}
 var CRY=MD.crystal||null;
 // ===== Trajectory frames =====
 // A molecular-dynamics trajectory (GROMACS XTC/TRR, CHARMM/NAMD/LAMMPS DCD,
@@ -2868,7 +2890,8 @@ var _bpCol=new THREE.Color(),_bpY=new THREE.Vector3(0,1,0);
 // structure whose script states no material keeps exactly the single pool it
 // always had.
 function newBondPool(shininess,emiCol,emiInt,parent,opacity){
-    var op=(typeof opacity==='number'&&opacity<0.999)?opacity:1;
+    var stated=translucencyOf(opacity);
+    var op=stated===null?1:stated;
     return {
         pieces:[],
         inst:null,
@@ -2970,16 +2993,24 @@ function poolClear(pool){
 // about the ordinary case changes — not the draw-call count, not the buffers,
 // not the material.
 var bondPool=newBondPool(40,0,0,moleculeGroup);
-// The pool a piece of a given opacity is drawn from. 1 (and anything ≥ 0.999,
-// or nothing stated) is the ordinary pool above; a translucent material gets its
-// own, created on first use and kept for the life of the page.
+// The pool a piece of a given opacity is drawn from. `undefined` (a file that
+// states no material, which is every plain coordinate file) is the ordinary
+// pool above, and so is anything a script writes that is not a real
+// translucency; only a value strictly between 0 and 1 gets a pool of its own,
+// created on first use and kept for the life of the page.
+//
+// The ordinary case is the one `translucencyOf` exists for (above). An unstated
+// material reaching this function as 0 — which is what a `typeof` test that
+// defaults to a 0 sentinel produces — would open a 0.00 pool and draw every
+// stick in the file at zero opacity, so the file would look like one without
+// bonds. The default therefore comes from the one rule, not from a literal.
 var bondPoolsByOpacity={};
 function bondPoolFor(opacity){
-    var op=(typeof opacity==='number'&&opacity<0.999)?opacity:1;
-    if(op>=0.999)return bondPool;
-    var key=op.toFixed(2);
+    var stated=translucencyOf(opacity);
+    if(stated===null)return bondPool;
+    var key=stated.toFixed(2);
     var pool=bondPoolsByOpacity[key];
-    if(!pool){pool=newBondPool(40,0,0,moleculeGroup,op);bondPoolsByOpacity[key]=pool}
+    if(!pool){pool=newBondPool(40,0,0,moleculeGroup,stated);bondPoolsByOpacity[key]=pool}
     return pool;
 }
 /** Every bond pool the main structure draws from, the ordinary one included. */
@@ -5248,8 +5279,10 @@ function rebuildScene(keepCenter){
                        // A script's material opacity, when the winning
                        // representation states one. Undefined for everything
                        // else, so the appearance key of an ordinary atom is
-                       // exactly the string it always was.
-                       opacity:(typeof a.vmdOpacity==='number'&&a.vmdOpacity<0.999)?a.vmdOpacity:null};
+                       // exactly the string it always was. It goes through the
+                       // same rule the bonds use, so a value that is not a real
+                       // translucency can never make an atom invisible.
+                       opacity:translucencyOf(a.vmdOpacity)};
         mesh.visible=drawn;
         atomMeshes.push(mesh);
         // The translucent shell a material stack asks for, when one does. It is
@@ -6181,8 +6214,12 @@ function createBond(b){
     if(br<=0.0005)return;
     // The same representation also states the bond's material: a Glass bond is
     // drawn at 0.30 opacity, and the pool keys its material on it so a
-    // translucent stick is a material of its own.
-    var bop=(typeof b.vmdOpacity==='number'&&b.vmdOpacity<0.999)?b.vmdOpacity:0;
+    // translucent stick is a material of its own. A bond the file states no
+    // material for passes `undefined` through — never a number — so the one
+    // rule in translucencyOf decides, and an unstated material can never be
+    // read as "zero opacity" (which is what made every bond in every file
+    // disappear).
+    var bop=b.vmdOpacity;
     var ord=b.order||1;
     // Multiple-bond line offsets keep their proportions to the bond radius.
     var offK=br/BOND_R;
