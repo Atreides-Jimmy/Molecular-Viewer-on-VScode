@@ -272,7 +272,7 @@ The list mirrors the extensions the viewer registers; drop any line you do not w
 | PNG | Export the 3D view as a PNG (size and background) |
 | Reset View | Return to the initial view orientation |
 
-Shortcuts work when the 3D view has focus and do not override editor keybindings; text fields keep their own keys. Copy and paste use the viewer's own clipboard, so they never replace text you copied elsewhere.
+Shortcuts work when the 3D view has focus and do not override editor keybindings; text fields keep their own keys. Each shortcut acts once per press of the key — holding it down does not repeat the action (arrow keys, `,`/`.`/`[`/`]` and Home/End are the exception, where holding is the point). Copy and paste use the viewer's own clipboard, so they never replace text you copied elsewhere.
 
 #### Editing Workflow
 
@@ -583,7 +583,7 @@ SMILES 支持有机子集以及分支、`%nn` 环闭合、芳香性、显式键�
 | PNG | 把 3D 视图导出为 PNG（可选尺寸与背景） |
 | Reset View | 恢复初始视图朝向 |
 
-快捷键只在 3D 视图获得焦点时生效，不会占用编辑器的快捷键；文本输入框保留自己的按键。复制粘贴使用查看器自己的剪贴板，不会替换你在别处复制的文本。
+快捷键只在 3D 视图获得焦点时生效，不会占用编辑器的快捷键；文本输入框保留自己的按键。每个快捷键每按一次只执行一次——按住不放不会重复触发（方向键、`,`/`.`/`[`/`]` 与 Home/End 除外，它们按住就是要连续步进）。复制粘贴使用查看器自己的剪贴板，不会替换你在别处复制的文本。
 
 #### 编辑流程
 

@@ -6326,7 +6326,8 @@ var moveKeyActive=false;       // a Ctrl+arrow fragment rotation session in prog
 var moveKeyLatch=false;        // block fragment-key restart until arrows released
 var keyRotLatch=false;         // block view rotation until arrows released (after a fragment session ends mid-hold)
 var ctrlDown=false;            // live Ctrl modifier state
-var zHistoryKeyHeld=false;     // the Z key is down; cleared by keyup or blur
+// The history shortcut's own key state lives with the keyboard block below (the
+// press is judged there, and the editor's echo of it is matched there).
 var panGrabActive=false;       // view pan uses cursor locking
 var panGrabOffset={x:0,y:0};   // grabbed point world xy minus pan offset
 var panRefZ=0;                 // world z of the pan reference plane
@@ -10308,10 +10309,13 @@ window.addEventListener('message',function(event){
             modeInfoEl.textContent=MODE_INFO[currentMode]||currentMode;
         }
     }else if(msg.command==='hostSave'){
-        hostSaveRequest();
+        // One Save per physical press: the page's own Ctrl+S may already have
+        // written for the press the editor is now answering.
+        if(keyPressClaim(['KeyS']))hostSaveRequest();
     }else if(msg.command==='hostSaveTo'){
         // The editor's own Save As: the destination is already chosen, so only
         // the content is missing and its format comes from the file name.
+        if(!keyPressClaim(['KeyS']))return;
         hostSavePending=true;
         var outcome=doSave({format:typeof msg.format==='string'?msg.format:'xyz'});
         if(outcome==='failed')postSaveCancelled();
@@ -10321,13 +10325,17 @@ window.addEventListener('message',function(event){
         // about an open dialog: a measurement dialog is previewing geometry on
         // top of a snapshot of its own, and a history step underneath it would
         // leave the dialog's Cancel restoring the wrong state.
-        if(!modalOpen())doUndo();
+        //
+        // One step per physical press: a held Ctrl+Z reaches this command once
+        // per auto-repeat, and only the press itself may walk the history.
+        if(keyPressClaim(['KeyZ'])){if(!modalOpen())doUndo()}
     }else if(msg.command==='hostRedo'){
         // The editor's Redo command, routed to the same history: the state an
         // undo walked away from is on the redo stack, so this is the exact
         // inverse and the page's own Ctrl+Shift+Z makes the same call — and is
-        // held back by an open dialog for the same reason.
-        if(!modalOpen())doRedo();
+        // held back by an open dialog for the same reason. One step per press
+        // here too.
+        if(keyPressClaim(['KeyZ'])){if(!modalOpen())doRedo()}
     }else if(msg.command==='hostSession'){
         vscodeApi.postMessage({command:'session',session:buildSession()});
     }else if(msg.command==='fileChanged'){
@@ -26517,6 +26525,106 @@ var IS_MAC=/^(Mac|iPhone|iPad|iPod)/.test(navigator.platform||'');
 var KEY_MOD=IS_MAC?'Cmd':'Ctrl';
 function keyTargetEditable(t){if(!t)return false;var n=t.tagName;return n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||t.isContentEditable===true}
 function modalOpen(){return !!(modalOverlay&&modalOverlay.classList.contains('show'))||!!(window.__MV_COMMAND_PORT__&&window.__MV_COMMAND_PORT__.isOpen&&window.__MV_COMMAND_PORT__.isOpen())}
+
+// ===== One action per physical press =====
+// A held key keeps producing keydowns: the platform repeats them (and some
+// platforms never mark those repeats), and the editor turns every one of them
+// into a fresh command of its own — so a viewer that answered each keydown ran
+// down its whole undo history from a single press of Ctrl+Z. Every one-shot
+// shortcut is therefore judged by the *press*, never by the event: the first
+// keydown of a physical key acts, every later keydown while that key is still
+// down is consumed and acts nothing, and only the keyup — or losing the focus —
+// opens the door for the next press.
+//
+// The latch is keyed on the physical key alone (`e.code`, with the layout's own
+// `e.key` as the fallback for a platform that sends no code) and never on the
+// modifiers: pressing Shift half-way down a held Ctrl+Z is still the same press
+// and must not turn into a redo. A key whose *purpose* is to run while held —
+// the arrows that rotate the view, and the frame/molecule steppers — is not
+// latched here; those keep their own repeat.
+var shortcutPresses={};        // keyId -> the press the page is inside
+// How long a finished press still answers the editor's echo of it. The editor's
+// command arrives a few milliseconds behind the keydown that caused it, and
+// never later than this while the key is still down.
+var SHORTCUT_ECHO_GRACE=600;
+function shortcutNow(){return (typeof performance!=='undefined'&&performance.now)?performance.now():Date.now()}
+/** The one name a physical key answers to, whatever the layout or modifiers. */
+function shortcutKeyId(e){
+    if(!e)return '';
+    if(typeof e.code==='string'&&e.code!=='')return e.code;
+    return typeof e.key==='string'&&e.key!==''?'key:'+e.key.toLowerCase():'';
+}
+/** The press a keydown belongs to; only a keyup ends a press. */
+function shortcutPress(e){
+    var id=shortcutKeyId(e);
+    if(id==='')return null;
+    var press=shortcutPresses[id];
+    if(!press||!press.held){press={held:true,acted:false,field:false,t:shortcutNow()};shortcutPresses[id]=press}
+    return press;
+}
+/**
+ * True exactly once per physical press: the first keydown that asks for it.
+ *
+ * A repeat is refused outright as well, because it is never the start of a
+ * press — that is the platform's own word for "still the same press", and some
+ * platforms never send it at all, which is why the latch above exists. A
+ * keydown with no identity to latch on (a synthetic event carrying neither key
+ * nor code) is left its own press rather than swallowed.
+ */
+function shortcutAct(press,e){
+    if(e&&e.repeat===true)return false;
+    if(!press)return true;
+    if(press.acted)return false;
+    press.acted=true;press.t=shortcutNow();
+    return true;
+}
+/** End the press of a released key; the record stays for the editor's echo. */
+function shortcutRelease(e){
+    var id=shortcutKeyId(e);
+    if(id==='')return;
+    var press=shortcutPresses[id];
+    if(press){press.held=false;press.t=shortcutNow()}
+}
+/** Forget every press: no keyup follows a release made in another window. */
+function shortcutReleaseAll(){shortcutPresses={}}
+/**
+ * The editor's channel answering one press of a key: true when this command is
+ * that press's one action, false when the page already served it.
+ *
+ * The editor has doors of its own into the history (`hostUndo`/`hostRedo`) and
+ * into Save (`hostSave`): its keybindings reach the page as commands, and a held
+ * key reaches them once per auto-repeat. A command that arrives while the same
+ * physical key is down — or in the moment right after the press that served it —
+ * is that same press, so serving it again would undo two steps for one keystroke
+ * or write the file twice.
+ *
+ * Whichever door answers first claims the press: the page's own key handler is
+ * refused afterwards, and so is a second command. A key the page refused for a
+ * reason of its own (it belongs to a text field, or a dialog is open) leaves the
+ * press unserved, so the editor's command is that press's one action — which is
+ * the behaviour every press had before, now held to one per press.
+ *
+ * A command with no press behind it is served exactly as before: the Edit menu
+ * and the toolbar's own Undo/Redo, Save All, and the close prompt.
+ */
+function keyPressClaim(ids){
+    var now=shortcutNow(),i,press;
+    for(i=0;i<ids.length;i++){
+        press=shortcutPresses[ids[i]];
+        if(!press)continue;
+        if(!(press.held||now-press.t<SHORTCUT_ECHO_GRACE))continue;
+        // The page served this press itself; its own flow answers the editor.
+        if(press.acted)return false;
+        // A press the page left to a text field is the field's own: the viewer
+        // does not step the structure behind a field the reader is typing in.
+        if(press.field)return false;
+        // This command is the press's action: it takes the press, so the page's
+        // own key handler (and any further command for it) stands down.
+        press.acted=true;press.t=now;
+        return true;
+    }
+    return true;
+}
 /**
  * Esc: back out of exactly one state, in the order the user built them up.
  * Every step takes back something the user started and nothing else — a
@@ -26557,14 +26665,31 @@ function escapeOneLevel(){
     var nb=document.getElementById('snap-btn');if(nb)nb.title='Export the 3D view as a PNG image';
 })();
 document.addEventListener('keydown',function(e){
+    // Every one-shot shortcut below is settled against this press, not against
+    // the event: `shortcutAct` is true for the first keydown of a physical key
+    // and false for every keydown that arrives while that key is still down —
+    // whether or not the platform calls it a repeat. The record is also what the
+    // editor's own channels consult (see keyPressClaim), so one press cannot
+    // act twice through two doors.
+    var press=shortcutPress(e);
+    var editable=keyTargetEditable(e.target);
+    // A press the page leaves to a field belongs to that field: Ctrl+Z there is
+    // the field's own undo, and the editor's command for the same press must not
+    // step the structure behind the field being typed in (see keyPressClaim).
+    if(press&&editable)press.field=true;
     if(e.key==='Escape'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
         // The command box is the outermost thing a reader can be in, and Esc
         // closes it before it takes away a tool or a selection: the box's own
         // keydown handler stops the event, so this only runs when the focus has
-        // already left the field.
+        // already left the field. One level per press: a held Esc backs out of
+        // one thing, not out of everything the reader built up.
         var port=window.__MV_COMMAND_PORT__;
-        if(port&&port.isOpen&&port.isOpen()){e.preventDefault();port.close();return}
-        if(escapeOneLevel()){e.preventDefault();return}
+        if(port&&port.isOpen&&port.isOpen()){
+            e.preventDefault();
+            if(shortcutAct(press,e))port.close();
+            return;
+        }
+        if(shortcutAct(press,e)&&escapeOneLevel()){e.preventDefault();return}
     }
     // The command box's own shortcut: Ctrl/Cmd+Alt+V is unused by the editor
     // and by every panel, and it is easy to reach. It is settled before the
@@ -26575,27 +26700,25 @@ document.addEventListener('keydown',function(e){
     // `mol …` language can address (see the icon's own gate above): a key that
     // opens a prompt whose every representation command is refused would be
     // worse than no key at all.
-    if(VMD&&(e.ctrlKey||e.metaKey)&&e.altKey&&!e.shiftKey&&!e.repeat&&
+    if(VMD&&(e.ctrlKey||e.metaKey)&&e.altKey&&!e.shiftKey&&
         ((e.key||'').toLowerCase()==='v'||e.code==='KeyV')){
         var commandPort=window.__MV_COMMAND_PORT__;
         if(commandPort){
             e.preventDefault();
             e.stopPropagation();
+            // A held key does not open and close the box over and over.
+            if(!shortcutAct(press,e))return;
             if(commandPort.isOpen())commandPort.close();
             else commandPort.open('mol ');
             return;
         }
     }
-    // The undo/redo key is judged by its own press-and-release, not by what the
-    // platform calls a repeat: some environments keep sending fresh-looking
-    // keydowns for a held key. The first keydown of the physical key counts as
-    // the press, every later one is still the same press, and only the keyup
-    // (or losing focus) opens the door for another one.
-    var zKey=(e.code==='KeyZ')||((e.key||'').toLowerCase()==='z');
-    var zWasHeld=zHistoryKeyHeld;
-    if(zKey)zHistoryKeyHeld=true;
-    var editable=keyTargetEditable(e.target);
+    // The undo/redo key answers to `e.key` on a layout where the physical key
+    // is elsewhere (AZERTY) and to `e.code` on one where the layout rewrites
+    // the letter (Cyrillic), so both halves are read before anything else —
+    // once, in front of the branches, because the redo below reads the same two.
     var mod=e.ctrlKey||e.metaKey;
+    var lk=(e.key||'').toLowerCase();
     if(mod&&!e.altKey&&!e.shiftKey){
         // e.key follows the layout (on AZERTY Ctrl+Z arrives as 'z'), e.code
         // does not (on a Cyrillic layout it arrives as 'я'), so a shortcut
@@ -26609,49 +26732,51 @@ document.addEventListener('keydown',function(e){
             // consumed here but must not walk the history any further.
             if(!editable&&!modalOpen()){
                 e.preventDefault();
-                if(!zWasHeld&&!e.repeat)doUndo();
+                if(shortcutAct(press,e))doUndo();
                 return;
             }
         }else if(lk==='s'||e.code==='KeyS'){
+            // One Save per physical press, whether it opens the dialog, presses
+            // the dialog's Save, or re-writes the file this session wrote. The
+            // key is consumed in every branch, so a held key never opens and
+            // replaces the dialog over and over.
             if(modalOpen()){
                 // The Save dialog is the one dialog that can finish its own
                 // job from the keyboard: a second Ctrl+S presses its Save
                 // button, keeping the format already chosen.
                 var fmtEl=document.getElementById('m-fmt'),okEl=document.getElementById('m-ok');
-                if(fmtEl&&okEl){e.preventDefault();okEl.click();return}
+                if(fmtEl&&okEl){e.preventDefault();if(shortcutAct(press,e))okEl.click();return}
                 // Any other dialog is replaced: the save dialog's showModal
                 // dismisses it through its own Cancel first, so a measurement
                 // preview is put back instead of being committed by the Save.
-                if(!editable){e.preventDefault();hostSaveRequest();return}
+                if(!editable){e.preventDefault();if(shortcutAct(press,e))hostSaveRequest();return}
             }else if(!editable){
                 // The same call the editor's own Ctrl+S makes (see
                 // hostSaveRequest): the file this session last wrote is written
                 // again, and until there is one the format dialog opens.
-                e.preventDefault();hostSaveRequest();return;
+                e.preventDefault();if(shortcutAct(press,e))hostSaveRequest();return;
             }
         }else if(lk==='a'||e.code==='KeyA'){
             // Select every atom. Outside a text field the page has no use for
             // select-all, so the key is consumed either way: a refusal (a dialog
-            // is open) must not quietly select the page's text instead. Auto-
-            // repeat is ignored — each repeat would rebuild the whole selection
-            // and re-highlight every atom.
-            if(!editable&&!e.repeat){e.preventDefault();selectAllAtoms();return}
+            // is open) must not quietly select the page's text instead. A held
+            // key does not rebuild the whole selection on every repeat.
+            if(!editable){e.preventDefault();if(shortcutAct(press,e))selectAllAtoms();return}
         }else if(lk==='c'||e.code==='KeyC'){
             // Copy is read-only, so it is allowed wherever there is a selection
             // — a dialog or a comparison on screen does not make it unsafe.
-            // Auto-repeat is ignored: a held key would re-copy the same atoms
-            // dozens of times. The page has no selectable text (see the
+            // A held key copies once. The page has no selectable text (see the
             // user-select rules in the stylesheet), so there is nothing for the
             // browser's own copy to take here; a field's text is excluded above.
-            if(!editable&&!e.repeat&&copySelection()){e.preventDefault();return}
+            if(!editable){if(shortcutAct(press,e)&&copySelection()){e.preventDefault();return}}
         }else if(lk==='x'||e.code==='KeyX'){
             // Cut deletes, so it waits until no dialog is previewing the
             // structure it is about to change.
-            if(!editable&&!e.repeat&&!modalOpen()&&cutSelection()){e.preventDefault();return}
+            if(!editable&&!modalOpen()){if(shortcutAct(press,e)&&cutSelection()){e.preventDefault();return}}
         }else if(lk==='v'||e.code==='KeyV'){
-            // Paste grows the structure: never behind a dialog, and never on a
-            // key repeat, or holding the key would paste again and again.
-            if(!editable&&!e.repeat&&!modalOpen()&&pasteClipboard()){e.preventDefault();return}
+            // Paste grows the structure: never behind a dialog, and once per
+            // press, or holding the key would paste again and again.
+            if(!editable&&!modalOpen()){if(shortcutAct(press,e)&&pasteClipboard()){e.preventDefault();return}}
         }
     }
     // Redo is the same history from its other end. It is checked after the
@@ -26659,13 +26784,12 @@ document.addEventListener('keydown',function(e){
     // where e.code is the only stable half) still resolves one press to one
     // action; the dialog rule is the undo's, for the same preview reason.
     if(mod&&!e.altKey&&e.shiftKey){
-        var rk=(e.key||'').toLowerCase();
-        if(rk==='z'||e.code==='KeyZ'){
+        if(lk==='z'||e.code==='KeyZ'){
             // One redo per physical press, exactly as the undo above: the same
             // held key never steps again until it has been released.
             if(!editable&&!modalOpen()){
                 e.preventDefault();
-                if(!zWasHeld&&!e.repeat)doRedo();
+                if(shortcutAct(press,e))doRedo();
                 return;
             }
         }
@@ -26679,9 +26803,9 @@ document.addEventListener('keydown',function(e){
     // Center: C toggles the atom picker. It is a View-mode control, so outside
     // View it says where the control lives instead of switching tools behind
     // the user's back; a held key must not toggle on every auto-repeat.
-    if(!mod&&!e.altKey&&!e.shiftKey&&!e.repeat&&((e.key||'').toLowerCase()==='c'||e.code==='KeyC')){
+    if(!mod&&!e.altKey&&!e.shiftKey&&(lk==='c'||e.code==='KeyC')){
         e.preventDefault();
-        toggleCenterPick();
+        if(shortcutAct(press,e))toggleCenterPick();
         return;
     }
     // The first arrow key of a hold-session stops whatever spin is running, so
@@ -26740,7 +26864,10 @@ document.addEventListener('keydown',function(e){
     }
 });
 document.addEventListener('keyup',function(e){
-    if((e.code==='KeyZ')||((e.key||'').toLowerCase()==='z'))zHistoryKeyHeld=false;
+    // The release is what opens the door for the next press of this key (see
+    // shortcutPress): until it comes, every keydown of the same key is the
+    // press the page is already inside.
+    shortcutRelease(e);
     ctrlDown=e.ctrlKey;
     if(e.key in keyState){
         keyState[e.key]=false;e.preventDefault();
@@ -26766,8 +26893,10 @@ window.addEventListener('blur',function(){
     // No keyup follows a release made in another window; a latch left on would
     // swallow the first fresh arrow-key session after focus returns.
     keyRotLatch=false;moveKeyLatch=false;
-    // The same holds for the history shortcut's held key.
-    zHistoryKeyHeld=false;
+    // The same holds for every one-shot shortcut: a press whose release was
+    // made in another window would otherwise leave its key latched for good,
+    // and that shortcut would answer nothing until the key was pressed again.
+    shortcutReleaseAll();
     tooltipEl.style.display='none';
     needsRender=true;
 });
