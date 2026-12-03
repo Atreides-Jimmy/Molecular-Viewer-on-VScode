@@ -395,10 +395,6 @@ canvas{display:block}
 #frame-num{width:40px;padding:2px 4px;background:var(--vscode-input-background,#3c3c3c);border:1px solid var(--vscode-input-border,#3c3c3c);color:var(--vscode-input-foreground,#ccc);border-radius:3px;font-size:11px;text-align:center}
 #frame-info{color:var(--vscode-statusBar-foreground,#fff);font-size:11px;padding:0 4px;white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis}
 #auto-play.playing{background:var(--vscode-button-background,#0e639c);border-color:var(--vscode-button-background,#0e639c)}
-/* The playback speed is a compact select beside Play: it names the multiplier
-   the fixed 250 ms frame hold is scaled by. */
-#play-speed{display:none;width:auto;padding:1px 2px;background:var(--vscode-input-background,#3c3c3c);border:1px solid var(--vscode-input-border,#3c3c3c);color:var(--vscode-input-foreground,#ccc);border-radius:3px;font-size:10px;cursor:pointer;flex-shrink:0}
-#frame-nav.show #play-speed{display:inline-block}
 #mol-nav{display:none;align-items:center;gap:2px;flex-shrink:0;position:relative}
 #mol-nav.show{display:flex}
 /* The label is the selector's dropdown handle: the whole toolbar row is a

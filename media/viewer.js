@@ -154,6 +154,10 @@ if(TRAJ_FRAMES&&TRAJ_FRAMES.length){
 // switches between them.
 var VMD=MD.vmd||null;
 var vmdMolIdx=0;
+// Whether the molecule stepper is actually on screen, kept in step with it by
+// setVmdNavEnabled. `[` and `]` read this rather than recomputing the rule, so
+// they always address the control the reader can see.
+var vmdNavOn=false;
 var vmdSurfaceGroup=null;
 var vmdSurfaceMeshes=[];
 // Extra multiplier the View card's CPK slider applies on top of the sphere
@@ -13296,19 +13300,15 @@ var isAutoPlaying=false;
 // stay on screen long enough to be read as one structure — but short enough
 // that a run of a few hundred steps is watchable rather than a slideshow.
 //
-// 250 ms is the base (1×). A long trajectory is often read as a motion rather
-// than as a sequence of stills, and a short one as a set of steps to be looked
-// at; the toolbar's speed picker scales the hold to 0.5×, 1×, 2× or 5×, so the
-// one number the page uses is the base and the multiplier is what the control
-// sets.
-var FRAME_PLAY_MS=250;
-var FRAME_PLAY_SPEEDS={0.5:500,1:250,2:125,5:50};
-var framePlaySpeed=1;
-/** The hold, in milliseconds, the current speed multiplier asks for. */
-function framePlayInterval(){
-    var ms=FRAME_PLAY_SPEEDS[framePlaySpeed];
-    return typeof ms==='number'?ms:FRAME_PLAY_MS;
-}
+// There is one hold, and one constant that states it. The toolbar's speed
+// picker is gone: it is a control a reader sets once and then never touches
+// again, and it cost a slot of the stepper that the keys make unnecessary (a
+// sequence is read with Space, `[`, `]`, `,`, `.`, Home and End). 200 ms is a
+// step quicker than the 250 ms the picker used to call 1×, in the same order as
+// this cadence's earlier moves (500 → 350 → 250) — enough to make a run of a few
+// hundred optimisation steps read as motion, while still leaving each structure
+// on screen long enough to be seen as one.
+var FRAME_PLAY_MS=200;
 var frameNavEl=document.getElementById('frame-nav');
 var frameSepEl=document.getElementById('frame-sep');
 syncFrameNav();
@@ -13595,6 +13595,18 @@ function setVmdNavEnabled(on){
     var nav=document.getElementById('mol-nav');
     if(sep)sep.classList.toggle('hidden',!on);
     if(nav)nav.classList.toggle('show',!!on);
+    // The brackets address whatever this nav addresses: with it on screen `[`
+    // and `]` step molecules, and with it off (one molecule, a crystal, a
+    // document frame whose script no longer describes it) they step frames. The
+    // flag is what the keyboard reads, so the key and the visible control can
+    // never disagree about which of the two it is.
+    vmdNavOn=!!on;
+    // The two arrows say which thing the brackets step here: with this nav on
+    // screen `[`/`]` address molecules, and everywhere else they address frames.
+    var pm=document.getElementById('prev-mol');
+    var nm=document.getElementById('next-mol');
+    if(pm)pm.title=on?'Previous molecule ([)':'Previous molecule ([) - with one molecule the brackets step frames';
+    if(nm)nm.title=on?'Next molecule (])':'Next molecule (]) - with one molecule the brackets step frames';
     // A single molecule has nothing to list: the label stops being a control and
     // the dropdown stays shut, so a plain `1/1` is not offered as a menu.
     var label=molLabelEl();
@@ -13859,76 +13871,67 @@ function stopFrameAutoPlay(){
     if(!isAutoPlaying)return;
     if(autoPlayTimer){clearInterval(autoPlayTimer);autoPlayTimer=null}
     isAutoPlaying=false;
+    syncAutoPlayButton();
+}
+// The Play button's own text and class, in one place: a caller other than the
+// button's own listener (the Space key) still leaves the button describing what
+// the playback is doing.
+function syncAutoPlayButton(){
     var btn=document.getElementById('auto-play');
-    if(btn){btn.textContent='⏵ Play';btn.classList.remove('playing')}
+    if(btn){btn.textContent=isAutoPlaying?'⏸ Stop':'⏵ Play';btn.classList.toggle('playing',isAutoPlaying)}
+}
+// Arm the tick. The one timer, at the one hold: both the button and the key go
+// through here, so the cadence cannot differ between the two doors.
+function armFrameAutoPlay(){
+    if(autoPlayTimer){clearInterval(autoPlayTimer);autoPlayTimer=null}
+    autoPlayTimer=setInterval(function(){
+        var next=currentFrame+1;
+        // The last structure is where a trajectory ends, and that is usually
+        // the one worth stopping to look at — the geometry the run converged
+        // to. Wrapping back to the first one would hide it, so playback stops
+        // here and the button returns to Play.
+        if(next>=totalFrames){stopFrameAutoPlay();return}
+        switchFrame(next);
+    },FRAME_PLAY_MS);
+}
+// Starting a playback is its own step because it has two doors (the button and
+// the Space key) that must behave identically — same ending of the other
+// writers, same restart-from-the-end rule, same tick.
+function startFrameAutoPlay(){
+    if(isAutoPlaying)return false;
+    // Playback replaces the structure on every tick, so everything else
+    // writing it ends now rather than on the first tick — the same rule the
+    // other starters follow, applied at the moment the user asks for it.
+    if(vibActive||vibPaused)stopVibration();
+    stopMoveSession();
+    mmCancelRun();
+    // Playback stops on the last structure instead of wrapping around, so
+    // asking for it while that structure is on screen means "run the
+    // trajectory again": restart from the first one. Without this the button
+    // would do nothing at all there.
+    if(totalFrames>1&&currentFrame>=totalFrames-1)switchFrame(0);
+    isAutoPlaying=true;
+    syncAutoPlayButton();
+    armFrameAutoPlay();
+    return true;
+}
+/** Play or stop, whichever the state asks for; true when it now plays. */
+function toggleFrameAutoPlay(){
+    if(isAutoPlaying){stopFrameAutoPlay();return false}
+    // A document with one structure has nothing to play, and the stepper is
+    // hidden there — so the key says why rather than arming a timer that would
+    // stop itself on its first tick. Same rule, and same word, as a step that
+    // cannot be taken (see stepFrame).
+    if(totalFrames<=1){
+        modeInfoEl.textContent='This structure has one frame: there is nothing to play';
+        return false;
+    }
+    return startFrameAutoPlay();
 }
 document.getElementById('prev-frame').addEventListener('click',function(){if(currentFrame>0)switchFrame(currentFrame-1)});
 document.getElementById('next-frame').addEventListener('click',function(){if(currentFrame<totalFrames-1)switchFrame(currentFrame+1)});
 document.getElementById('frame-num').addEventListener('change',function(){var n=parseInt(this.value);if(!isNaN(n)&&n>=1&&n<=totalFrames)switchFrame(n-1)});
-document.getElementById('auto-play').addEventListener('click',function(){
-    if(isAutoPlaying){
-        stopFrameAutoPlay();
-    }else{
-        // Playback replaces the structure on every tick, so everything else
-        // writing it ends now rather than on the first tick — the same rule the
-        // other starters follow, applied at the moment the user asks for it.
-        if(vibActive||vibPaused)stopVibration();
-        stopMoveSession();
-        mmCancelRun();
-        // Playback stops on the last structure instead of wrapping around, so
-        // asking for it while that structure is on screen means "run the
-        // trajectory again": restart from the first one. Without this the
-        // button would do nothing at all there.
-        if(totalFrames>1&&currentFrame>=totalFrames-1)switchFrame(0);
-        isAutoPlaying=true;this.textContent='⏸ Stop';this.classList.add('playing');
-        autoPlayTimer=setInterval(function(){
-            var next=currentFrame+1;
-            // The last structure is where a trajectory ends, and that is
-            // usually the one worth stopping to look at — the geometry the run
-            // converged to. Wrapping back to the first one would hide it, so
-            // playback stops here and the button returns to Play.
-            if(next>=totalFrames){stopFrameAutoPlay();return}
-            switchFrame(next);
-        },framePlayInterval());
-    }
-});
-// ===== Playback speed =====
-// The fixed 250 ms hold is the 1× speed; the picker scales it. A change made
-// while a trajectory is playing restarts the interval at the new rate, so the
-// next frame arrives at the speed the user just chose instead of after the old
-// hold — the visible half of "the control does something".
-var playSpeedEl=document.getElementById('play-speed');
-function syncPlaySpeed(){
-    if(!playSpeedEl)return;
-    playSpeedEl.value=String(FRAME_PLAY_SPEEDS[framePlaySpeed]||FRAME_PLAY_MS);
-}
-function setFramePlaySpeed(speed){
-    if(!FRAME_PLAY_SPEEDS[speed])return;
-    if(speed===framePlaySpeed){syncPlaySpeed();return}
-    framePlaySpeed=speed;
-    syncPlaySpeed();
-    if(isAutoPlaying){
-        if(autoPlayTimer){clearInterval(autoPlayTimer);autoPlayTimer=null}
-        autoPlayTimer=setInterval(function(){
-            var next=currentFrame+1;
-            if(next>=totalFrames){stopFrameAutoPlay();return}
-            switchFrame(next);
-        },framePlayInterval());
-    }
-    modeInfoEl.textContent='Playback speed '+speed+'× ('+framePlayInterval()+' ms per frame)';
-}
-if(playSpeedEl){
-    syncPlaySpeed();
-    playSpeedEl.addEventListener('change',function(){
-        // The value is the hold in milliseconds; the multiplier is its name.
-        var ms=parseInt(this.value,10);
-        var speed=1;
-        for(var k in FRAME_PLAY_SPEEDS){
-            if(Object.prototype.hasOwnProperty.call(FRAME_PLAY_SPEEDS,k)&&FRAME_PLAY_SPEEDS[k]===ms)speed=parseFloat(k);
-        }
-        setFramePlaySpeed(speed);
-    });
-}
+document.getElementById('auto-play').addEventListener('click',function(){toggleFrameAutoPlay()});
 
 // ===== Opt Convergence & Frequency Vibration Panels =====
 var optPanelEl=document.getElementById('opt-panel');
@@ -26613,6 +26616,26 @@ function stepMolecule(delta){
     switchMolecule(next);
     return true;
 }
+// What `[` and `]` address is whatever the document really holds several of.
+// A visualization script that creates more than one molecule keeps the meaning
+// these keys have always had there; every other document — an optimisation log,
+// an IRC or scan path, a trajectory, a single-molecule script — has one
+// molecule and a frame sequence, where stepping a molecule could only ever say
+// "there is nothing to switch to" while the arrow keys beside it did the thing
+// the reader wanted. In that case the brackets step frames, so the bracket pair
+// is one control for "previous/next structure" in both worlds.
+//
+// The decision is not re-derived here: it is the state the molecule stepper was
+// last set to (see setVmdNavEnabled), so the keys address exactly the control
+// that is on screen. That also settles the cases where a molecule switch would
+// be refused — Diff, a crystal, a document frame whose script no longer
+// describes it — where the brackets are then live for the frames underneath
+// instead of dead.
+function moleculeStepUsable(){return vmdNavOn}
+function stepFrameOrMolecule(delta){
+    if(moleculeStepUsable())return stepMolecule(delta);
+    return stepFrame(delta);
+}
 
 // ===== Keyboard shortcuts =====
 // The page keeps one keyboard door. Esc, Ctrl/Cmd+Z, Ctrl/Cmd+S and the
@@ -26625,6 +26648,23 @@ function stepMolecule(delta){
 var IS_MAC=/^(Mac|iPhone|iPad|iPod)/.test(navigator.platform||'');
 var KEY_MOD=IS_MAC?'Cmd':'Ctrl';
 function keyTargetEditable(t){if(!t)return false;var n=t.tagName;return n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||t.isContentEditable===true}
+// A control the browser itself presses with Space. The viewer's Space starts and
+// stops the frame sequence, and it must not do that *and* press the focused
+// button underneath it — the toolbar's Play, Undo, a dialog's OK all answer a
+// Space of their own, and one key press has to remain one action. The molecule
+// label is a `<span role="button">`: it is not in this list because it already
+// consumes the key with its own handler (which is what `defaultPrevented`
+// catches), but a role on any other element is honoured the same way.
+function keyTargetSpaceActivated(t){
+    if(!t||!t.tagName)return false;
+    var n=t.tagName;
+    if(n==='BUTTON'||n==='A'||n==='SUMMARY'||n==='LABEL'||n==='OPTION')return true;
+    if(typeof t.getAttribute==='function'){
+        var role=(t.getAttribute('role')||'').toLowerCase();
+        if(role==='button'||role==='checkbox'||role==='switch'||role==='menuitem'||role==='option'||role==='tab')return true;
+    }
+    return false;
+}
 function modalOpen(){return !!(modalOverlay&&modalOverlay.classList.contains('show'))||!!(window.__MV_COMMAND_PORT__&&window.__MV_COMMAND_PORT__.isOpen&&window.__MV_COMMAND_PORT__.isOpen())}
 
 // ===== One action per physical press =====
@@ -26764,6 +26804,14 @@ function escapeOneLevel(){
     var rb=document.getElementById('redo-btn');if(rb)rb.title='Redo ('+KEY_MOD+'+Shift+Z)';
     var sb=document.getElementById('save-btn');if(sb)sb.title='Save As ('+KEY_MOD+'+S)';
     var nb=document.getElementById('snap-btn');if(nb)nb.title='Export the 3D view as a PNG image';
+    // Playback and stepping are the keys a trajectory is read with, so the
+    // controls that do the same things name them too.
+    var pb=document.getElementById('auto-play');if(pb)pb.title='Play or stop the frame sequence (Space)';
+    var pf=document.getElementById('prev-frame');if(pf)pf.title='Previous frame (,)';
+    var nf=document.getElementById('next-frame');if(nf)nf.title='Next frame (.)';
+    // The molecule arrows keep their own names: the brackets address molecules
+    // only while this nav is on screen, and setVmdNavEnabled says which of the
+    // two things they step (see there).
 })();
 document.addEventListener('keydown',function(e){
     // Every one-shot shortcut below is settled against this press, not against
@@ -26920,8 +26968,10 @@ document.addEventListener('keydown',function(e){
     // ===== Frame and molecule navigation =====
     // The stepper's arrows are small targets a hand reaches for the mouse to
     // find; a trajectory is read with the keys. `,` and `.` step one frame
-    // (the pair a media player uses), `[` and `]` step one molecule, and
-    // Home/End jump to the first and last frame of the one on screen.
+    // (the pair a media player uses), `[` and `]` step one molecule where the
+    // document really has several and one frame everywhere else, and Home/End
+    // jump to the first and last frame of the one on screen. Space starts and
+    // stops the sequence, the key every player uses for it.
     //
     // They are plain keys, so they are refused while a modifier is held (an
     // editor's Ctrl+[ and Ctrl+] are indentation and must reach it) and while a
@@ -26939,12 +26989,28 @@ document.addEventListener('keydown',function(e){
         }
         if(e.key==='['||e.code==='BracketLeft'){
             e.preventDefault();
-            stepMolecule(-1);
+            stepFrameOrMolecule(-1);
             return;
         }
         if(e.key===']'||e.code==='BracketRight'){
             e.preventDefault();
-            stepMolecule(1);
+            stepFrameOrMolecule(1);
+            return;
+        }
+        if(e.key===' '||e.key==='Spacebar'||e.code==='Space'){
+            // Space belongs to the viewer only where nothing else is using it.
+            // A focused button or link is activated by Space natively (the
+            // Play button, Undo, the molecule label, a dialog's buttons), and a
+            // control that has already consumed this key — the molecule label's
+            // own Space handler, a panel's — keeps it: acting here as well would
+            // press two controls with one key.
+            if(e.defaultPrevented||keyTargetSpaceActivated(e.target))return;
+            // One start or stop per physical press: a held Space must not arm
+            // and disarm the playback over and over.
+            if(shortcutAct(press,e))toggleFrameAutoPlay();
+            // Consumed either way, so the page never scrolls on a press the
+            // viewer has taken — a repeat of a held key included.
+            e.preventDefault();
             return;
         }
         if(e.key==='Home'){

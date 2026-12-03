@@ -601,14 +601,14 @@ ${viewerCss.trimEnd()}
 <button class="tbtn" id="prev-frame">◀</button>
 <input type="number" id="frame-num" min="1" value="1">
 <span id="frame-info">1/1</span>
-<button class="tbtn" id="next-frame">�?/button>
-<select id="play-speed" title="How long each frame is held while the trajectory plays"><option value="500">0.5&times;</option><option value="250" selected>1&times;</option><option value="125">2&times;</option><option value="50">5&times;</option></select><button class="tbtn" id="auto-play">�?Play</button>
+<button class="tbtn" id="next-frame">▶</button>
+<button class="tbtn" id="auto-play">⏵ Play</button>
 </div>
 <div class="tsep hidden" id="mol-sep"></div>
 <div id="mol-nav">
 <button class="tbtn" id="prev-mol">◀</button>
 <span id="mol-label" role="button" tabindex="0" aria-haspopup="true" aria-expanded="false" title="Click for the list of molecules in this script">1/1</span><div id="mol-list" role="menu" aria-label="Molecules in this script"></div>
-<button class="tbtn" id="next-mol">�?/button>
+<button class="tbtn" id="next-mol">▶</button>
 </div>
 </div>
 </div>
