@@ -1,4 +1,4 @@
-import { MolecularData, AtomGroup, OptStep, NormalMode, OptThresholds, OrbitalLevels, SolventCavity, LogPathways } from '../types';
+import { MolecularData, AtomGroup, OptStep, NormalMode, OptThresholds, OrbitalLevels, SolventCavity, LogPathways, GjfMeta } from '../types';
 import { parseGjf } from './gjfParser';
 import { parseXyz, parseXyzTrajectory, XyzFrame, XyzTrajectory } from './xyzParser';
 import { parseMol2 } from './mol2Parser';
@@ -62,6 +62,13 @@ export { parseUnitFile, parseEggFile, matchEggsToSegments, VmdEgg };
 export interface LogFileResult {
     frames: LogFrame[] | OrcaFrame[];
     title: string;
+    /**
+     * The Gaussian header the file echoes (Link 0, route card, title card and
+     * charge/multiplicity line), so Save As can write an input for the same
+     * system instead of a fixed default one. Present only for a Gaussian log
+     * that states such a header; ORCA and xTB leave it undefined.
+     */
+    gjfMeta?: GjfMeta;
     optSteps?: OptStep[];
     normalModes?: NormalMode[];
     // Route-card sections (Gaussian's keywords lines, ORCA's simple-input line),
@@ -522,6 +529,10 @@ export function parseLogFile(content: string, fileName?: string, onProgress?: (f
     return {
         frames: gResult.frames,
         title: gResult.title,
+        // The header the Gaussian job echoed travels with its frames, so a
+        // save of any of them writes an input for the same system (see
+        // `gaussianLogHeaderOf`). ORCA and xTB state no such header.
+        gjfMeta: gResult.gjfMeta,
         optSteps: gResult.optSteps,
         normalModes: gResult.normalModes,
         routes: gResult.routes,
@@ -538,7 +549,7 @@ function parseLogAsSingleFrame(content: string): MolecularData {
     const result = parseLogFile(content);
     if (result.frames.length > 0) {
         const f = result.frames[0];
-        return {
+        const data: MolecularData = {
             atoms: f.atoms,
             bonds: f.bonds,
             title: f.title,
@@ -546,6 +557,11 @@ function parseLogAsSingleFrame(content: string): MolecularData {
             charge: f.charge,
             multiplicity: f.multiplicity
         };
+        // A log opened as one structure keeps the header the job echoed, so
+        // Save As still writes an input for the same system rather than a
+        // default one. A format that states no header leaves the field off.
+        if (result.gjfMeta) data.gjfMeta = result.gjfMeta;
+        return data;
     }
     return {
         atoms: [], bonds: [], title: 'Empty', hasExplicitBonds: false,

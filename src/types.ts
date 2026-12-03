@@ -282,6 +282,20 @@ export interface GjfMeta {
     titleLines: string[];
     chargeMultLine: string;
     afterConnectContent: string;
+    /**
+     * Which file the header was read from.
+     *
+     * A Gaussian input states its own Link 0 section and route card, and a save
+     * hands them back exactly as they stood — that is `'gjf'`, the default when
+     * the field is absent. A LOG carries the same two things as an *echo*: the
+     * `%mem`/`%nproc`/`%chk` lines Gaussian printed back and the route card of
+     * the job it ran. They are inherited for a save so a re-run starts from the
+     * resources and keywords the job actually used, but the echo is a
+     * description of a job that has already finished, not an input file, so the
+     * two cases differ in what a reader may do with them: a log's `%chk` names a
+     * file on the machine that ran the job, and the save dialog says so.
+     */
+    origin?: 'gjf' | 'log';
 }
 
 export interface AtomGroup {

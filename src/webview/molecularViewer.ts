@@ -746,6 +746,12 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                     charge: frames[0].charge,
                     multiplicity: frames[0].multiplicity
                 });
+                // A Gaussian log echoes the header the job ran with — `%mem`,
+                // `%nproc`, the checkpoint's name and the route card. Save As
+                // writes an input for the same system from it instead of the
+                // fixed default header a structure with no Gaussian origin gets
+                // (see `gaussianLogHeaderOf`).
+                if (logResult.gjfMeta) data.gjfMeta = logResult.gjfMeta;
             } else {
                 data = { atoms: [], bonds: [], title: 'No structures found', hasExplicitBonds: false,
                          warnings: ['no Gaussian, ORCA or xTB structure frame was found in this log: ' +

@@ -23542,6 +23542,74 @@ function gjfBondOrder(order){
     if(!isFinite(o)||o<=0)o=1;
     return o.toFixed(1);
 }
+/**
+ * The Link 0 block a Gaussian input is written with.
+ *
+ * A structure opened from a `.gjf` carries the user's own block and gets it
+ * back verbatim. A structure opened from a LOG carries the block Gaussian
+ * echoed — the real `%nproc`/`%nprocshared`, `%mem` and the checkpoint the job
+ * wrote — which is exactly what a re-run of the same system wants: the saved
+ * input starts from the resources the job actually used instead of an invented
+ * `%mem=4GB/%nproc=4`.
+ *
+ * The one thing that does not travel is the checkpoint's PATH. `%chk` in a log
+ * names a scratch file on the machine that ran the job (`/scratch/…/202688.chk`),
+ * and writing that path into a new input makes Gaussian either fail to open a
+ * directory this machine does not have or, worse, overwrite a file that belongs
+ * to a queue. Only the base name is kept, so the input writes its checkpoint
+ * beside itself; the save dialog says so.
+ *
+ * A `null` answer means the file stated no block, and the caller writes its own
+ * default instead.
+ */
+function gjfLink0Lines(meta){
+    if(!meta||!meta.link0Lines||meta.link0Lines.length===0)return null;
+    var out=[];
+    for(var i=0;i<meta.link0Lines.length;i++){
+        var l=String(meta.link0Lines[i]==null?'':meta.link0Lines[i]).trim();
+        if(l==='')continue;
+        // A Link 0 command is `%key=value` (or a bare `%key`); anything else
+        // that reached here is not one, and Gaussian reads a stray line inside
+        // the section as an error.
+        var m=l.match(/^%\s*([A-Za-z][A-Za-z0-9_]*)\s*(?:=\s*([\s\S]*))?$/);
+        if(!m)continue;
+        var key=m[1].toLowerCase();
+        var val=m[2]==null?'':String(m[2]).trim();
+        // The path of a scratch/checkpoint file is machine-local: keep only the
+        // file name, so the input writes beside itself.
+        if(key==='chk'||key==='oldchk'||key==='rwf'||key==='oldmatrix'||key==='newmatrix'){
+            val=gjfScratchBase(val);
+            if(val==='')continue;
+        }
+        // One command per line: a value that arrived with a line break would
+        // turn its tail into a keyword line no Gaussian can read.
+        out.push('%'+key+'='+val.split('\n').join(' ').split('\r').join(' '));
+    }
+    return out.length>0?out:null;
+}
+/** The file name a scratch path ends in (`…/Gau-1.chk` → `Gau-1.chk`). */
+function gjfScratchBase(value){
+    var v=String(value==null?'':value).trim().replace(/^"(.*)"$/,'$1');
+    if(v==='')return '';
+    var cut=Math.max(v.lastIndexOf('/'),v.lastIndexOf('\\'));
+    return cut>=0?v.substring(cut+1):v;
+}
+/**
+ * The header a new Gaussian input starts from: the Link 0 block, the route
+ * card, and a blank line, then the caller's title section.
+ *
+ * Both halves come from the opened file when it states them. A `.gjf` states
+ * its own; a LOG states the echo of the job. A structure with neither (a
+ * `.xyz`, an imported coordinate set) gets the same fixed default this viewer
+ * has always written, because there is nothing better to offer and an input
+ * with no route cannot start.
+ */
+function gjfHeaderText(titleText,meta){
+    var link0=gjfLink0Lines(meta);
+    var route=meta&&meta.routeLine?String(meta.routeLine):'# B3LYP/6-31G(d)';
+    if(!link0)link0=['%chk=molecule.chk','%mem=4GB','%nproc=4'];
+    return link0.join('\n')+'\n'+route+'\n\n'+titleText+'\n\n';
+}
 // A CIF states U_ij in the crystal-axis basis, while the page stores the
 // tensor Cartesian and already rotated into the P1 frame (see
 // src/tools/adp.ts). Saving therefore undoes both: the reciprocal vectors
@@ -23612,8 +23680,16 @@ function doSave(hostRequest){
     var gjf='';
     var meta=MD.gjfMeta;
     if(meta){
-        meta.link0Lines.forEach(function(l){gjf+=l+'\n'});
-        gjf+=meta.routeLine+'\n\n';
+        // The Link 0 block and the route card travel with the structure: an
+        // opened `.gjf` hands back the user's own header, and an opened LOG
+        // hands back the one Gaussian echoed (its `%nproc`/`%mem` and the
+        // route card the job actually ran — see gjfLink0Lines). A file that
+        // states none of either falls back to the default below.
+        var link0=gjfLink0Lines(meta);
+        var routeText=meta.routeLine?String(meta.routeLine):'# B3LYP/6-31G(d)';
+        if(link0)link0.forEach(function(l){gjf+=l+'\n'});
+        else gjf+='%chk=molecule.chk\n%mem=4GB\n%nproc=4\n';
+        gjf+=routeText+'\n\n';
         // The title section is ONE line, and it is this save's own title: the
         // same `saveTitle` every other format writes. Gaussian reads the field
         // up to the first blank line, so a second line would push the
@@ -23623,7 +23699,7 @@ function doSave(hostRequest){
         gjf+=saveTitle+'\n';
         gjf+='\n'+gjfChargeMultLine(meta)+'\n';
     }else{
-        gjf='%chk=molecule.chk\n%mem=4GB\n%nproc=4\n# B3LYP/6-31G(d)\n\n'+saveTitle+'\n\n'+gjfChargeMultLine(null)+'\n';
+        gjf=gjfHeaderText(saveTitle,null)+gjfChargeMultLine(null)+'\n';
     }
     MD.atoms.forEach(function(a){
         var el=gjfEl(a); while(el.length<2) el+=' ';
@@ -24058,7 +24134,29 @@ function doSave(hostRequest){
             '<code>pbc="F F F"</code>.'+
             (TRAJ_CELL?' The current trajectory frame keeps its own cell in CP2K, GROMACS and extended XYZ.':'')+
             '</div>';
-    showModal('<h3>Save File</h3>'+vdNote+ghostNote+crystalNote+
+    // The Gaussian input is written with the header the opened file stated
+    // rather than a default one, and which file that was decides what a reader
+    // has to check before pressing Save. An opened `.gjf` hands back its own
+    // header, so nothing needs saying. A LOG's header is the echo of a finished
+    // job: the resources and route are what it actually ran, but its `%chk`
+    // names a scratch file on the machine that ran it, and the copy beside the
+    // new input is a different file — a reader who expected the checkpoint to
+    // follow the geometry has to know.
+    var gjfNote='';
+    if(MD.gjfMeta&&MD.gjfMeta.origin==='log'){
+        var l0=gjfLink0Lines(MD.gjfMeta)||[];
+        var chkLine='';
+        for(var li=0;li<l0.length;li++){if(/^%chk=/.test(l0[li])){chkLine=l0[li].substring(5);break}}
+        gjfNote='<div class="current-val">The Gaussian input starts from the header this log echoed: the '+
+            'Link 0 resources and route card the job actually ran'+
+            (chkLine?'':'')+'. '+
+            (chkLine?'Its <code>%chk</code> was a scratch file on the machine that ran the job, so only the '+
+                'file name is kept (<code>%chk='+chkLine+'</code>) and the checkpoint is written beside the new '+
+                'input. ':'')+
+            'A restart keyword the job used (<code>geom=allcheck</code>, <code>guess=read</code>) is dropped, '+
+            'because the new input carries its own geometry.</div>';
+    }
+    showModal('<h3>Save File</h3>'+vdNote+ghostNote+gjfNote+crystalNote+
         '<label>Format:</label><select id="m-fmt">'+
         // The molecular formats keep their old order (plain XYZ is still the
         // default selection), and the cluster formats sit next to them because
@@ -24401,8 +24499,11 @@ function buildClusterGjf(keepWhole){
     var title=provTitle(MD.title||'Modified structure', crystalClusterTitle(cl.atoms.length,keepWhole));
     // A crystal has no Gaussian route of its own to preserve, so the cluster
     // gets the same default header a fresh structure gets - and its
-    // charge/multiplicity line is built the same way.
-    var out='%chk=cluster.chk\n%mem=4GB\n%nproc=4\n# B3LYP/6-31G(d)\n\n'+title+'\n\n'+gjfChargeMultLine(null)+'\n';
+    // charge/multiplicity line is built the same way. A crystal LOADED from a
+    // Gaussian log does carry one (`MD.gjfMeta`), and the cluster it is cut
+    // from is the same system, so it inherits it exactly as an ordinary save
+    // of that structure would.
+    var out=gjfHeaderText(title,MD.gjfMeta)+gjfChargeMultLine(MD.gjfMeta)+'\n';
     cl.atoms.forEach(function(a){
         var el=isGhostAtom(a)?(a.element==='X'?'Bq':a.element+'-Bq'):a.element;
         while(el.length<2)el+=' ';

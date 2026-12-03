@@ -341,7 +341,11 @@ export function parseGjf(content: string): MolecularData {
         routeLine: routeLines.join('\n'),
         titleLines,
         chargeMultLine,
-        afterConnectContent
+        afterConnectContent,
+        // The header came from an input file, so its Link 0 paths and route
+        // keywords are what the user wrote and a save hands them back as they
+        // stood. A log states a different thing (see `GjfMeta.origin`).
+        origin: 'gjf'
     };
 
     // A GJF may hold several jobs joined by `--Link1--`. The atom block ends

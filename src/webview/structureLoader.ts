@@ -79,11 +79,11 @@ export async function loadFchkStructure(
 }
 
 /**
- * The file formats a VMD script's `mol new â€?type <t>` can name, mapped to the
+ * The file formats a VMD script's `mol new -type <t>` can name, mapped to the
  * extension this loader already dispatches on.
  *
  * The reference renderer's type names are its own (`pdb`, `mol2`, `xyz`,
- * `lammps`, `cube`, `dcd` â€? and mostly match the extension, but not always:
+ * `lammps`, `cube`, `dcd` â€” and mostly match the extension, but not always:
  * `gromacs` is a `.gro`, `lammpstrj` is a LAMMPS dump, `parm7`/`parm` are
  * Amber topologies this viewer does not read at all. The table is what turns a
  * stated type into the extension the readers below recognise.
@@ -112,11 +112,11 @@ const TYPE_EXTENSIONS: { [type: string]: string } = {
 };
 
 /**
- * The extension a `mol new â€?type <t>` should be read as, or '' when the type
+ * The extension a `mol new -type <t>` should be read as, or '' when the type
  * names no format this loader knows.
  *
  * An empty answer is not a failure: the loader then falls back to the file's
- * own extension and, failing that, to content detection â€?which is what every
+ * own extension and, failing that, to content detection - which is what every
  * path did before the type was read at all.
  */
 export function extensionForType(type: string): string {
@@ -133,7 +133,7 @@ export function extensionForType(type: string): string {
  * when the file's extension says something else (`mol new run.out type pdb`
  * reads it as a PDB), and a type it does not know is reported and the file is
  * detected by its extension and content exactly as before. That is the
- * reference renderer's own precedence â€?the stated type wins â€?without letting a
+ * reference renderer's own precedence - the stated type wins - without letting a
  * mistyped script turn a readable file into an empty canvas.
  */
 export async function loadStructureFile(uri: vscode.Uri, formatHint?: string): Promise<LoadedStructure> {
@@ -192,11 +192,17 @@ export async function loadStructureFile(uri: vscode.Uri, formatHint?: string): P
                      frames: [], error: 'no structure found' };
         }
         const f = logResult.frames[0];
+        const logData = ensureBonds({
+            atoms: f.atoms, bonds: f.bonds, title: f.title,
+            hasExplicitBonds: f.hasExplicitBonds, charge: f.charge, multiplicity: f.multiplicity
+        });
+        // A Gaussian log echoes the header the job ran with; keeping it lets a
+        // Save As of this molecule write an input for the same system instead
+        // of a fixed default. A script that names the file gets what a direct
+        // open does.
+        if (logResult.gjfMeta) logData.gjfMeta = logResult.gjfMeta;
         return {
-            data: ensureBonds({
-                atoms: f.atoms, bonds: f.bonds, title: f.title,
-                hasExplicitBonds: f.hasExplicitBonds, charge: f.charge, multiplicity: f.multiplicity
-            }),
+            data: logData,
             frames: logResult.frames,
             optSteps: logResult.optSteps,
             normalModes: logResult.normalModes,
@@ -265,7 +271,7 @@ export async function loadStructureFile(uri: vscode.Uri, formatHint?: string): P
     return { data: data, frames: [] };
 }
 
-/** The sentence a `mol new â€?type <t>` this loader cannot read produces. */
+/** The sentence a `mol new -type <t>` this loader cannot read produces. */
 function hintWarning(type: string): string {
     return 'mol new states type "' + String(type).trim() + '", which is not a format this viewer ' +
         'reads: the file was detected from its extension and content instead';
