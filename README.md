@@ -306,7 +306,9 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
 ### License
 
-[MIT](LICENSE)
+[Mozilla Public License 2.0](LICENSE) — Copyright (c) 2025 Molecular Viewer Contributors.
+
+MPL-2.0 is a file-level copyleft license: the project may be used, modified and redistributed freely, including inside closed-source products, but source files modified from this project must stay under MPL-2.0 and remain available in source form when distributed. Releases published before 2026-12-14 remain under the MIT terms they shipped with.
 
 ---
 
@@ -617,4 +619,6 @@ Fork 仓库，创建功能分支，提交改动，推送分支并发起 Pull Req
 
 ### 许可证
 
-[MIT](LICENSE)
+[Mozilla Public License 2.0](LICENSE) — Copyright (c) 2025 Molecular Viewer Contributors。
+
+MPL-2.0 是文件级 copyleft 许可证：可自由使用、修改和再分发，也可与闭源代码组合，但本项目中被修改的源文件在分发时必须继续以 MPL-2.0 授权并提供源码。2026-12-14 之前发布的版本仍适用其发布时的 MIT 条款。
