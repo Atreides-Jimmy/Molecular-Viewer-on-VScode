@@ -4824,12 +4824,17 @@ function scalarLegendHtml(legend){
 // (Surf×14, CPK×1)"), which says how many there are and nothing about what any
 // of them does.
 //
-// The card lists them, one row each: a visibility checkbox (= `mol showrep`), the
-// style with its numeric arguments, a colour swatch with the colour mode, the
-// selection expression (truncated, with the whole text in the tooltip) and the
-// atom count. Hovering a row highlights the atoms that rep draws; clicking a row
-// selects them; Solo hides every other rep so the one row can be read on its
-// own.
+// The card lists them, one row each: a visibility checkbox (= `mol showrep`) for
+// every rep that has a switch, the style with its numeric arguments, a colour
+// swatch with the colour mode, the selection expression (truncated, with the
+// whole text in the tooltip) and the atom count. Hovering a row highlights the
+// atoms that rep draws; clicking a row selects them; Solo hides every other
+// switchable rep so the one row can be read on its own.
+//
+// A CPK rep carries no switch at all: CPK is the script's own ball, drawn
+// whenever the script states it, so its row says "always" instead of offering a
+// checkbox and neither Hide all nor a Solo elsewhere takes it away. A rep the
+// script itself turned off (`mol showrep … off`) stays off like any other.
 //
 // It is read-only with respect to the script: nothing here is written back to
 // the document, and the visibility choices live in the page (a view state, like
@@ -4847,12 +4852,20 @@ function vmdRepAtoms(rep){
     for(var i=0;i<MD.atoms.length;i++)out.push(i);
     return out;
 }
+// A CPK rep is the script's own ball: the card states no visibility switch for
+// it, so CPK is drawn whenever the script states it and not when it does not.
+function vmdRepIsCpk(rep){
+    return !!(rep&&/^\s*cpk\s*$/i.test(String(rep.style||'')));
+}
 // Whether a rep is drawn at all: the script's own `mol showrep off`, the card's
-// checkbox, or a Solo elsewhere. A surface patch follows its rep's visibility
-// through the segment it belongs to (see applyVmdRepVisibility).
+// checkbox, or a Solo elsewhere. A CPK rep has no switch here — the script's
+// own state is the only thing that can keep it off — and a Solo elsewhere
+// leaves it drawn. A surface patch follows its rep's visibility through the
+// segment it belongs to (see applyVmdRepVisibility).
 function vmdRepShown(idx,rep){
     if(!rep)return false;
     if(rep.hidden)return false;
+    if(vmdRepIsCpk(rep))return true;
     if(vmdRepSolo>=0&&vmdRepSolo!==idx)return false;
     return !vmdRepHidden[idx];
 }
@@ -4949,13 +4962,23 @@ function rebuildRepPanel(){
     }
     // A Solo that no longer names a rep (the molecule changed under it) ends.
     if(vmdRepSolo>=reps.length)vmdRepSolo=-1;
-    var shownCount=0;
-    for(var s=0;s<reps.length;s++)if(vmdRepShown(s,reps[s]))shownCount++;
+    var shownCount=0,switchable=0,switchShown=0;
+    for(var s=0;s<reps.length;s++){
+        var rs=reps[s];
+        var drawn=vmdRepShown(s,rs);
+        if(drawn)shownCount++;
+        // A rep the script turned off has no state to switch here, and CPK has
+        // no switch at all: only the rest take part in Hide all / Show all.
+        if(rs.hidden||vmdRepIsCpk(rs))continue;
+        switchable++;
+        if(drawn)switchShown++;
+    }
+    var allSwitchOff=switchable>0&&switchShown===0;
     var anySolo=vmdRepSolo>=0;
     var html='<div class="ep-head"><span>Representations <span id="rep-count">'+
              shownCount+'/'+reps.length+' shown</span></span>'+
              '<span class="ep-actions">'+
-             '<button id="rep-toggle-all">'+(shownCount===0?'Show all':'Hide all')+'</button>'+
+             (switchable>0?'<button id="rep-toggle-all">'+(allSwitchOff?'Show all':'Hide all')+'</button>':'')+
              (anySolo?'<button id="rep-solo-off" title="Stop isolating one representation">Unsolo</button>':'')+
              '<span id="rep-close" class="ep-close" title="Hide the list">×</span></span></div>';
     html+='<div class="rp-body">';
@@ -4970,8 +4993,10 @@ function rebuildRepPanel(){
         html+='<div class="ep-row rp-row'+(shown?'':' ep-hidden')+(anySolo&&vmdRepSolo===i?' rp-solo':'')+'"'+
               ' data-rep="'+i+'" title="'+escapeHtml(full)+'"'+
               ' style="border-left-color:'+escapeHtml(colour)+'">'+
-              '<input type="checkbox" data-rep="'+i+'"'+(shown?' checked':'')+
-              ' aria-label="Show representation '+(i+1)+'">'+
+              (vmdRepIsCpk(rep)
+                  ?'<span class="rp-always" title="A CPK representation is always drawn when the script states it">always</span>'
+                  :'<input type="checkbox" data-rep="'+i+'"'+(shown?' checked':'')+
+                   ' aria-label="Show representation '+(i+1)+'">')+
               '<span class="rp-idx">'+(i+1)+'</span>'+
               '<span class="rp-style">'+escapeHtml(truncateText(styleArgs,26))+'</span>'+
               '<span class="rp-swatch" style="background:'+escapeHtml(colour)+'"></span>'+
@@ -5041,10 +5066,13 @@ function rebuildRepPanel(){
     var toggleAll=document.getElementById('rep-toggle-all');
     if(toggleAll){
         toggleAll.addEventListener('click',function(){
-            var hide=shownCount>0;
+            var hide=!allSwitchOff;
             vmdRepHidden={};
             vmdRepSolo=-1;
             for(var k=0;k<reps.length;k++){
+                // A CPK rep is not part of this switch: there is nothing in the
+                // card that can take its ball away.
+                if(vmdRepIsCpk(reps[k]))continue;
                 if(hide)vmdRepHidden[k]=true;
                 // A rep the script itself turned off stays off: "Show all"
                 // restores the card's own choices, it does not overrule the
@@ -6358,7 +6386,12 @@ var currentMode='view';
 // it, and syncPanelChips() is the one place that turns the flags (plus the
 // mode and the loaded data) into display, so a panel and its chip can never
 // both be visible and neither can be lost.
-var panelMinState={crystal:false,egg:false,rep:false,scale:false,view:false,bake:false,select:false,neigh:false,rotate:false,xrd:false,cav:false};
+// `false` means "open". The rail's three dialogs — the representation list,
+// the surface list and the sphere & surface scale card — start folded, so a
+// file opens on the structure rather than under three cards; each icon opens
+// its own card and a second click folds it away. The mode-bound cards keep
+// their own defaults.
+var panelMinState={crystal:false,egg:true,rep:true,scale:true,view:false,bake:false,select:false,neigh:false,rotate:false,xrd:false,cav:false};
 var selectedAtoms=[];
 var originalCoords=null;
 // The snapshot a measurement dialog pushed when it opened. Its Cancel and its
@@ -17552,13 +17585,14 @@ if(ROUTES&&ROUTES.length>0){
     routeReopenEl.classList.add('show');
 }
 // The representation card of a script is built here, before the first layout,
-// because it opens with the document: `syncPanelChips` shows a card whose
-// `panelMinState.rep` is clear, and `updateRepButton` marks its icon as the way
-// in. Showing a card whose rows had never been written drew a narrow empty box
-// on the first frame of every script, and the icon's first click folded that
-// empty box away — so the recipe only appeared after a click, an unclick and a
-// second click. Building it first means the card is filled the moment it is
-// shown, which is what its own header ("Representations, n/m shown") promises.
+// although it now starts folded (`panelMinState.rep`): the rail's icon opens it
+// on one click. The build still has to happen here, because a card whose rows
+// had never been written would open as a narrow empty box — the icon's first
+// click would then fold that empty box away (or need a second click to run the
+// build), so the recipe only appeared after a click, an unclick and a second
+// click. Building it first means the card is already filled the moment the icon
+// shows it, which is what its own header ("Representations, n/m shown")
+// promises.
 if(VMD&&VMD.molecules[vmdMolIdx]&&VMD.molecules[vmdMolIdx].reps&&
         VMD.molecules[vmdMolIdx].reps.length>0){
     rebuildRepPanel();
@@ -25857,12 +25891,16 @@ if(fogChkEl){
 // ===== The CPK sphere scale =====
 // CPK's ball is the viewer's normal sphere at the script's scale (CPK 1.0 is
 // the size ball-and-stick draws); the host marks every atom whose winning rep
-// is CPK (vmdCpk). The View card's slider multiplies that ball after the
+// is CPK (vmdCpk). The scale card's slider multiplies that ball after the
 // script was read, 1 being the script's own size, so the structure opens at
 // its ordinary size and can be puffed up or tightened without re-reading the
 // file. It is a view state — nothing it changes reaches Save or the resolved
-// payload — and it is only offered while the molecule on screen actually draws
-// a CPK sphere.
+// payload — and it is only offered while a CPK ball is really on screen: a
+// molecule with no CPK rep never gets the row, a CPK rep whose sphere scale is
+// zero draws no ball to size, and a display style that replaces the ball
+// (space-filling, stick) withdraws the row with it. There is no way to ask the
+// viewer for CPK: the style is the script's, and the slider only resizes the
+// balls the script already draws.
 // A row that comes or goes changes the View card's height, and the other cards
 // are laid out against it. The layout is taken on the next task (and only when
 // the row really changed), so a sync from inside a rebuild never lays the
@@ -25890,7 +25928,7 @@ function syncViewRow(row,show){
 var scaleBtnWired=false;
 /** Whether either slider has something to size on the molecule on screen. */
 function scalePanelAvailable(){
-    return vmdCpkOnScreen()||vmdSurfOnScreen();
+    return cpkRowOnScreen()||vmdSurfOnScreen();
 }
 /** Put the scale icon and its card in step with what is on screen. */
 function syncScalePanel(){
@@ -25901,9 +25939,11 @@ function syncScalePanel(){
     btn.hidden=!available;
     if(!available){
         // Nothing to size: the card closes and is not offered, so the rail
-        // keeps only the icons that can do something.
+        // keeps only the icons that can do something. The closed state is
+        // recorded as such — the card must not open by itself when a slider
+        // has something to size again on another molecule or style.
         panel.classList.remove('show');
-        panelMinState.scale=false;
+        panelMinState.scale=true;
         btn.classList.remove('on');
         btn.setAttribute('aria-expanded','false');
         return;
@@ -25913,7 +25953,7 @@ function syncScalePanel(){
     btn.classList.toggle('on',open);
     btn.setAttribute('aria-expanded',open?'true':'false');
     var parts=[];
-    if(vmdCpkOnScreen())parts.push('CPK ball');
+    if(cpkRowOnScreen())parts.push('CPK ball');
     if(vmdSurfOnScreen())parts.push('Surf probe');
     btn.title='Sphere and surface scale: '+parts.join(' and ')+(open?'':' - click to open');
     btn.setAttribute('aria-label','Sphere and surface scale: '+parts.join(' and '));
@@ -25951,31 +25991,35 @@ function wireScaleButton(){
 })();function vmdCpkOnScreen(){
     for(var i=0;i<MD.atoms.length;i++){
         var a=MD.atoms[i];
-        // A ghost is drawn as its marker, which the slider does not size; the
-        // row exists for the balls a CPK rep draws.
-        if(a&&a.vmdCpk===true&&!isGhostAtom(a))return true;
+        // A ghost is drawn as its marker, which the slider does not size, and a
+        // CPK rep whose sphere scale is zero draws no ball: neither is a sphere
+        // the slider could resize.
+        if(!a||a.vmdCpk!==true||isGhostAtom(a))continue;
+        if(atomRadius(a)>0.0005)return true;
     }
     return false;
+}
+/** Whether the CPK row is offered: a CPK ball is drawn, in a style drawing it. */
+function cpkRowOnScreen(){
+    // Space-filling and stick replace the CPK ball with their own size, so a
+    // slider over them would move nothing. The factor itself is kept and
+    // returns with the ball styles; the row comes and goes with the ball.
+    if(displayStyle!=='ball'&&displayStyle!=='polyhedra')return false;
+    return vmdCpkOnScreen();
 }
 function syncCpkControl(){
     var row=document.getElementById('cpk-row');
     if(!row)return;
-    var on=vmdCpkOnScreen();
+    var on=cpkRowOnScreen();
     syncViewRow(row,on);
     var slider=document.getElementById('cpk-slider');
     var val=document.getElementById('cpk-val');
-    // Only the styles that draw atoms as balls use a CPK sphere; space-filling
-    // and stick replace it with their own size, so the slider is held off. The
-    // factor itself is kept and returns with the ball style.
-    var ball=displayStyle==='ball'||displayStyle==='polyhedra';
     if(slider){
         slider.value=String(vmdCpkFactor);
-        slider.disabled=!on||!ball;
-        slider.title=!on?'The molecule on screen draws no CPK spheres':
-            !ball?'CPK sizes are drawn in Ball & Stick and Polyhedra styles':
-            'Multiplier on the ball every CPK representation draws';
+        slider.disabled=!on;
+        slider.title=on?'Multiplier on the ball every CPK representation draws':
+            'The molecule on screen draws no CPK sphere';
     }
-    row.classList.toggle('off',!ball);
     if(val)val.textContent='×'+vmdCpkFactor.toFixed(2);
     // The card is offered only while this row (or the Surf one) has something
     // to size, so it is put in step wherever the rows are.

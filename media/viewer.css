@@ -170,6 +170,9 @@ input,textarea{-webkit-user-select:text;user-select:text}
 #rep-panel .ep-row{display:flex;align-items:center;gap:5px;margin:2px 0;padding:2px 5px 2px 5px;cursor:pointer;white-space:nowrap;border-left:3px solid var(--vscode-descriptionForeground,#888);border-radius:2px;min-width:0}
 #rep-panel .ep-row:hover{background:rgba(255,255,255,0.08)}
 #rep-panel .ep-row input{margin:0;cursor:pointer;flex:0 0 auto}
+/* A CPK rep has no visibility switch — it is drawn whenever the script states
+   it — so its row carries this word where the checkbox would be. */
+#rep-panel .ep-row .rp-always{flex:0 0 auto;font-size:9px;line-height:1;padding:2px 3px;border:1px solid var(--vscode-panel-border,#444);border-radius:2px;color:var(--vscode-descriptionForeground,#888);cursor:default}
 #rep-panel .ep-row.ep-hidden .rp-style,#rep-panel .ep-row.ep-hidden .rp-color,
 #rep-panel .ep-row.ep-hidden .rp-sel,#rep-panel .ep-row.ep-hidden .rp-atoms{opacity:0.45;text-decoration:line-through}
 #rep-panel .ep-row.rp-solo{background:rgba(55,148,255,0.16)}
