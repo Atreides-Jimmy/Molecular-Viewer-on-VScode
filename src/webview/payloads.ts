@@ -1,9 +1,10 @@
 // Payload shapes exchanged between the host and the webview page, and the
 // element colours both sides use.
 import {
-    MolecularData, NormalMode, OptStep, OptThresholds, LogPathways, VmdScalarLegend, VmdWarning
+    MolecularData, NormalMode, OptStep, OptThresholds, LogPathways, VmdScalarLegend, VmdWarning,
+    OrbitalLevels, SolventCavity
 } from '../types';
-import { LogFrame, OrcaFrame, RouteSection, LogChargeSet, LogSummary } from '../parsers/index';
+import { LogFrame, OrcaFrame, RouteSection, LogChargeSet, LogSummary, FchkOrbitals } from '../parsers/index';
 
 export const ATOM_COLORS: { [key: string]: string } = {
     H: '#FFFFFF', He: '#D9FFFF', Li: '#CC80FF', Be: '#C2FF00', B: '#FFB5B5',
@@ -244,6 +245,13 @@ export interface LoadedStructure {
      *  `LogChargeSet` / `LogSummary`); absent for every other format. */
     charges?: LogChargeSet[];
     summary?: LogSummary[];
+    /** The last eigenvalue dump a log states and the solvation cavity a log or
+     *  a checkpoint describes: what the level diagram and the cavity card
+     *  draw. A log states energies only, so `orbitals` (the coefficients
+     *  included) is set by a formatted checkpoint alone. */
+    orbitalLevels?: OrbitalLevels;
+    orbitals?: FchkOrbitals;
+    cavity?: SolventCavity;
     /** A relaxed scan and/or an IRC path: the structures along one coordinate,
      *  which take the convergence card's place. */
     pathways?: LogPathways;

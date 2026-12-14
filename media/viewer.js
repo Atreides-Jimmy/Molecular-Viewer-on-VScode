@@ -180,6 +180,12 @@ var VMD_SURF_FACTOR_MAX=3;
 // index (the patch order of the script). Declared here, above the first
 // rebuildScene: a var further down would still be undefined there.
 var vmdHiddenSegments={};
+// The same list's *manual* hides, kept apart from the entries the script's own
+// reps hide. `applyVmdRepVisibility` re-derives the rep entries from the recipe
+// on every application; without this companion it rebuilt the effective set
+// from the reps alone and a patch the user had hidden in the Surface panel came
+// back whenever a rep was toggled.
+var vmdUserHiddenSegments={};
 // Fresh records of a molecule's atoms or bonds. A VMD payload is the script's
 // resolved cache, and editing works on the records the page draws: handing the
 // cache itself to `MD.atoms` would write every coordinate edit back into it, so
@@ -4494,6 +4500,7 @@ function rebuildSurfacePanel(){
         // forgotten.
         panel.classList.remove('show');
         vmdHiddenSegments={};
+        vmdUserHiddenSegments={};
         surfaceSoloSeg=-1;
         surfaceHoverSeg=-1;
         updateSurfaceButton();
@@ -4583,6 +4590,11 @@ function rebuildSurfacePanel(){
             // the representation card does.
             if(this.checked&&surfaceSoloSeg>=0)surfaceSoloSeg=-1;
             vmdHiddenSegments[idx]=!this.checked;
+            // The list's own record of the choice, kept apart from the reps' so
+            // a later rep change cannot bring the patch back (see the map's
+            // declaration).
+            if(this.checked)delete vmdUserHiddenSegments[idx];
+            else vmdUserHiddenSegments[idx]=true;
             applyVmdSegmentVisibility();
             updateSurfacePanelState(list);
             rebuildSurfacePanel();
@@ -4632,7 +4644,11 @@ function rebuildSurfacePanel(){
             // 一键全部显示/全部隐藏: 有补丁显示着就全部隐藏, 全隐藏时全部显示。
             var hide=!surfaceAllHidden(list);
             surfaceSoloSeg=-1;
-            for(var i=0;i<list.length;i++)vmdHiddenSegments[list[i].idx]=hide;
+            for(var i=0;i<list.length;i++){
+                vmdHiddenSegments[list[i].idx]=hide;
+                if(hide)vmdUserHiddenSegments[list[i].idx]=true;
+                else delete vmdUserHiddenSegments[list[i].idx];
+            }
             applyVmdSegmentVisibility();
             this.textContent=hide?'Show all':'Hide all';
             updateSurfacePanelState(list);
@@ -4698,7 +4714,7 @@ function soloSurfaceSeg(idx){
     surfaceSoloSeg=(surfaceSoloSeg===idx)?-1:idx;
     // Isolating a patch also un-hides it: a Solo that showed nothing would be
     // a click that did nothing.
-    if(surfaceSoloSeg===idx)delete vmdHiddenSegments[idx];
+    if(surfaceSoloSeg===idx){delete vmdHiddenSegments[idx];delete vmdUserHiddenSegments[idx]}
     applyVmdSegmentVisibility();
     rebuildSurfacePanel();
     var segs=(VMD&&VMD.activeSegments)||[];
@@ -5131,9 +5147,12 @@ function applyVmdRepVisibility(){
     }
     // A surface patch follows the rep that asks for it: the segment payload
     // carries the rep index, so a hidden Surf rep hides its own patch and only
-    // its own.
+    // its own. The user's own hides are a separate record and are added on top:
+    // re-deriving the effective set from the reps alone (what this did) silently
+    // discarded every hide made in the Surface panel whenever a rep changed.
     var segs=VMD.activeSegments||[];
     var hiddenSegs={};
+    for(var uh in vmdUserHiddenSegments)hiddenSegs[uh]=true;
     for(var sgi=0;sgi<segs.length;sgi++){
         var repIdx=segs[sgi].rep;
         if(typeof repIdx==='number'&&!vmdRepShown(repIdx,reps[repIdx]))hiddenSegs[sgi]=true;
@@ -5448,6 +5467,12 @@ function updateAtomMeshPositions(){
     highlightSelected();
     hideVmdSurfaces();
     cavityHideSurface();
+    // The host's orbital and cavity meshes were cut for the geometry before
+    // this move, and their vertices are absolute: they cannot follow the
+    // atoms. They wait for the commit exactly as the VMD patches and the void
+    // mesh do — updateRotationCenter brings them back when the committed
+    // geometry is still the one they describe, and retires them when it is not.
+    if(moGroup)moGroup.visible=false;
 }
 
 // 网格位置都是"相对旋转中心"存放的 (a - C), 所以中心一变, 所有网格只需整体
@@ -5572,6 +5597,12 @@ function updateRotationCenter(){
     if(intActive)intRefresh();
     // 中心变了, 表面片也要按新中心重摆 (签名里含中心, 没变时是空操作)。
     refreshVmdSurfaces();
+    // The geometry is final here — this is the commit every move session ends
+    // on. The host's orbital/cavity meshes either still describe it (they come
+    // back) or were computed for atoms that have moved since (they are
+    // retired); leaving them hidden-but-present was the state that made a
+    // later, unrelated rebuild appear to delete them out of nowhere.
+    if(typeof moGroupRestore==='function')moGroupRestore();
     // A drag moved the atoms relative to one another: the hulls followed them
     // for the duration, and this commit recomputes which points form each hull
     // from the coordinates the atoms now have. A centre-only shift was already
@@ -7878,6 +7909,13 @@ function setMode(m){
         modeInfoEl.textContent='Add H is not available in diff mode';
         return;
     }
+    if(m==='deleteAtom'&&diffMode){
+        // The picker collects left-side atoms by click, and the confirm dialog
+        // refuses them anyway — so the mode is not entered and the status line
+        // says why, the same refusal the Delete key and the batch dialog give.
+        modeInfoEl.textContent='Delete is not available in diff mode - leave the comparison to edit atoms';
+        return;
+    }
     if(currentMode===m){
         // Pressing the mode's own toolbar button toggles its panel. A hidden
         // panel is a minimized one now, so hiding it leaves the chip that
@@ -8727,6 +8765,9 @@ function beginHistoryRestore(){
 }
 /** Put one snapshot's state back on the page. */
 function restoreHistorySnapshot(snap){
+    // An undone geometry is another structure than the one the Occupancy map
+    // was computed on (see clearCommandScalarMap).
+    if(typeof clearCommandScalarMap==='function')clearCommandScalarMap();
     MD.hasExplicitBonds=!!snap.hasExplicitBonds;
     // The snapshot's electronic state comes back with its geometry: an atom
     // list and the charge it was perceived with are one state.
@@ -9082,13 +9123,20 @@ function buildSession(){
             bounds:{aMin:boundary.aMin,aMax:boundary.aMax,bMin:boundary.bMin,
                 bMax:boundary.bMax,cMin:boundary.cMin,cMax:boundary.cMax}
         };
+        // A symmetry switch changes the operation set and the primitive sites
+        // together (the undo history keeps them the same way). A session that
+        // restored the switched sites but not the operations they were expanded
+        // under would lose every primitive edit on the next toggle, so the two
+        // travel together here as well.
+        var symState=captureSymmetryState();
+        if(symState)s.crystal.symmetry=symState;
     }
-    // Frames edited earlier in the session: only a trajectory stores them
-    // explicitly (TRAJ_FRAMES[idx].atoms); a log frame's edits are its own
-    // atoms. They are kept while the budget allows, oldest last.
+    // Frames edited earlier in the session travel with it: a trajectory keeps
+    // them on TRAJ_FRAMES[idx].atoms, a log document on its own frame records.
+    // They are kept while the budget allows, oldest last.
+    var budget=SESSION_FRAME_ATOM_BUDGET-MD.atoms.length;
+    var edits=[];
     if(TRAJ_FRAMES){
-        var budget=SESSION_FRAME_ATOM_BUDGET-MD.atoms.length;
-        var edits=[];
         for(var fi=0;fi<TRAJ_FRAMES.length&&budget>0;fi++){
             var tf=TRAJ_FRAMES[fi];
             if(!tf||!tf.atoms||fi===currentFrame)continue;
@@ -9096,8 +9144,22 @@ function buildSession(){
             budget-=tf.atoms.length;
             edits.push({frame:fi,atoms:tf.atoms,bonds:tf.bonds||[]});
         }
-        if(edits.length>0)s.trajectoryEdits=edits;
+    }else if(MD.frames&&MD.frames.length>1){
+        for(var fj=0;fj<MD.frames.length&&budget>0;fj++){
+            var df=MD.frames[fj];
+            if(!df||!df.atoms||fj===currentFrame)continue;
+            if(df.atoms.length>budget)continue;
+            budget-=df.atoms.length;
+            var dfEdit={frame:fj,atoms:df.atoms,bonds:df.bonds||[]};
+            // A log frame states the charge it was computed at, and leaving an
+            // edited frame keeps an edited one there (see switchFrame); the
+            // edit travels when the frame stated a value.
+            if(typeof df.charge==='number')dfEdit.charge=df.charge;
+            if(typeof df.multiplicity==='number')dfEdit.multiplicity=df.multiplicity;
+            edits.push(dfEdit);
+        }
     }
+    if(edits.length>0)s.trajectoryEdits=edits;
     return s;
 }
 
@@ -9134,8 +9196,36 @@ function applyRestoreSession(s){
         if(b.atom1<0||b.atom2<0||b.atom1>=n||b.atom2>=n||b.atom1===b.atom2)continue;
         bonds.push({atom1:b.atom1,atom2:b.atom2,order:(typeof b.order==='number'&&isFinite(b.order))?b.order:1});
     }
-    var frame=(typeof s.frame==='number'&&s.frame>=0&&s.frame<totalFrames)?s.frame:0;
     var crystal=s.crystal;
+    // A script's scene shows one molecule at a time. The session names the one
+    // it was made on, and it is adopted before the frame position is chosen: a
+    // molecule with its own `mol addfile` trajectory defines its own frame
+    // table, so the session's frame number only means something against that
+    // table — and the structure is written back onto that molecule, not onto
+    // whichever the script happens to list first.
+    var vm=null,molHasFrames=false;
+    if(!CRY&&VMD&&VMD.molecules.length>1&&typeof s.molecule==='number'&&
+        s.molecule>=0&&s.molecule<VMD.molecules.length){
+        vmdMolIdx=s.molecule;
+        vm=VMD.molecules[vmdMolIdx]||null;
+        if(vm){
+            // The Surface and Reps cards describe the molecule on screen, and
+            // their segment lists are the ones of that molecule: restoring a
+            // different one without re-adopting its segments left the cards
+            // listing molecule 0's recipe over this molecule's structure.
+            VMD.activeSegments=vm.segments||[];
+            vmdHiddenSegments={};
+            vmdUserHiddenSegments={};
+            vmdSurfCacheKey=null;
+            vmdSurfCaches.length=0;
+            // Its own trajectory becomes the frame table on screen, exactly as
+            // a molecule switch does. An ordinary molecule keeps its template
+            // and no frame table; its restored records go onto the molecule
+            // itself below.
+            molHasFrames=vmdAdoptFrames(vm,false);
+        }
+    }
+    var frame=(typeof s.frame==='number'&&s.frame>=0&&s.frame<totalFrames)?s.frame:0;
     if(CRY&&crystal&&crystal.baseAtoms&&crystal.baseAtoms.length>0){
         CRY.baseAtoms=crystal.baseAtoms;
         CRY.baseBonds=crystal.baseBonds||[];
@@ -9155,6 +9245,19 @@ function applyRestoreSession(s){
             boundary.cMin=crystal.bounds.cMin;boundary.cMax=crystal.bounds.cMax;
             syncBndInputs();
         }
+        // A symmetry switch changes the operation set and the primitive sites
+        // together (the undo snapshot carries the same pair). Restoring the
+        // switched sites without the operations they were expanded under would
+        // lose every primitive edit on the next toggle.
+        if(crystal.symmetry){
+            CRY.symmetryOps=crystal.symmetry.ops;
+            CRY.symmetrySource=crystal.symmetry.source;
+            CRY.asymAtoms=crystal.symmetry.asymAtoms;
+            CRY.fileBonds=crystal.symmetry.fileBonds;
+            CRY.bondsDetected=crystal.symmetry.bondsDetected;
+            CRY.symmetryCheck=crystal.symmetry.check;
+            CRY.symmetryAlternative=crystal.symmetry.alternative;
+        }
     }
     currentFrame=frame;
     MD.atoms=atoms;
@@ -9163,24 +9266,11 @@ function applyRestoreSession(s){
     MD.multiplicity=(typeof s.multiplicity==='number')?s.multiplicity:undefined;
     MD.hasExplicitBonds=!!s.hasExplicitBonds;
     if(typeof s.title==='string'&&s.title!=='')MD.title=s.title;
-    // A script's scene shows one molecule at a time. The session names the one
-    // it was made on, so the restored structure goes back onto that molecule —
-    // not onto whichever the script happens to list first.
-    if(VMD&&VMD.molecules.length>1&&typeof s.molecule==='number'&&
-        s.molecule>=0&&s.molecule<VMD.molecules.length){
-        vmdMolIdx=s.molecule;
-        var vm=VMD.molecules[vmdMolIdx];
-        if(vm){
-            vm.atoms=atoms.map(function(rec){var copy={};for(var key in rec){if(rec.hasOwnProperty(key))copy[key]=rec[key]}return copy});
-            vm.bonds=bonds;
-            vm.charge=MD.charge;
-            vm.multiplicity=MD.multiplicity;
-            vm.hasExplicitBonds=MD.hasExplicitBonds;
-        }
-        updateMolLabel();
-    }
     // The frame keeps what was restored: a later visit reads the frame's own
-    // records, and they would otherwise still be the file's.
+    // records, and they would otherwise still be the file's. The records that
+    // are written back are the session's; the others are the edits of frames
+    // this session never came back to (a trajectory frame's kept records or a
+    // log frame's own atoms, exactly as leaving the frame stored them).
     if(!CRY){
         if(TRAJ_FRAMES){
             if(s.trajectoryEdits){
@@ -9195,10 +9285,41 @@ function applyRestoreSession(s){
                 TRAJ_FRAMES[frame].atoms=atoms;
                 TRAJ_FRAMES[frame].bonds=bonds;
             }
+            // The frame's own cell, not the first frame's: a reload that lands
+            // on frame 5 of a variable-cell run has to show the box that frame
+            // was computed in, exactly as a frame step would.
+            TRAJ_CELL=(TRAJ_FRAMES[frame]&&TRAJ_FRAMES[frame].cell)?TRAJ_FRAMES[frame].cell:null;
         }else if(MD.frames&&MD.frames[frame]){
+            if(s.trajectoryEdits){
+                for(i=0;i<s.trajectoryEdits.length;i++){
+                    var de=s.trajectoryEdits[i];
+                    if(!de||typeof de.frame!=='number'||!MD.frames[de.frame]||!de.atoms)continue;
+                    MD.frames[de.frame].atoms=de.atoms;
+                    MD.frames[de.frame].bonds=de.bonds||[];
+                    if(typeof de.charge==='number')MD.frames[de.frame].charge=de.charge;
+                    if(typeof de.multiplicity==='number')MD.frames[de.frame].multiplicity=de.multiplicity;
+                }
+            }
             MD.frames[frame].atoms=atoms;
             MD.frames[frame].bonds=bonds;
+            // The frame states the electronic state its edits left it with, as
+            // leaving an edited frame does: a later visit must not overwrite
+            // the restored charge with the file's own value.
+            if(typeof MD.charge==='number')MD.frames[frame].charge=MD.charge;else delete MD.frames[frame].charge;
+            if(typeof MD.multiplicity==='number')MD.frames[frame].multiplicity=MD.multiplicity;else delete MD.frames[frame].multiplicity;
         }
+    }
+    if(vm){
+        if(!molHasFrames){
+            // An ordinary molecule keeps the restored records on itself — the
+            // same place a switch away stores them — so coming back to it shows
+            // the structure this session was saved with.
+            vm.atoms=atoms.map(function(rec){var copy={};for(var key in rec){if(rec.hasOwnProperty(key))copy[key]=rec[key]}return copy});
+            vm.bonds=bonds;
+        }
+        vm.charge=MD.charge;
+        vm.multiplicity=MD.multiplicity;
+        vm.hasExplicitBonds=MD.hasExplicitBonds;
     }
     updateFrameInfo();
     if(CRY){
@@ -9207,6 +9328,16 @@ function applyRestoreSession(s){
     }
     rebuildScene();
     updateMolInfo();
+    if(vm){
+        // The selector's label and the frame stepper follow the adopted
+        // molecule and its own frame count; the Reps card lists that molecule's
+        // recipe (the scene above was already built from the restored
+        // segments).
+        updateMolLabel();
+        syncFrameNav();
+        resetRepPanelState();
+        rebuildRepPanel();
+    }
     reframeView();
     return true;
 }
@@ -9274,6 +9405,16 @@ function commandScalarColorOf(a){
     var v=a?(a[commandScalarMode==='Occupancy'?'occupancy':'beta']):null;
     if(typeof v!=='number'||!isFinite(v))return null;
     return scalarColor(v,commandScalarRange.lo,commandScalarRange.hi);
+}
+// The map ends with the structure it was computed over: `color Occupancy` takes
+// its range from the atoms on screen, so the next frame, the next molecule, an
+// undone geometry or another colour map would otherwise be painted at a scale
+// taken from atoms that are no longer there. The command is simply run again
+// when the map is wanted back.
+function clearCommandScalarMap(){
+    if(!commandScalarOn)return false;
+    commandScalarOn=false;
+    return true;
 }
 (function(){
     var overlay=document.getElementById('cmd-overlay');
@@ -9719,13 +9860,19 @@ function commandScalarColorOf(a){
                 writeLine('this structure states no occupancy: there is nothing to colour','bad');
                 return;
             }
-            // The two switches would both claim the sphere, and the last one to
-            // run would win silently: the toolbar's Beta colouring ends. Done
-            // only now that this command is known to have something to draw.
+            // The colour switches would all claim the sphere, and the last one
+            // to run would win silently: the toolbar's Beta colouring and the
+            // charge map the panel drew both end. Done only now that this
+            // command is known to have something to draw.
             if(typeof betaColorOn!=='undefined'&&betaColorOn){
                 betaColorOn=false;
                 var bb=document.getElementById('beta-btn');
                 if(bb)bb.classList.remove('active');
+            }
+            if(typeof chargeColorOn!=='undefined'&&chargeColorOn){
+                chargeColorOn=false;
+                if(typeof chargeSyncPanel==='function')chargeSyncPanel();
+                if(typeof chargeStatusLine==='function')chargeStatusLine();
             }
             commandScalarOn=true;
             commandScalarMode='Occupancy';
@@ -9984,6 +10131,7 @@ function commandScalarColorOf(a){
             MD.bonds=vmdCopyRecords(m.frames[0].bonds||[]);
         }
         vmdHiddenSegments={};
+        vmdUserHiddenSegments={};
         vmdSurfCacheKey=null;
         vmdSurfCaches.length=0;
         resetRepPanelState();
@@ -9995,6 +10143,9 @@ function commandScalarColorOf(a){
         // The selector describes the list, not the molecule: a delete changes how
         // many there are, so the arrows and the dropdown follow.
         setVmdNavEnabled(VMD.molecules.length>1&&!CRY);
+        // The molecule that was showing went: this is a switch, so the
+        // Occupancy map ends with the structure it was computed on.
+        if(keptCurrent<0&&typeof clearCommandScalarMap==='function')clearCommandScalarMap();
         rebuildScene();
         updateMolLabel();
         syncFrameNav();
@@ -10462,6 +10613,11 @@ function importStructure(msg){
     if(vibActive||vibPaused)stopVibration();
     if(moveDragActive||fragRotActive||moveKeyActive)stopMoveSession();
     mmCancelRun();
+    // The structure on screen is about to grow, and a frame playback would
+    // replace the combined result with the next frame on its next tick — the
+    // import would land on one frame and be gone a moment later. Paste ends
+    // playback for the same reason.
+    stopFrameAutoPlay();
     var newAtoms=msg.atoms||[];
     var newBonds=msg.bonds||[];
     if(newAtoms.length===0)return;
@@ -10581,6 +10737,11 @@ function clipSanitize(c){
         // another tab and is dropped rather than trusted.
         var item={element:a.element,x:a.x,y:a.y,z:a.z};
         if(a.ghost===true)item.ghost=true;
+        // The formal charge is validated like the coordinates: a finite number,
+        // or nothing. Anything else is a fragment from an older or foreign
+        // writer, and the field is dropped rather than trusted. A ghost holds
+        // no electrons, so it never takes one through the clipboard.
+        if(item.ghost!==true&&typeof a.charge==='number'&&isFinite(a.charge))item.charge=a.charge;
         atoms.push(item);
     }
     var bonds=[],srcB=Array.isArray(c.bonds)?c.bonds:[];
@@ -10594,7 +10755,15 @@ function clipSanitize(c){
         if(isGhostAtom(atoms[b.a])||isGhostAtom(atoms[b.b]))continue;
         bonds.push({a:b.a,b:b.b,order:(typeof b.order==='number'&&isFinite(b.order))?b.order:1});
     }
-    return {v:1,atoms:atoms,bonds:bonds};
+    var frag={v:1,atoms:atoms,bonds:bonds};
+    // The fragment's totals are held to the same standard: a charge is a
+    // finite number, a multiplicity a stated positive one (the rules the
+    // import path applies to an incoming file), and only an explicit `true`
+    // makes the bonds authored. Everything else is dropped.
+    if(typeof c.charge==='number'&&isFinite(c.charge))frag.charge=c.charge;
+    if(typeof c.multiplicity==='number'&&isFinite(c.multiplicity)&&c.multiplicity>=1)frag.multiplicity=c.multiplicity;
+    if(c.explicit===true)frag.explicit=true;
+    return frag;
 }
 /** Copy the selected atoms and the bonds among them. False means there was
  *  nothing to copy, so the caller can leave the key to the browser. */
@@ -10615,6 +10784,11 @@ function copySelection(){
         map[idx[i]]=atoms.length;
         var item={element:a.element,x:a.x,y:a.y,z:a.z};
         if(isGhostAtom(a))item.ghost=true;
+        // A formal charge is part of what an atom is: the nitro group's N and
+        // O are only the species they are because of it, and Add H, bond
+        // perception and every export read it. A ghost holds no electrons, so
+        // it never takes one through the clipboard.
+        if(item.ghost!==true&&typeof a.charge==='number'&&isFinite(a.charge))item.charge=a.charge;
         atoms.push(item);
         sx+=a.x;sy+=a.y;sz+=a.z;
     }
@@ -10628,6 +10802,29 @@ function copySelection(){
         bonds.push({a:p,b:q,order:b.order});
     });
     clipFrag={v:1,atoms:atoms,bonds:bonds};
+    // The fragment's own electronic state travels with it when the copy can
+    // state one. A copy of the whole structure can: the totals the panel shows
+    // are the fragment's, because the fragment is everything. A proper subset
+    // states no totals of its own — its share of the structure's charge is not
+    // something the page can know — unless every real atom it holds states a
+    // formal charge, in which case their sum is the fragment's charge by
+    // definition.
+    if(atoms.length===MD.atoms.length){
+        if(typeof MD.charge==='number'&&isFinite(MD.charge))clipFrag.charge=MD.charge;
+        if(typeof MD.multiplicity==='number'&&isFinite(MD.multiplicity)&&MD.multiplicity>=1)clipFrag.multiplicity=MD.multiplicity;
+    }else{
+        var fCharge=0,allCharged=true;
+        atoms.forEach(function(q){
+            if(q.ghost===true)return;
+            if(typeof q.charge==='number'&&isFinite(q.charge))fCharge+=q.charge;
+            else allCharged=false;
+        });
+        if(allCharged)clipFrag.charge=fCharge;
+    }
+    // The fragment's bonds are copied verbatim. When the source's are authored,
+    // the paste must keep the combined structure on the authored-bonds path,
+    // or a later Move Atoms pass would re-derive orders the file stated.
+    if(MD.hasExplicitBonds===true&&bonds.length>0)clipFrag.explicit=true;
     clipStore();
     modeInfoEl.textContent='Copied '+atoms.length+' atom(s)'+(bonds.length?' and '+bonds.length+' bond(s)':'');
     return true;
@@ -10675,6 +10872,11 @@ function pasteClipboard(){
         var item={element:a.element,x:a.x+t.x,y:a.y+t.y,z:a.z+t.z,
             color:(MD.atomColors&&MD.atomColors[a.element])||'#FF1493'};
         if(a.ghost===true||a.element==='X')item.ghost=true;
+        // The formal charge a copied atom carried came through the clipboard
+        // with it; the paste puts it back, so the nitro group that was copied
+        // pastes back as a nitro group. Ghosts hold no electrons and never
+        // take one.
+        if(item.ghost!==true&&typeof a.charge==='number'&&isFinite(a.charge))item.charge=a.charge;
         MD.atoms.push(item);
     });
     frag.bonds.forEach(function(b){
@@ -10683,6 +10885,28 @@ function pasteClipboard(){
         if(isGhostAtom(frag.atoms[b.a])||isGhostAtom(frag.atoms[b.b]))return;
         MD.bonds.push({atom1:N0+b.a,atom2:N0+b.b,order:b.order});
     });
+    // The pasted block is placed apart and bonded to nothing, so it shares no
+    // electrons with the structure it lands beside: its own totals add the way
+    // an imported file's do (see importStructure). An empty canvas simply
+    // adopts them. A fragment that states no totals leaves the numbers where
+    // they were — a proper subset of an ion is not something the page can
+    // price.
+    var addCharge=(typeof frag.charge==='number'&&isFinite(frag.charge))?frag.charge:null;
+    var addMult=(typeof frag.multiplicity==='number'&&isFinite(frag.multiplicity)&&frag.multiplicity>=1)?frag.multiplicity:null;
+    if(N0===0){
+        if(addCharge!==null)MD.charge=addCharge;
+        if(addMult!==null)MD.multiplicity=addMult;
+    }else{
+        if(addCharge!==null&&typeof MD.charge==='number'&&isFinite(MD.charge))MD.charge=MD.charge+addCharge;
+        if(addMult!==null&&typeof MD.multiplicity==='number'&&isFinite(MD.multiplicity)&&MD.multiplicity>=1){
+            MD.multiplicity=(MD.multiplicity-1)+(addMult-1)+1;
+        }
+    }
+    // Copied bonds are never re-derived, and a fragment whose source authored
+    // them says so: the combined structure stays on the authored-bonds path
+    // (the import's rule), or a later Move Atoms pass would replace orders the
+    // file stated.
+    if(frag.explicit===true)MD.hasExplicitBonds=true;
     rebuildScene();
     // Select what just arrived, so it can be moved, cut or copied straight away.
     selectedAtoms=[];
@@ -11887,6 +12111,12 @@ function crystalDiffRefresh(){
     updateDiffHighlights(diffs);
 }
 function startDiff(msg){
+    // The left structure is one half of the comparison and every panel built
+    // below - the mapping, the difference list, the overlay - describes it.
+    // A frame playback would replace it on every tick while all of those keep
+    // describing the frame the comparison started with, so the playback ends
+    // here, before the right-hand structure is even built.
+    stopFrameAutoPlay();
     // Polyhedra is refused once the comparison is up (setDisplayStyle), so a
     // structure that was already wearing it is put back into the style both
     // halves can draw before the right-hand model is built.
@@ -13111,6 +13341,15 @@ function applyBetaColoring(on,stated){
         // not be honoured (it answers its own message about it).
         if(!range)return false;
         betaRangeUsed=range;
+        // One colour map at a time, in both directions: the toolbar's Beta map
+        // takes the sphere from the Occupancy map a command drew and from the
+        // charge map the panel drew, exactly as each of those takes it from
+        // Beta. Done only once this map is known to have something to draw.
+        if(typeof clearCommandScalarMap==='function')clearCommandScalarMap();
+        if(typeof chargeColorOn!=='undefined'&&chargeColorOn){
+            chargeColorOn=false;
+            if(typeof chargeSyncPanel==='function')chargeSyncPanel();
+        }
     }
     betaColorOn=on&&!!betaRangeUsed;
     var btn=document.getElementById('beta-btn');
@@ -13500,7 +13739,17 @@ function keepMoleculeEdits(m){
     m.hasExplicitBonds=!!MD.hasExplicitBonds;
 }
 function switchFrame(idx){
-    if(idx<0||idx>=totalFrames)return;
+    if(idx<0||idx>=totalFrames)return false;
+    // A comparison is one frame of the left structure matched against the
+    // right one: the mapping, the difference list and the overlay all describe
+    // the pair that was compared. Replacing the left structure with another
+    // frame mid-comparison would leave every one of them describing a geometry
+    // that is no longer on screen, so the structure holds still while the
+    // comparison is up (the comparison is exited before navigating again).
+    if(diffMode){
+        modeInfoEl.textContent='A comparison holds the structure still: frame stepping is not available in diff mode';
+        return false;
+    }
     // The history on screen belongs to the frame on screen, and it is taken up
     // again when that frame is visited next (see parkUndoHistory).
     var undoFromKey=undoFrameKey();
@@ -13635,6 +13884,9 @@ function switchFrame(idx){
     // behind; a trajectory frame is built against the fixed centre instead.
     resetRotAxisState(keepTrajCenter);
     if(currentMode==='mmOpt'){mmLastResult=null;refreshMmPanel()}
+    // The Occupancy map describes the atoms the command read; this frame's are
+    // not those, so the map ends with the frame it was made on.
+    if(typeof clearCommandScalarMap==='function')clearCommandScalarMap();
     rebuildScene(keepTrajCenter);
     updateFrameInfo();
     // A charge table belongs to one geometry: the panel names the frame its
@@ -13647,6 +13899,7 @@ function switchFrame(idx){
     // A frame is a structure of its own: whatever was done to the one before
     // is not part of this one, so the saved title starts from the frame again.
     provReset();
+    return true;
 }
 
 // ===== VMD molecules =====
@@ -13891,6 +14144,7 @@ function switchMolecule(idx){
     }
     // 新分子的新补丁列表: 面板选择全部复位 (初始时所有补丁都显示)。
     vmdHiddenSegments={};
+    vmdUserHiddenSegments={};
     vmdSurfCacheKey=null;
     vmdSurfCaches.length=0;
     // The representation card and the scalar legend describe the molecule that
@@ -13907,8 +14161,10 @@ function switchMolecule(idx){
     resetRotAxisState();
     if(currentMode==='mmOpt'){mmLastResult=null;refreshMmPanel()}
     // A different molecule is a different structure: a pivot picked on the old
-    // one names a point that has no meaning here.
+    // one names a point that has no meaning here, and the Occupancy map was
+    // computed over the old molecule's atoms.
     clearViewPivot();
+    if(typeof clearCommandScalarMap==='function')clearCommandScalarMap();
     rebuildScene();
     updateMolLabel();
     syncFrameNav();
@@ -14000,7 +14256,9 @@ function armFrameAutoPlay(){
         // to. Wrapping back to the first one would hide it, so playback stops
         // here and the button returns to Play.
         if(next>=totalFrames){stopFrameAutoPlay();return}
-        switchFrame(next);
+        // A tick that cannot switch (the comparison came up) ends the
+        // playback instead of leaving a timer that re-asks every interval.
+        if(!switchFrame(next))stopFrameAutoPlay();
     },FRAME_PLAY_MS);
 }
 // Starting a playback is its own step because it has two doors (the button and
@@ -14008,6 +14266,12 @@ function armFrameAutoPlay(){
 // writers, same restart-from-the-end rule, same tick.
 function startFrameAutoPlay(){
     if(isAutoPlaying)return false;
+    // The comparison holds the left structure still; a playback that cannot
+    // take its first tick (or the restart below) must not arm a timer.
+    if(diffMode){
+        modeInfoEl.textContent='A comparison holds the structure still: playback is not available in diff mode';
+        return false;
+    }
     // Playback replaces the structure on every tick, so everything else
     // writing it ends now rather than on the first tick — the same rule the
     // other starters follow, applied at the moment the user asks for it.
@@ -16146,6 +16410,8 @@ function applyChargeColoring(on){
         var bb=document.getElementById('beta-btn');
         if(bb)bb.classList.remove('active');
     }
+    // The Occupancy map a `color Occupancy` command drew yields to this one too.
+    if(chargeColorOn&&typeof clearCommandScalarMap==='function')clearCommandScalarMap();
     chargeRefreshCache();
     chargeSyncPanel();
     rebuildScene(!!TRAJ_FRAMES);
@@ -23314,6 +23580,12 @@ function rebondAtoms(indices){
 }
 
 function showDeleteAtomModal(){
+    // A comparison is a reading of two structures, not an edit of them: Import,
+    // Paste, Add H and the MM panel all refuse here, and a deletion must too.
+    // It is the last door to the write below (the picker mode is refused at its
+    // own entry, and the modal can still be reached from a mode that was
+    // already active when the comparison started).
+    if(diffMode){modeInfoEl.textContent='Delete is not available in diff mode - leave the comparison to edit atoms';return}
     var idx=selectedAtoms[0];
     var a=MD.atoms[idx];
     if(!a)return;
@@ -23356,6 +23628,11 @@ function showDeleteAtomModal(){
 
 function showBatchDeleteModal(){
     if(selectedAtoms.length===0)return;
+    // Same rule as showDeleteAtomModal, and the same words: the toolbar's
+    // delete button with a live selection lands here directly, and a deletion
+    // would leave a comparison whose two halves no longer match the structures
+    // it was opened on.
+    if(diffMode){modeInfoEl.textContent='Delete is not available in diff mode - leave the comparison to edit atoms';return}
     stopMoveSession();
     var names=formatAtomList(selectedAtoms);
     showModal('<h3>Delete Atoms</h3>'+
@@ -24361,10 +24638,10 @@ function doSave(hostRequest){
         '<option value="mop">MOPAC Input (.mop)</option>'+
         '</select>'+
         (CRY?'<div class="modal-row" id="m-keepmol-row" style="display:none"><label style="min-width:0">Cluster:</label>'+
-            '<input type="checkbox" id="m-keepmol" checked style="flex:0 0 auto;width:auto">'+
+            '<input type="checkbox" id="m-keepmol"'+(saveKeepWholeMolecules?' checked':'')+' style="flex:0 0 auto;width:auto">'+
             '<span class="current-val" style="margin:0">keep whole molecules (untick to cut strict at the bounds)</span></div>':'')+
         (CRY?'<div class="modal-row" id="m-grid-row" style="display:none"><label>Cube grid:</label>'+
-            '<input type="number" id="m-grid" value="'+CUBE_GRID_DEFAULT+'" step="1" min="2" max="'+CUBE_GRID_MAX+'">'+
+            '<input type="number" id="m-grid" value="'+saveCubeGrid+'" step="1" min="2" max="'+CUBE_GRID_MAX+'">'+
             '<span class="current-val" style="margin:0">points per cell axis (all-zero values)</span></div>':'')+
         '<div class="modal-btns"><button class="mbtn mbtn-cancel" id="m-cancel">Cancel</button><button class="mbtn mbtn-ok" id="m-ok">Save</button></div>',null);
     // The two option rows belong to specific formats, so they appear with them:
@@ -24432,12 +24709,16 @@ function doSave(hostRequest){
             // size the user did not ask for.
             case 'cube':{
                 var gEl=document.getElementById('m-grid');
-                var nGrid=gEl?Math.floor(Number(gEl.value)):CUBE_GRID_DEFAULT;
+                // No input means a re-save without the dialog (Ctrl+S): the
+                // grid is the one this session last wrote, so the file keeps
+                // the size the user chose.
+                var nGrid=gEl?Math.floor(Number(gEl.value)):saveCubeGrid;
                 if(!(nGrid>=2))nGrid=CUBE_GRID_DEFAULT;
                 if(nGrid>CUBE_GRID_MAX){
                     alert('Cube grid '+nGrid+' is too large: the limit is '+CUBE_GRID_MAX+' points per axis ('+(CUBE_GRID_MAX*CUBE_GRID_MAX*CUBE_GRID_MAX)+' values). Reduce it and save again.');
                     return;
                 }
+                saveCubeGrid=nGrid;
                 content=buildCubeContent(nGrid);ext='.cube';break;
             }
             case 'vesta':content=vestaContent;ext='.vesta';break;
@@ -24530,6 +24811,14 @@ function postSaveCancelled(){
 var CUBE_GRID_DEFAULT=40;
 var CUBE_GRID_MAX=64;
 var CUBE_BOHR_PER_ANG=1.8897259886;
+// The two options the dialog offers beside the format are part of the save
+// identity, not of the dialog: once this session has written a file, Ctrl+S
+// re-writes it without opening the dialog, and the grid input and cluster
+// checkbox it would have read do not exist then. Remembering the values the
+// dialog last saved keeps a re-save identical to the first write instead of
+// silently falling back to 40^3 zeros or to whole molecules.
+var saveCubeGrid=CUBE_GRID_DEFAULT;
+var saveKeepWholeMolecules=true;
 
 /** The unit cell's volume (the lattice determinant). */
 function crystalCellVolume(){
@@ -24685,7 +24974,13 @@ function crystalClusterTitle(nAtoms,keepWhole){
 /** The cluster-dialog switch: whole molecules unless the user unticked it. */
 function keepWholeMolecules(){
     var el=document.getElementById('m-keepmol');
-    return el?!!el.checked:true;
+    if(el){
+        saveKeepWholeMolecules=!!el.checked;
+        return saveKeepWholeMolecules;
+    }
+    // The dialog is not open: this is the Ctrl+S re-save of a cluster file,
+    // and it repeats the cut this session last wrote (see saveCubeGrid).
+    return saveKeepWholeMolecules;
 }
 function buildClusterXyz(keepWhole){
     var cl=crystalCluster(keepWhole);
@@ -26787,7 +27082,7 @@ function stepFrame(delta){
     var next=currentFrame+delta;
     if(next<0){modeInfoEl.textContent='Frame 1 of '+totalFrames+' - already the first';return false}
     if(next>=totalFrames){modeInfoEl.textContent='Frame '+totalFrames+' of '+totalFrames+' - already the last';return false}
-    switchFrame(next);
+    if(!switchFrame(next))return false;
     modeInfoEl.textContent='Frame '+(next+1)+' of '+totalFrames;
     return true;
 }
@@ -26801,7 +27096,7 @@ function jumpFrame(where){
         modeInfoEl.textContent='Frame '+(next+1)+' of '+totalFrames+' - already there';
         return false;
     }
-    switchFrame(next);
+    if(!switchFrame(next))return false;
     modeInfoEl.textContent='Frame '+(next+1)+' of '+totalFrames;
     return true;
 }
@@ -27231,6 +27526,16 @@ document.addEventListener('keydown',function(e){
     }
     if(e.key==='Delete'){
         e.preventDefault();
+        // In a comparison the selection is ambiguous by construction: a click
+        // on the right half also selects the matched atoms on the left, so
+        // "delete the selection" would delete atoms the user pointed at as a
+        // measurement on the other side. Deletion is refused here the way every
+        // other edit is (see showBatchDeleteModal); the dialog never opens, and
+        // the picker mode is not entered.
+        if(diffMode){
+            modeInfoEl.textContent='Delete is not available in diff mode - leave the comparison to edit atoms';
+            return;
+        }
         if(selectedAtoms.length>0){showBatchDeleteModal()}
         else{setMode('deleteAtom')}
     }

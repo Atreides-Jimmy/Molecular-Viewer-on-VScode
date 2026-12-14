@@ -5,8 +5,8 @@ import * as fs from 'fs';
 import { MolecularData } from '../types';
 import {
     detectBinaryTrajectory, parseFile, parseLogFile, parseStructuredProgramOutput,
-    parseFchk, isTrajectoryFileName, looksLikeBinaryTrajectory, FchkResult,
-    parseXyzTrajectory, isExtXyz, LogFrame, isLammpsDump, parseLammpsDumpTrajectory
+    parseFchk, isTrajectoryFileName, looksLikeBinaryTrajectory, FchkResult, orbitalLevelsOf,
+    parseXyzTrajectory, isExtXyz, LogFrame, LogSummary, isLammpsDump, parseLammpsDumpTrajectory
 } from '../parsers/index';
 import { ensureBonds } from '../tools/bondDetector';
 import { LoadedStructure } from './payloads';
@@ -20,18 +20,22 @@ const FCHK_BUFFER_LIMIT = 256 * 1024 * 1024;
 /**
  * Read a formatted checkpoint without turning it into a string.
  *
- * `loadStructureFile` follows the VMD/Diff/Import path and only needs the
- * structure, but a checkpoint can be most of a gigabyte: it is streamed from
- * disk exactly like the direct-open reader, and only the small arrays are kept.
- * A non-local URI has no path `fs` can open, so it is read through the
- * workspace API and refused above the buffer limit rather than allocating the
- * whole file.
+ * `loadStructureFile` follows the VMD/Diff/Import path, but a checkpoint can
+ * be most of a gigabyte: it is streamed from disk exactly like the
+ * direct-open reader, and only the small arrays are kept. A non-local URI has
+ * no path `fs` can open, so it is read through the workspace API and refused
+ * above the buffer limit rather than allocating the whole file.
+ *
+ * The result carries everything the file states about this structure, not
+ * only its geometry: the population analyses, the headline results and the
+ * orbital/cavity data travel with it, so a `mol new` naming a checkpoint
+ * opens with the same cards a direct open shows (see `openFchkDocument`).
  */
 export async function loadFchkStructure(
     uri: vscode.Uri,
     fileName: string,
     report?: (fraction: number, message?: string) => void
-): Promise<MolecularData> {
+): Promise<LoadedStructure> {
     let size = 0;
     try {
         size = (await vscode.workspace.fs.stat(uri)).size || 0;
@@ -65,6 +69,16 @@ export async function loadFchkStructure(
         });
     }
     report?.(1, 'Preparing the checkpoint');
+    // The coefficients are read back one column at a time by byte offset, so a
+    // checkpoint read without a local path cannot become a surface. Its levels
+    // are still its own, so only the column layouts are dropped; the direct
+    // open states the same limit in the same words (`openFchkDocument`).
+    if (result.orbitals && !result.orbitals.path) {
+        for (const spin of result.orbitals.spins) spin.layout = undefined;
+        result.warnings.push('this checkpoint was read without a local file path, so its orbital ' +
+            'coefficients cannot be read back: the orbital levels are shown, isosurfaces need ' +
+            'the file on disk');
+    }
     const data = ensureBonds({
         atoms: result.atoms,
         bonds: [],
@@ -75,7 +89,31 @@ export async function loadFchkStructure(
         warnings: result.warnings.length > 0 ? result.warnings.slice() : undefined
     });
     data.filePath = uri.fsPath;
-    return data;
+    // The headline results, in the shape the summary panel reads. A checkpoint
+    // states no point group, no cpu time and no termination, so those lines
+    // simply do not appear.
+    const summary: LogSummary[] = [];
+    if (result.energies.length > 0 || result.rmsGradient !== undefined) {
+        summary.push({
+            job: 1,
+            nAtoms: result.nAtoms,
+            nBasis: result.nBasis,
+            charge: result.charge,
+            multiplicity: result.multiplicity,
+            energies: result.energies,
+            rmsGradient: result.rmsGradient,
+            rmsGradientLabel: result.rmsGradient !== undefined ? 'RMS Force' : undefined
+        });
+    }
+    return {
+        data,
+        frames: [],
+        charges: result.charges.length > 0 ? result.charges : undefined,
+        summary: summary.length > 0 ? summary : undefined,
+        orbitalLevels: result.orbitals ? orbitalLevelsOf(result.orbitals) : undefined,
+        orbitals: result.orbitals,
+        cavity: result.cavity
+    };
 }
 
 /**
@@ -146,9 +184,11 @@ export async function loadStructureFile(uri: vscode.Uri, formatHint?: string): P
     const readExt = hinted || ext;
     // A formatted checkpoint is streamed by its own reader, not read as text:
     // it is what keeps a VMD script naming a large `.fchk` from allocating it
-    // twice before the parser sees it.
+    // twice before the parser sees it. Everything the file states about the
+    // structure (charges, the summary, the orbital and cavity data) travels in
+    // the returned shape, exactly as a direct open of the same file.
     if (readExt === 'fchk' || readExt === 'fch') {
-        return { data: await loadFchkStructure(uri, fileName), frames: [] };
+        return loadFchkStructure(uri, fileName);
     }
     const content = await vscode.workspace.fs.readFile(uri);
     const binaryFormat = detectBinaryTrajectory(content);
@@ -206,6 +246,12 @@ export async function loadStructureFile(uri: vscode.Uri, formatHint?: string): P
         // of a fixed default. A script that names the file gets what a direct
         // open does.
         if (logResult.gjfMeta) logData.gjfMeta = logResult.gjfMeta;
+        // The host's own findings (an include it followed, a companion it
+        // could not read, a charge or multiplicity the setup had to state)
+        // and the file's identity are part of what a direct open states; a
+        // script that names the log must not lose them.
+        applySetupWarnings(logData, setup);
+        logData.filePath = setup && setup.reference ? setup.reference.uri.fsPath : uri.fsPath;
         return {
             data: logData,
             frames: logResult.frames,
@@ -215,6 +261,11 @@ export async function loadStructureFile(uri: vscode.Uri, formatHint?: string): P
             optThresholds: logResult.optThresholds,
             charges: logResult.charges,
             summary: logResult.summary,
+            // The eigenvalue dump the level diagram draws and the cavity the
+            // solvation model states: the direct-open path keeps both, and a
+            // log that arrives through a script used to drop them.
+            orbitalLevels: logResult.orbitals,
+            cavity: logResult.cavity,
             // A relaxed scan or an IRC path is a sequence of structures the
             // file states, not a series of optimizer steps: the page draws
             // them in the convergence card's place, so they travel with the

@@ -7,7 +7,7 @@ import {
     parseFile, parseLogFile, parseXyzTrajectory, LogFrame, OrcaFrame, RouteSection,
     LogChargeSet, LogSummary, parseTcl, hasScalarChannel,
     isFrameLogOutput, isExtXyz, isLammpsDump, parseLammpsDumpTrajectory, parseFchk,
-    readFchkColumn, FchkOrbitals, detectBinaryTrajectory, isTrajectoryFileName,
+    readFchkColumn, FchkOrbitals, orbitalLevelsOf, detectBinaryTrajectory, isTrajectoryFileName,
     looksLikeBinaryTrajectory, parseStructuredProgramOutput
 } from '../parsers/index';
 import { ensureBonds, detectBonds } from '../tools/bondDetector';
@@ -633,8 +633,11 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
         let charges: LogChargeSet[] | undefined;
         let summary: LogSummary[] | undefined;
         // A log states eigenvalues and the cavity model, never the coefficients:
-        // the level diagram can be drawn from these two, a surface cannot.
+        // the level diagram can be drawn from these two, a surface cannot. A
+        // checkpoint carries the coefficients too; a scene that names one keeps
+        // them, so its isosurfaces work like a direct open's.
         let orbitalLevels: OrbitalLevels | undefined;
+        let orbitals: FchkOrbitals | undefined;
         let cavity: SolventCavity | undefined;
         // A relaxed scan and/or an IRC path: structures along one coordinate,
         // drawn in the convergence card's place.
@@ -719,6 +722,12 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             charges = loaded.charges;
             summary = loaded.summary;
             pathways = loaded.pathways;
+            // The level diagram and the cavity card, and a checkpoint's own
+            // coefficient data: what a direct open of the same file shows.
+            orbitalLevels = loaded.orbitalLevels ||
+                (loaded.orbitals ? orbitalLevelsOf(loaded.orbitals) : undefined);
+            orbitals = loaded.orbitals;
+            cavity = loaded.cavity;
             if (!vmdPayload) {
                 // Legacy path only: with a resolved scene the payload carries the
                 // colours, and it is the one that decides them.
@@ -877,6 +886,7 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             charges = undefined;
             summary = undefined;
             orbitalLevels = undefined;
+            orbitals = undefined;
             cavity = undefined;
             pathways = undefined;
         }
@@ -896,7 +906,7 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
         // Formats whose parser has no line callback still finish the bar.
         parseRange?.(1, 'Preparing the document');
 
-        return new MolecularDocument(uri, data, frames, optSteps, normalModes, logSource, routes, vmdPayload, autoBeta, optThresholds, trajectoryFrames, charges, summary, undefined, cavity, orbitalLevels, pathways);
+        return new MolecularDocument(uri, data, frames, optSteps, normalModes, logSource, routes, vmdPayload, autoBeta, optThresholds, trajectoryFrames, charges, summary, orbitals, cavity, orbitalLevels, pathways);
     }
 
     /**
@@ -1045,6 +1055,9 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
         optThresholds?: OptThresholds;
         charges?: LogChargeSet[];
         summary?: LogSummary[];
+        orbitalLevels?: OrbitalLevels;
+        orbitals?: FchkOrbitals;
+        cavity?: SolventCavity;
         pathways?: LogPathways;
         logSource?: string;
     }> {
@@ -1251,6 +1264,9 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             optThresholds: first.optThresholds,
             charges: first.charges,
             summary: first.summary,
+            orbitalLevels: first.orbitalLevels,
+            orbitals: first.orbitals,
+            cavity: first.cavity,
             pathways: first.pathways,
             logSource: first.logSource
         };
@@ -2016,7 +2032,7 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                         if (diffFchkData) {
                             // Parsed by the streaming checkpoint reader above;
                             // the comparison only needs its atoms and bonds.
-                            diffData = diffFchkData;
+                            diffData = diffFchkData.data;
                         } else if (diffBinary) {
                             const loaded = await withToolProgress('Molecular Viewer: reading ' + diffFileName, diffHeavy, async (progress, isCancelled) => {
                                 const range = progressRange(progress, 0, 100);
@@ -2438,7 +2454,7 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                             }
                         }
 
-                        let impData: MolecularData | undefined = impFchkData;
+                        let impData: MolecularData | undefined = impFchkData ? impFchkData.data : undefined;
                         if (impFchkData) {
                             // Already parsed above; nothing left to read.
                         } else if (impBinary) {
@@ -3374,17 +3390,4 @@ class MolecularDocument implements vscode.CustomDocument {
     }
 
     dispose(): void {}
-}
-
-/** The level diagram's view of a checkpoint's orbitals. */
-function orbitalLevelsOf(orbitals: FchkOrbitals): OrbitalLevels {
-    return {
-        spins: orbitals.spins.map(s => ({
-            label: s.label,
-            energies: s.energies,
-            occupations: s.occupations,
-            occupied: s.occupied
-        })),
-        closedShell: orbitals.spins.length < 2
-    };
 }

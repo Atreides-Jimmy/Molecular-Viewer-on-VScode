@@ -24,7 +24,7 @@ import { parseGro, isGro, isGromacsLog } from './gromacsParser';
 import { parseExtXyz, isExtXyz, isGpumdInput } from './extXyzParser';
 import { parseDeepmdDataset, isDeepmdDatasetFile, isDpgenModelDevi, DeepmdParseOptions, parseDeepmdTypes, parseDeepmdTypeMap, deepmdFirstBox, deepmdBoxFrames } from './deepmdParser';
 import { parsePyscfOutput, parseMolden, isPyscfOutput, isMolden } from './pyscfParser';
-import { parseFchk, parseFchkText, readFchkColumn, FchkResult, FchkOrbitals, FchkArrayLayout, FchkOrbitalSpin, FchkBasis } from './fchkParser';
+import { parseFchk, parseFchkText, readFchkColumn, orbitalLevelsOf, FchkResult, FchkOrbitals, FchkArrayLayout, FchkOrbitalSpin, FchkBasis } from './fchkParser';
 import { detectBinaryTrajectory, readBinaryTrajectory, isTrajectoryFileName, looksLikeBinaryTrajectory, BinaryTrajectory, TrajectoryFrame, TrajectoryFormat, TrajectoryReadOptions } from './trajectoryParser';
 
 export { parseGaussianLog, LogFrame, GaussianLogResult };
@@ -49,7 +49,7 @@ export { parseGro, isGro, isGromacsLog };
 export { parseExtXyz, isExtXyz, isGpumdInput };
 export { parseDeepmdDataset, isDeepmdDatasetFile, isDpgenModelDevi, DeepmdParseOptions, parseDeepmdTypes, parseDeepmdTypeMap, deepmdFirstBox, deepmdBoxFrames };
 export { parsePyscfOutput, parseMolden, isPyscfOutput, isMolden };
-export { parseFchk, parseFchkText, readFchkColumn, FchkResult, FchkOrbitals, FchkArrayLayout, FchkOrbitalSpin, FchkBasis };
+export { parseFchk, parseFchkText, readFchkColumn, orbitalLevelsOf, FchkResult, FchkOrbitals, FchkArrayLayout, FchkOrbitalSpin, FchkBasis };
 export { detectBinaryTrajectory, readBinaryTrajectory, isTrajectoryFileName, looksLikeBinaryTrajectory, BinaryTrajectory, TrajectoryFrame, TrajectoryFormat, TrajectoryReadOptions };
 // Visualization files: the VMD scripts and the bare scalar-carrying coordinate
 // files they describe (see src/parsers/vmdVisualization.ts).
