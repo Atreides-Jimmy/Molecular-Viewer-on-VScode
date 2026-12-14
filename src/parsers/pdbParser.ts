@@ -678,6 +678,15 @@ export function parsePdb(content: string): MolecularData {
                 const site: Site = { element: atom.element, cart: [atom.x, atom.y, atom.z] };
                 if (atom.occupancy !== undefined) site.occupancy = atom.occupancy;
                 if (atom.ghost) site.ghost = true;
+                // The residue topology and B-factor column a CRYST1 file states
+                // per atom: without them the cell's sites could not be selected
+                // by residue or chain, coloured by the scalar, or saved back.
+                if (atom.atomName !== undefined) site.atomName = atom.atomName;
+                if (atom.resName !== undefined) site.resName = atom.resName;
+                if (atom.resSeq !== undefined) site.resSeq = atom.resSeq;
+                if (atom.chain !== undefined) site.chain = atom.chain;
+                if (atom.segName !== undefined) site.segName = atom.segName;
+                if (atom.beta !== undefined) site.beta = atom.beta;
                 return site;
             });
             const data = buildPeriodicStructure(lattice, sites, title, warnings);

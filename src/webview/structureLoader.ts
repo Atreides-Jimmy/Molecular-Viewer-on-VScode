@@ -6,12 +6,12 @@ import { MolecularData } from '../types';
 import {
     detectBinaryTrajectory, parseFile, parseLogFile, parseStructuredProgramOutput,
     parseFchk, isTrajectoryFileName, looksLikeBinaryTrajectory, FchkResult,
-    parseXyzTrajectory, isExtXyz, LogFrame
+    parseXyzTrajectory, isExtXyz, LogFrame, isLammpsDump, parseLammpsDumpTrajectory
 } from '../parsers/index';
 import { ensureBonds } from '../tools/bondDetector';
 import { LoadedStructure } from './payloads';
 import { buildParseOptions, applySetupWarnings } from './parseSetup';
-import { loadBinaryTrajectoryDocument } from './trajectoryDocuments';
+import { loadBinaryTrajectoryDocument, loadDumpTrajectoryDocument, loadStructureStepsDocument } from './trajectoryDocuments';
 import { decodeText } from './loading';
 
 /** A checkpoint read through the workspace API is buffered whole; refuse the ones that cannot be. */
@@ -167,8 +167,13 @@ export async function loadStructureFile(uri: vscode.Uri, formatHint?: string): P
         };
     }
     if (binaryFormat) {
+        // The frames travel with the structure: a `mol new` that names an
+        // XTC/TRR/DCD used to keep only the first geometry, while opening the
+        // same file directly got a frame stepper. They are xyz-only and drawn
+        // with the topology the loader pairs, exactly like `mol addfile`.
         const loaded = await loadBinaryTrajectoryDocument(uri, fileName, content, binaryFormat);
-        return { data: loaded.data, frames: [] };
+        loaded.data.filePath = uri.fsPath;
+        return { data: loaded.data, frames: [], trajectoryFrames: loaded.trajectoryFrames };
     }
     const text = decodeText(content);
     const setup = await buildParseOptions(uri, fileName, content, text);
@@ -220,6 +225,23 @@ export async function loadStructureFile(uri: vscode.Uri, formatHint?: string): P
     }
 
     const parsedText = setup && setup.text !== undefined ? setup.text : text;
+    // A LAMMPS dump states one system over time, and opening it directly gets
+    // the frame stepper (molecularViewer.ts). Through a script it was read as a
+    // single structure — the parser itself warned that it showed the first
+    // frame — so `mol new dump.lammpstrj` could not step. The same file now
+    // travels with its frame table, exactly as it does when opened alone.
+    if (isLammpsDump(parsedText)) {
+        const dumpOptions = options && options.lammps ? options.lammps : undefined;
+        const dumpTrajectory = parseLammpsDumpTrajectory(parsedText, dumpOptions);
+        if (dumpTrajectory.frameCount > 1) {
+            const loaded = await loadDumpTrajectoryDocument(uri, fileName, dumpTrajectory, dumpOptions);
+            loaded.data.filePath = setup && setup.reference ? setup.reference.uri.fsPath : uri.fsPath;
+            if (unknownHint) {
+                loaded.data.warnings = (loaded.data.warnings || []).concat(hintWarning(formatHint || ''));
+            }
+            return { data: loaded.data, frames: [], trajectoryFrames: loaded.trajectoryFrames };
+        }
+    }
     // A multi-frame XYZ is a trajectory, exactly as the direct-open path reads
     // it: the first frame is the structure and every frame travels with it, so
     // `mol new traj.xyz` (and a script naming one) gets the same frame stepper
@@ -262,6 +284,21 @@ export async function loadStructureFile(uri: vscode.Uri, formatHint?: string): P
         data = ensureBonds(parsed);
     }
     applySetupWarnings(data, setup);
+    // A reader that states several geometries (a CP2K molecular-dynamics
+    // output, an ABACUS `MD_dump`, a Quantum ESPRESSO relax or MD) opens as a
+    // trajectory document when read directly. Through a script it used to
+    // arrive as its first geometry; the frame table now travels here too.
+    if (data.steps && data.steps.length > 1 && data.atoms.length > 0) {
+        const document = loadStructureStepsDocument(
+            fileName, data, data.steps, data.stepsInFile || data.steps.length
+        );
+        const stepsData = document.data;
+        stepsData.filePath = setup && setup.reference ? setup.reference.uri.fsPath : uri.fsPath;
+        if (unknownHint) {
+            stepsData.warnings = (stepsData.warnings || []).concat(hintWarning(formatHint || ''));
+        }
+        return { data: stepsData, frames: [], trajectoryFrames: document.trajectoryFrames };
+    }
     // A `type` this loader does not know is reported on the structure it names:
     // the file was still read (by extension and content), so the picture is
     // there, but the user has to be able to see that the script's own statement

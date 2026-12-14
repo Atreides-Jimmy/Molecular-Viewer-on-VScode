@@ -1802,9 +1802,13 @@ export function parseTcl(content: string): TclParseResult {
             // `mol top <molecule>` decides which molecule `top` names from here
             // on: `mol addrep top`, `mol modstyle 0 top …` and `mol scaleminmax
             // … top` all address it (the drawing settings `mol representation`
-            // and friends state keep their one pending list, as before).
-            const id = parseInt(tokens[2], 10);
-            if (!isNaN(id) && id >= 0 && id < scene.molecules.length) currentIndex = id;
+            // and friends state keep their one pending list, as before). The
+            // argument is a stable molecule ID, not a list position: after a
+            // `mol delete` the positions shift and the IDs do not, so resolving
+            // it as a position selected the wrong molecule or none at all.
+            const written = parseInt(tokens[2], 10);
+            const molIndex = isNaN(written) ? -1 : moleculeIds.indexOf(written);
+            if (molIndex >= 0) currentIndex = molIndex;
             continue;
         }
 

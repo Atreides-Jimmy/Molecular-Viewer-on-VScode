@@ -3467,8 +3467,9 @@ function centerCoordinates(coords: Vec3[]): void {
 // =====================================================================
 
 /**
- * 四面体中心的取向符号。
- * +1 表示其余三个按逆时针排列 (对应 @@), -1 表示顺时针 (@), 0 表示无法判别。
+ * 四面体中心的取向符号 (OpenSMILES 3.9: 从第一个配体看向中心)。
+ * +1 表示其余三个按逆时针排列 —— 规范中该方向写作 @; -1 表示顺时针 (@@);
+ * 0 表示无法判别。旧代码把 +1 当成 @@, 于是每个手性中心都生成对映异构体。
  */
 function chiralParity(coords: Vec3[], center: number, order: number[]): number {
     const c = coords[center];
@@ -3620,7 +3621,8 @@ function fixChirality(mol: Mol, coords: Vec3[], opts: SmilesOptions): number {
         if (order === null) {
             continue;
         }
-        const want = mark === '@@' ? 1 : -1;
+        // 从第一个配体看向中心, 其余三个逆时针 = @ (parity +1), 顺时针 = @@ (-1)。
+        const want = mark === '@' ? 1 : -1;
         if (chiralParity(coords, center, order) === want) {
             continue;
         }

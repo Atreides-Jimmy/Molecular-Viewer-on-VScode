@@ -166,7 +166,11 @@ const SAVE_AS_FORMATS: { [extension: string]: string } = {
     '.data': 'lmp',
     '.pwi': 'qe',
     '.in': 'qe',
-    '.inp': 'orca'
+    // The page's own name for the ORCA input builder (see `contentFor`). It
+    // used to be sent as 'orca', which the page did not recognise, so a system
+    // Save As to `.inp` fell through to the plain XYZ builder and wrote
+    // coordinates into a file named as an ORCA input.
+    '.inp': 'inp'
 };
 
 /**
@@ -1178,6 +1182,32 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
                         'its only structure is shown',
                     kind: 'file', molecule: i
                 });
+            }
+            // A `mol new` that names an XTC/TRR/DCD, a multi-frame LAMMPS dump
+            // or a multi-geometry output states a trajectory of its own: those
+            // frames are the molecule's frame table, read through the same
+            // `first/last/step` range and drawn with its atoms, exactly like the
+            // frames of an appended `mol addfile`.
+            if (loaded.trajectoryFrames && loaded.trajectoryFrames.length > 0) {
+                const own = loaded.trajectoryFrames;
+                const range = frameRangeOf(molecule, own.length);
+                let kept = 0;
+                for (let fi = range.first; fi <= range.last; fi += range.step) {
+                    const frame = own[fi];
+                    if (!frame) continue;
+                    if (frame.xyz.length !== loaded.data.atoms.length * 3) {
+                        payload.warnings.push({
+                            text: molecule.sourceFile + ' has a frame with ' +
+                                Math.floor(frame.xyz.length / 3) + ' atoms where the structure has ' +
+                                loaded.data.atoms.length + ': that frame was skipped',
+                            kind: 'file', molecule: i
+                        });
+                        continue;
+                    }
+                    frames.push(frame);
+                    kept++;
+                }
+                if (kept > 0) frameSources.push(molecule.sourceFile);
             }
             for (const spec of molecule.frameFiles || []) {
                 const result = await loadVmdFrames(scriptUri, spec, loaded.data.atoms.length);
@@ -3160,6 +3190,14 @@ export class MolecularViewerProvider implements vscode.CustomEditorProvider<Mole
             // can open.
             if (typeof message.content !== 'string') {
                 vscode.window.showErrorMessage('Save failed: the page sent no file content.');
+                return undefined;
+            }
+            // An empty string is still a bug upstream — it used to happen when a
+            // crystal format was asked for a document with no unit cell — and
+            // writing it produces a 0-byte file reported as Saved. Every format
+            // this viewer writes states at least a title line.
+            if (!/\S/.test(message.content)) {
+                vscode.window.showErrorMessage('Save failed: the page produced no content for this file.');
                 return undefined;
             }
             let target = forcedTarget;

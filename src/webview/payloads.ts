@@ -229,6 +229,13 @@ export interface VmdPayload {
 export interface LoadedStructure {
     data: MolecularData;
     frames: (LogFrame | OrcaFrame)[];
+    /**
+     * The xyz-only frame table of a file that is itself a trajectory (a binary
+     * XTC/TRR/DCD, a multi-frame LAMMPS dump). A VMD `mol new` naming such a
+     * file gets the same frame stepper an appended `mol addfile` gets; without
+     * this field the scene kept only the first geometry.
+     */
+    trajectoryFrames?: TrajectoryFramePayload[];
     optSteps?: OptStep[];
     normalModes?: NormalMode[];
     routes?: RouteSection[];

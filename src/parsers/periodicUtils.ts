@@ -64,6 +64,19 @@ export interface Site {
     constraint?: string;
     label?: string;
     ghost?: boolean;
+    /**
+     * The residue topology some files state per atom (a PDB `ATOM`/`HETATM`
+     * record): atom name, residue name and number, chain, segment and the
+     * scalar the file keeps in the B-factor column. Handed through so a
+     * crystal read from such a file keeps the fields a residue-aware
+     * selection, a tooltip and a save-back address.
+     */
+    atomName?: string;
+    resName?: string;
+    resSeq?: number;
+    chain?: string;
+    segName?: string;
+    beta?: number;
 }
 
 function siteCart(site: Site, lattice: number[][] | null): [number, number, number] {
@@ -138,6 +151,12 @@ export function buildPeriodicStructure(
         if (site.constraint) atom.constraint = site.constraint;
         if (site.label) atom.siteLabel = site.label;
         if (site.ghost) atom.ghost = true;
+        if (site.atomName !== undefined) atom.atomName = site.atomName;
+        if (site.resName !== undefined) atom.resName = site.resName;
+        if (site.resSeq !== undefined) atom.resSeq = site.resSeq;
+        if (site.chain !== undefined) atom.chain = site.chain;
+        if (site.segName !== undefined) atom.segName = site.segName;
+        if (site.beta !== undefined && isFinite(site.beta)) atom.beta = site.beta;
         atoms.push(atom);
     }
     if (outsideCell > 0) {
@@ -188,6 +207,12 @@ export function buildMolecularStructure(
         if (site.occupancy !== undefined && isFinite(site.occupancy)) atom.occupancy = site.occupancy;
         if (site.label) atom.siteLabel = site.label;
         if (site.ghost) atom.ghost = true;
+        if (site.atomName !== undefined) atom.atomName = site.atomName;
+        if (site.resName !== undefined) atom.resName = site.resName;
+        if (site.resSeq !== undefined) atom.resSeq = site.resSeq;
+        if (site.chain !== undefined) atom.chain = site.chain;
+        if (site.segName !== undefined) atom.segName = site.segName;
+        if (site.beta !== undefined && isFinite(site.beta)) atom.beta = site.beta;
         atoms.push(atom);
     }
     const data: MolecularData = {

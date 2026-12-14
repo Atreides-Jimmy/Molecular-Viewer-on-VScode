@@ -56,7 +56,7 @@ export interface ViewerPageOptions {
 function crystalBasePayload(a: Atom) {
     const payload: { [key: string]: unknown } = {
         element: a.element, x: a.x, y: a.y, z: a.z,
-        index: a.index, occupancy: a.occupancy, baseIdx: a.baseIdx,
+        index: a.index, occupancy: a.occupancy, beta: a.beta, baseIdx: a.baseIdx,
         siteLabel: a.siteLabel || undefined,
         asymIdx: a.asymIdx, symOp: a.symOp,
         constraint: a.constraint, disorderGroup: a.disorderGroup,

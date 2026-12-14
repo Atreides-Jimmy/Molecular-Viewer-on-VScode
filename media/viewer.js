@@ -2040,6 +2040,21 @@ function showBvsReport(){
     document.getElementById('m-close').addEventListener('click',hideModal);
 }
 
+/**
+ * Copy the per-site topology a base atom carries onto one of its drawn images.
+ * A selection (`resname`, `chain`), the beta scalar and the snapshot read the
+ * atom on screen, so a crystal read from a PDB must hand these to every image
+ * exactly as the molecule path does.
+ */
+function copyCrystalAtomMeta(src,dst){
+    if(src.atomName!==undefined)dst.atomName=src.atomName;
+    if(src.resName!==undefined)dst.resName=src.resName;
+    if(src.resSeq!==undefined)dst.resSeq=src.resSeq;
+    if(src.chain!==undefined)dst.chain=src.chain;
+    if(src.segName!==undefined)dst.segName=src.segName;
+    if(src.beta!==undefined)dst.beta=src.beta;
+    return dst;
+}
 function rebuildCrystal(){
     if(!CRY)return;
     // The base cell, its disorder filter or the cell parameters may be about
@@ -2188,7 +2203,7 @@ function rebuildCrystal(){
                     var oy=ax*lv[0][1]+ay*lv[1][1]+az*lv[2][1];
                     var oz=ax*lv[0][2]+ay*lv[1][2]+az*lv[2][2];
                     var color=ba.color||((MD.atomColors&&MD.atomColors[ba.element])||'#FF1493');
-                    atoms.push({
+                    atoms.push(copyCrystalAtomMeta(ba,{
                         element:ba.element,
                         x:ox,y:oy,z:oz,
                         index:idx,
@@ -2198,7 +2213,7 @@ function rebuildCrystal(){
                         cellI:ci,cellJ:cj,cellK:ck,
                         imgShift:[ci-floorX,cj-floorY,ck-floorZ],
                         uAniso:ba.uAniso
-                    });
+                    }));
                     cellMap[bi+'_'+ci+'_'+cj+'_'+ck]=idx;
                     rememberCell(bi,ci,cj,ck);
                     idx++;
@@ -2261,7 +2276,7 @@ function rebuildCrystal(){
                         var o3=g.offset[bi3];
                         var ci3=o3[0]-tx+ci,cj3=o3[1]-ty+cj,ck3=o3[2]-tz+ck;
                         var color=ba3.color||((MD.atomColors&&MD.atomColors[ba3.element])||'#FF1493');
-                        atoms.push({
+                        atoms.push(copyCrystalAtomMeta(ba3,{
                             element:ba3.element,
                             x:ox,y:oy,z:oz,
                             index:idx,
@@ -2274,7 +2289,7 @@ function rebuildCrystal(){
                             // image offset (see commitCrystalCoords()).
                             imgShift:[ci3,cj3,ck3],
                             uAniso:ba3.uAniso
-                        });
+                        }));
                         cellMap[bi3+'_'+ci3+'_'+cj3+'_'+ck3]=idx;
                         rememberCell(bi3,ci3,cj3,ck3);
                         idx++;
@@ -5221,6 +5236,15 @@ function rebuildScene(keepCenter){
     // reading of that structure, so it is retired with it. View-only updates
     // that do not rebuild the scene (a checkbox toggle) keep the cache.
     intStructRev++;
+    // A surface request describes the atoms that were on screen when it was
+    // posted, and this rebuild may be replacing them: a frame or molecule
+    // switch, an edit and an undo all arrive here, while a colour toggle
+    // rebuilds the same atoms. A run still computing for the geometry being
+    // replaced is retired now — its answer must not land on the new structure,
+    // and the progress row must stop reporting a task whose picture has no
+    // home. Screens already drawn for the old structure fall to moGroupRestore
+    // at the foot of this function, which compares the same fingerprint.
+    if(surfaceJob&&surfaceJob.geomSig!=null&&surfaceJob.geomSig!==moGeometrySignature())cancelSurfaceForGeometry();
     // The surface group rides inside the molecule group (so that it keeps
     // following the view transform); lift it out before the clear, drop its
     // meshes here, and put it back — refreshVmdSurfaces rebuilds them below.
@@ -7143,14 +7167,53 @@ function mmAppendPoints(pts){
         mmRun.history=thinned;
     }
 }
+// The host names the atom of every coordinate it streams (the optimiser builds
+// `indices` and `coords` in lockstep in finish()), and that list — not this
+// panel's click-time selection — says where each coordinate goes. The two can
+// differ: the host drops atoms whose coordinates it cannot use and, for a
+// selection that reads as empty, replaces it with the whole structure. Pairing
+// a chunk positionally with the page's list would then shift every later
+// coordinate onto the wrong atom. The first chunk that names a different set
+// also becomes the run's own list, so the panel names the atoms the host is
+// really moving. Returns null for a list that is not a set of in-range atom
+// indices: no atom is written from such a message, and the next chunk carries
+// the pair again.
+function mmAdoptRunAtoms(indices){
+    if(!mmRun)return null;
+    var list=[],seen={},i,k;
+    for(k=0;k<indices.length;k++){
+        i=indices[k];
+        if(typeof i!=='number'||!isFinite(i))return null;
+        i=Math.trunc(i);
+        if(i<0||i>=MD.atoms.length||seen[i])return null;
+        seen[i]=true;list.push(i);
+    }
+    if(list.length===0)return null;
+    var same=list.length===mmRun.indices.length;
+    if(same){
+        for(k=0;k<list.length;k++)if(list[k]!==mmRun.indices[k]){same=false;break}
+    }
+    if(!same)mmRun.indices=list;
+    return list;
+}
 // Write one chunk's coordinates into the structure. The first write takes the
 // undo snapshot, so a single Undo returns the structure to before the run; per
 // chunk only the moved atoms' spheres and the bond meshes that touch them are
 // rebuilt (the Move Atoms drag path), and the full release pass runs once, when
 // the run stops.
-function mmApplyLiveCoords(coords){
+function mmApplyLiveCoords(coords,indices){
     if(!mmRun||!Array.isArray(coords))return false;
-    var idx=mmRun.indices;
+    var idx;
+    if(Array.isArray(indices)){
+        // The host's list must describe exactly the coordinates that travel
+        // with it; anything else is a malformed message.
+        if(indices.length!==coords.length)return false;
+        idx=mmAdoptRunAtoms(indices);
+        if(!idx)return false;
+    }else{
+        // No list at all: the run's own atoms are the pairing.
+        idx=mmRun.indices;
+    }
     var n=Math.min(idx.length,coords.length);
     // Which of this chunk's coordinates are actually new, decided *before* any
     // of them is written — so the undo snapshot below is taken once, in front of
@@ -7611,7 +7674,7 @@ function mmHandleProgress(msg){
         rmsGrad:typeof msg.rmsGrad==='number'?msg.rmsGrad:0
     };
     if(!held){
-        mmApplyLiveCoords(msg.coords);
+        mmApplyLiveCoords(msg.coords,msg.indices);
         modeInfoEl.textContent='Molecular Mechanics: optimizing '+mmRun.indices.length+
             ' atom(s) - step '+mmRun.last.step+' (E '+mmRun.last.energy.toFixed(2)+' kcal/mol)';
     }
@@ -7626,7 +7689,7 @@ function mmHandlePaused(msg){
     if(mmRun.state!=='running'&&mmRun.state!=='paused')return;
     mmAppendPoints(msg.points);
     if(typeof msg.energyBefore==='number')mmRun.energyBefore=msg.energyBefore;
-    mmApplyLiveCoords(msg.coords);
+    mmApplyLiveCoords(msg.coords,msg.indices);
     mmRun.state='paused';
     mmRun.last={
         step:typeof msg.step==='number'?msg.step:0,
@@ -7698,7 +7761,7 @@ function applyMmResult(msg){
     mmAppendPoints(msg.points);
     // The final coordinates are authoritative (the live stream has already
     // written them, and this re-writes the same values — the cheap path).
-    mmApplyLiveCoords(msg.coords);
+    mmApplyLiveCoords(msg.coords,msg.indices);
     mmRun.state='done';
     mmEndLiveRefresh();
     if(mmRun.movedCount>0)provMark('mmOpt',1);
@@ -9845,7 +9908,7 @@ function commandScalarColorOf(a){
         stopMoveSession();
         mmCancelRun();
         vdEnd();
-        if(vmdFramesOf(current))keepTrajectoryFrame(currentFrame);
+        if(current)keepMoleculeEdits(current);
         invalidateAddHRequests();
         // The history belongs to the molecule it was made on and is parked under
         // that molecule's key, which carries the molecule's *position*. A delete
@@ -13408,6 +13471,34 @@ function keepTrajectoryFrame(idx){
     TRAJ_FRAMES[idx].atoms=MD.atoms;
     TRAJ_FRAMES[idx].bonds=MD.bonds;
 }
+/**
+ * Store the live structure on the molecule before another one replaces it.
+ *
+ * Everything edited on screen — Add H, Delete, Paste/Import, an MM result —
+ * lives in MD.atoms/MD.bonds, while coming back to a molecule re-reads its
+ * payload records. An ordinary molecule used to come back exactly as its file
+ * was read: the edits vanished on the way out, and the parked undo history
+ * (which describes the edited structure) was then adopted again on the way in
+ * — so an undo could write back geometry the screen had never shown. Keeping
+ * the records on the molecule itself, together with the state the edits
+ * changed (charge, multiplicity, the explicit-bond flag), makes a switch away
+ * and back lossless.
+ *
+ * A molecule with its own trajectory keeps its edits per frame (see
+ * keepTrajectoryFrame); its `atoms` template is the pristine structure every
+ * unedited frame is still drawn from, so it is not overwritten here.
+ */
+function keepMoleculeEdits(m){
+    if(!m)return;
+    if(vmdFramesOf(m))keepTrajectoryFrame(currentFrame);
+    else{
+        m.atoms=vmdCopyRecords(MD.atoms);
+        m.bonds=vmdCopyRecords(MD.bonds);
+    }
+    if(typeof MD.charge==='number')m.charge=MD.charge;else delete m.charge;
+    if(typeof MD.multiplicity==='number')m.multiplicity=MD.multiplicity;else delete m.multiplicity;
+    m.hasExplicitBonds=!!MD.hasExplicitBonds;
+}
 function switchFrame(idx){
     if(idx<0||idx>=totalFrames)return;
     // The history on screen belongs to the frame on screen, and it is taken up
@@ -13441,9 +13532,25 @@ function switchFrame(idx){
     // about to be replaced wholesale, so the centre that was on screen is put
     // back and the new frame is built against it.
     if(keepTrajCenter){CX=keepX;CY=keepY;CZ=keepZ}
-    // An edited trajectory frame keeps its geometry across a switch, exactly as
-    // a log frame's edits do (see keepTrajectoryFrame).
-    if(TRAJ_FRAMES)keepTrajectoryFrame(currentFrame);
+    // An edited frame is the frame's own structure from then on. A trajectory
+    // frame keeps its records through keepTrajectoryFrame; a document frame's
+    // atoms were already shared object by object (a moved atom kept its
+    // coordinates), but the array on screen was a copy — so an added or deleted
+    // atom and an edited bond table were dropped here, and a changed charge or
+    // multiplicity was overwritten from the frame again on the way back in.
+    // Returning to the frame then showed the file's pristine structure while
+    // the frame's own undo history described the edited one, so an undo could
+    // write back geometry the screen had never shown. The records on screen
+    // become the frame's records before the next frame replaces them.
+    if(TRAJ_FRAMES){
+        keepTrajectoryFrame(currentFrame);
+    }else if(MD.frames&&MD.frames[currentFrame]){
+        var leavingFrame=MD.frames[currentFrame];
+        leavingFrame.atoms=MD.atoms;
+        leavingFrame.bonds=MD.bonds;
+        if(typeof MD.charge==='number')leavingFrame.charge=MD.charge;else delete leavingFrame.charge;
+        if(typeof MD.multiplicity==='number')leavingFrame.multiplicity=MD.multiplicity;else delete leavingFrame.multiplicity;
+    }
     currentFrame=idx;
     var f=MD.frames[idx];
     if(TRAJ_FRAMES){
@@ -13749,10 +13856,12 @@ function switchMolecule(idx){
     stopMoveSession();
     mmCancelRun();
     vdEnd();
-    // An edited trajectory frame is the molecule's own geometry from then on;
-    // it is stored with the frames of the molecule being left, so coming back
-    // to it does not show the pristine frame.
-    if(VMD&&vmdFramesOf(VMD.molecules[vmdMolIdx]))keepTrajectoryFrame(currentFrame);
+    // Everything edited on the molecule being left is stored on it before the
+    // new one replaces it — an edited trajectory frame with that molecule's
+    // frames, an ordinary molecule's records on the molecule itself — so a
+    // switch back shows the structure that was on screen, and the parked undo
+    // history it comes back with describes exactly that structure.
+    if(VMD)keepMoleculeEdits(VMD.molecules[vmdMolIdx]);
     // An Add H answer in flight names atoms of the molecule being left; the
     // request is voided before the new molecule's atoms are put on screen.
     invalidateAddHRequests();
@@ -16192,8 +16301,9 @@ var orbitalShift=0;             // how far the listed window moved from HOMO
 var orbitalJumpTarget=-1;       // the row a typed orbital number moved the list to
 var orbitalIso=0.02;            // the contour value, in atomic units
 var orbitalQuality='normal';
-var surfaceJob=null;            // {reqId, fraction, phase, label} while drawing
+var surfaceJob=null;            // {reqId, geomSig, fraction, phase, label} while drawing
 var surfaceReq=0;               // the id this page stamps on its requests
+var surfaceReqSig=null;         // the geometry the newest request was posted for
 var surfaceError='';
 var moSurfaces=[];              // [{key,label,hue,lobes:[{mesh}]}]
 var moGroup=null;               // the group they live in, inside moleculeGroup
@@ -16378,6 +16488,11 @@ function bindPropsCavity(){
         clearSurfaceMeshes();
         needsRender=true;
         var reqId=++surfaceReq;
+        // A surface belongs to the atoms it was cut from. The fingerprint of
+        // those atoms travels with the request: an answer that arrives after
+        // the structure moved is for a geometry that is gone, and is dropped
+        // rather than attached to whatever is on screen by then.
+        surfaceReqSig=moGeometrySignature();
         vscodeApi.postMessage({command:'surfaceDraw',reqId:reqId,kind:'cavity',quality:orbitalQuality});
         setSurfaceProgress({reqId:reqId,fraction:0,phase:'Starting',label:'Solvent cavity'});
     });
@@ -16753,6 +16868,12 @@ function requestOrbitalSurfaces(){
     clearSurfaceMeshes();
     needsRender=true;
     var reqId=++surfaceReq;
+    // The geometry this request describes, stamped now: requestOrbitalSurfaces
+    // only runs on the structure the file states, but the user can navigate or
+    // edit while the grid is being cut, and the answer must be judged against
+    // the atoms it was computed for — not against the ones on screen when it
+    // arrives.
+    surfaceReqSig=moGeometrySignature();
     vscodeApi.postMessage({command:'surfaceDraw',reqId:reqId,kind:'mo',orbitals:picked,iso:orbitalIso,quality:orbitalQuality});
     setSurfaceProgress({reqId:reqId,fraction:0,phase:'Starting',label:picked[0].label});
 }
@@ -16784,12 +16905,30 @@ function clearSurfaces(render){
     // stale answer then arrives as an older id and is dropped instead of
     // re-drawing what was cleared. The host is told to stop working on it.
     surfaceReq++;
+    surfaceReqSig=null;
     surfaceJob=null;
     surfaceError='';
     clearSurfaceMeshes();
     try{vscodeApi.postMessage({command:'surfaceCancel'})}catch(e){}
     syncSurfaceStatus();
     if(render!==false)needsRender=true;
+}
+/**
+ * Retire a surface run whose geometry has been replaced.
+ *
+ * A frame or molecule switch, an edit or an undo rebuilds the structure the
+ * run was posted for. The request id moves on (so a late answer is dropped),
+ * the host is told to stop, the meshes drawn for the old structure are
+ * cleared, and the note says why — instead of the progress row reporting a
+ * task whose picture has no home, and instead of a mesh stamped with the new
+ * geometry it never described (which kept moGroupRestore from ever clearing
+ * it). Called from rebuildScene before the new structure is built, and from
+ * the result path for a change noticed only when the answer arrives.
+ */
+function cancelSurfaceForGeometry(){
+    clearSurfaces(true);
+    surfaceError='The structure changed while the surface was being computed, so the run was discarded; draw it again at this geometry.';
+    syncSurfaceStatus();
 }
 /** Remove the meshes without touching the request or the host's run. */
 function clearSurfaceMeshes(){
@@ -16820,6 +16959,16 @@ function applySurfaceResult(msg){
     // superseded or cleared may still be in the queue, and its meshes must not
     // land on the picture the user is looking at now.
     if(msg.reqId!==surfaceReq)return;
+    // A molecular orbital or a cavity is a property of ONE geometry, and the
+    // request stamped the one it described. If the structure moved while the
+    // grid was being cut, the answer names atoms that are no longer where it
+    // drew them: the run is retired rather than stamped with the current
+    // geometry, which is what used to make moGroupRestore accept the mesh on
+    // a frame it was never computed for.
+    if(surfaceReqSig!==null&&surfaceReqSig!==moGeometrySignature()){
+        cancelSurfaceForGeometry();
+        return;
+    }
     if(!msg.ok){
         surfaceJob=null;
         surfaceError=msg.message||'The surface could not be drawn.';
@@ -16865,13 +17014,21 @@ function applySurfaceResult(msg){
     if(group.parent!==moleculeGroup)moleculeGroup.add(group);
     group.position.set(-CX,-CY,-CZ);
     group.visible=!diffMode;
-    moSignature=moGeometrySignature();
+    // The signature is the request's, not the current geometry's: the meshes
+    // describe the atoms the request described, and stamping them with
+    // whatever is on screen now is exactly the mismatch moGroupRestore has to
+    // see (it otherwise keeps them across a frame switch they never fit).
+    moSignature=surfaceReqSig!==null?surfaceReqSig:moGeometrySignature();
     needsRender=true;
     syncSurfaceStatus();
 }
 /** The run answered its last orbital: retire the progress line. */
 function applySurfaceDone(msg){
     if(msg.reqId!==surfaceReq)return;
+    if(surfaceReqSig!==null&&surfaceReqSig!==moGeometrySignature()){
+        cancelSurfaceForGeometry();
+        return;
+    }
     surfaceJob=null;
     var meshes=0;
     for(var i=0;i<moSurfaces.length;i++)meshes+=moSurfaces[i].lobes.length;
@@ -16891,7 +17048,7 @@ function applySurfaceProgress(msg){
     syncSurfaceStatus();
 }
 function setSurfaceProgress(p){
-    surfaceJob={reqId:p.reqId,fraction:p.fraction||0,phase:p.phase||'',label:p.label||'',job:p.job||0,jobs:p.jobs||1};
+    surfaceJob={reqId:p.reqId,geomSig:surfaceReqSig,fraction:p.fraction||0,phase:p.phase||'',label:p.label||'',job:p.job||0,jobs:p.jobs||1};
     syncSurfaceStatus();
 }
 function syncSurfaceStatus(){
@@ -16951,15 +17108,27 @@ function syncSurfaceStatus(){
  * geometry is fingerprinted when the meshes arrive and compared on every
  * rebuild. The charge map refuses to paint across a mismatch for the same
  * reason; this is that rule for a picture the viewer cannot recolour.
+ *
+ * The fingerprint is order-sensitive and covers the element with the
+ * coordinates: a plain sum of the coordinates was blind to a frame that swaps
+ * or permutes atoms, and a swapped frame would then keep the previous frame's
+ * mesh. A rolling hash also keeps two different structures at one atom count
+ * from colliding the way a sum of a few large numbers can.
  */
 var moSignature=null;
 function moGeometrySignature(){
-    var n=MD.atoms.length,s=0,i;
+    var n=MD.atoms.length,h=2166136261,i,k;
     for(i=0;i<n;i++){
         var a=MD.atoms[i];
-        s+=a.x+a.y*2+a.z*3;
+        var el=String(a.element==null?'':a.element);
+        for(k=0;k<el.length;k++)h=Math.imul(h^el.charCodeAt(k),16777619);
+        // 0.0001 A: far below any move worth redrawing a surface for, far
+        // above the noise of re-reading the same coordinates.
+        h=Math.imul(h^Math.round(a.x*10000),16777619);
+        h=Math.imul(h^Math.round(a.y*10000),16777619);
+        h=Math.imul(h^Math.round(a.z*10000),16777619);
     }
-    return n+':'+s.toFixed(4);
+    return n+':'+(h>>>0).toString(16);
 }
 // The group is lifted out before rebuildScene clears the molecule group and put
 // back afterwards: its geometries were paid for by the host, so a colour toggle
@@ -23202,6 +23371,11 @@ function batchDeleteSelected(){
     // the old mode's displacement onto whichever atoms now hold those indices.
     // The playback ends before any index moves.
     if(vibActive||vibPaused)stopVibration();
+    // A molecular-mechanics run writes the same way — the host streams
+    // coordinates for atom indices — so it ends before the renumbering too;
+    // the geometry it reached so far stays, exactly as a cancel from the panel
+    // leaves it. This is the shared body of Delete-with-selection and Ctrl+X.
+    if(mmRunActive())mmCancelRun();
     // Atom indices become invalid after deletion — close any active rotate
     // group session or move session so stale state can't be reused.
     stopMoveSession();
@@ -24212,6 +24386,20 @@ function doSave(hostRequest){
     // about what a format holds.
     function contentFor(fmt){
         var content,ext;
+        // A periodic format writes a unit cell, and a document with no crystal
+        // structure has none. The page's own dialog only offers these for a
+        // crystal, but the editor's Save As can name any extension: asking for
+        // one here used to send an empty CIF/POSCAR/VESTA — a 0-byte file the
+        // host wrote and reported as Saved — or throw inside the STRU/ABINIT/
+        // QE/LAMMPS/cube builders, which read the cell directly. One refusal is
+        // said before anything is generated or written.
+        var needsCell={cif:1,vasp:1,vesta:1,stru:1,abi:1,qe:1,lmp:1,cube:1,'xyz-cluster':1,'gjf-cluster':1};
+        if(!CRY&&needsCell[fmt]){
+            alert('The "'+fmt+'" format writes a periodic unit cell, and this document has no crystal '+
+                'structure: open a CIF/POSCAR/VASP or crystal file to export it. XYZ, Gaussian input, '+
+                'CP2K, GROMACS, Turbomole, MOL2, MOL, PDB and MOPAC write the structure on screen.');
+            return null;
+        }
         // The suggestion keeps the source file's identity: a water.xyz file
         // saved as a Gaussian input is offered as water.gjf, not as a fixed
         // molecule_modified name that loses which structure this is. It follows
@@ -24254,7 +24442,12 @@ function doSave(hostRequest){
             }
             case 'vesta':content=vestaContent;ext='.vesta';break;
             case 'coord':content=coord;ext='.coord';break;
-            case 'inp':content=orcaInp;ext='.inp';break;
+            // 'inp' is the dialog's value; 'orca' is kept as the same builder's
+            // other name (the extension's Save As used to send it, and a page
+            // whose save identity holds it must re-write an ORCA input, not
+            // fall through to the XYZ default).
+            case 'inp':
+            case 'orca':content=orcaInp;ext='.inp';break;
             case 'mol2':content=mol2;ext='.mol2';break;
             case 'mol':content=mol;ext='.mol';break;
             case 'pdb':content=pdb;ext='.pdb';break;
@@ -24265,6 +24458,12 @@ function doSave(hostRequest){
         }
         }catch(err){
             alert('Failed to generate save content: '+(err&&err.message?err.message:String(err)));
+            return null;
+        }
+        // Every builder above writes at least a title line, so a blank answer is
+        // a bug — refuse it here rather than let the host write a 0-byte file.
+        if(typeof content!=='string'||!/\S/.test(content)){
+            alert('No content was produced for the "'+fmt+'" format: nothing was written.');
             return null;
         }
         // The extension is the content's own format, not the filter the save
@@ -26425,6 +26624,12 @@ canvas.addEventListener('mouseup',function(e){
             });
             diffActiveSide='left';
         }else if(diffMode){
+            // Side-by-side: each half is its own viewport, so the box test needs
+            // the same split the render pass draws with (floor(w/2)). These
+            // widths used to be read from a mouse-handler scope that is not
+            // visible here, which threw a ReferenceError and left the box up.
+            var dw=rect.width,dh=rect.height;
+            var dhalfW=Math.floor(dw/2);
             setViewAspect(dhalfW/dh);
             camera.position.set(0,0,camDist);camera.updateMatrixWorld(true);
             moleculeGroup.updateWorldMatrix(true,false);
