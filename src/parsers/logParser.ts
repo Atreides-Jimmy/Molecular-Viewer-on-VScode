@@ -172,6 +172,73 @@ export interface LogSummary {
  */
 const MAX_DASHED_HEADER_LINES = 24;
 
+/**
+ * How many identical consecutive lines a log may state before the rest of that
+ * run is treated as an external program's flood and jumped over.
+ *
+ * Gaussian's own output never repeats one line anywhere near this often: the
+ * longest runs a real log prints are the hundred-odd progress lines an
+ * external optimiser echoes (`- 317 / 317 files to be finished.`) and the tens
+ * of identical eigenvalue rows a symmetric SCF prints. An `external=` job
+ * hands the calculation to another program and copies its stdout into the log,
+ * and a writer stuck on one step then prints the same line thousands of times
+ * — one real XO log ends in 2 225 copies of a single progress line. Every
+ * reader here keys on a line's TEXT, so the copies after the first say nothing
+ * new while each one costs an array slot and a pass iteration.
+ */
+export const MAX_IDENTICAL_LINE_RUN = 1000;
+
+/** How much of a log parse's progress the line scan covers (the single pass
+ *  below covers the rest), so a flood-heavy file does not sit at 0 %. */
+const SPLIT_PROGRESS_SHARE = 0.5;
+
+/**
+ * Split a log into lines exactly as `content.split(/\r?\n/)` does, but jump
+ * over a run of identical consecutive lines once it passes
+ * MAX_IDENTICAL_LINE_RUN.
+ *
+ * The scan is one pass over the content. A line equal to the previous one is
+ * recognized without being materialized (same length plus `startsWith`), and
+ * once the run passes the threshold the rest of it is not added to the array
+ * at all; the first line that differs — the end of the flood — resumes normal
+ * reading, so whatever follows it (an `SCF Done`, the next orientation, the
+ * job's summary) is still read. A normal log keeps every line: the split
+ * contract is unchanged (a CRLF loses its CR, a lone CR stays inside the line,
+ * a trailing newline yields the final empty line). Lines inside a run share
+ * one string object; the readers never mutate a line, so the sharing is safe.
+ */
+export function splitLogLines(content: string, onProgress?: (fraction: number) => void): string[] {
+    const lines: string[] = [];
+    const total = content.length || 1;
+    let pos = 0;
+    let prevLine = '';
+    let runLength = 0;
+    let sinceReport = 0;
+    for (;;) {
+        if (onProgress && ++sinceReport >= 2048) {
+            sinceReport = 0;
+            onProgress(Math.min(1, pos / total));
+        }
+        const nl = content.indexOf('\n', pos);
+        const end = nl < 0 ? content.length : nl;
+        // `split(/\r?\n/)` strips the CR of a CRLF pair but keeps a lone CR
+        // inside the line (and a CR at EOF), so the strip needs a newline.
+        const textEnd = nl >= 0 && end > pos && content.charCodeAt(end - 1) === 13 ? end - 1 : end;
+        if (runLength > 0 && textEnd - pos === prevLine.length && content.startsWith(prevLine, pos)) {
+            runLength++;
+            if (runLength <= MAX_IDENTICAL_LINE_RUN) lines.push(prevLine);
+        } else {
+            const text = content.slice(pos, textEnd);
+            runLength = 1;
+            prevLine = text;
+            lines.push(text);
+        }
+        if (nl < 0) break;
+        pos = nl + 1;
+    }
+    return lines;
+}
+
 function skipDashedLines(lines: string[], startIdx: number, count: number): number {
     let i = startIdx;
     let skipped = 0;
@@ -537,8 +604,11 @@ export function scratchBaseName(value: string): string {
  * `%chk`/`%oldchk` belongs to a structure the page is not showing and is not
  * taken — the first job is the one drawn, so it is the one a save continues.
  */
-export function gaussianLogHeaderOf(content: string): GjfMeta | undefined {
-    const lines = content.split(/\r?\n/);
+export function gaussianLogHeaderOf(content: string, preSplitLines?: string[]): GjfMeta | undefined {
+    // A reader that already split the file (parseGaussianLog) hands its lines
+    // in, so a flood-heavy log is not scanned and split a second time for a
+    // header that sits in the first 400 lines.
+    const lines = preSplitLines || splitLogLines(content);
     // The echo sits inside the first few hundred lines: Gaussian's banner, the
     // copyright block, then the header. The window stops a 300 MB log from
     // being walked again for a handful of lines.
@@ -1791,7 +1861,12 @@ function orderIrcFrames(
 }
 
 export function parseGaussianLog(content: string, onProgress?: (fraction: number) => void): GaussianLogResult {
-    const lines = content.split(/\r?\n/);
+    // The line scan is where an `external=` flood is jumped (see
+    // `splitLogLines`), so it is the first half of the reported progress; the
+    // single pass below starts from what the scan kept.
+    const lines = onProgress
+        ? splitLogLines(content, fraction => onProgress(fraction * SPLIT_PROGRESS_SHARE))
+        : splitLogLines(content);
     const lineTotal = lines.length || 1;
     let lastProgress = 0;
     const frames: LogFrame[] = [];
@@ -1887,7 +1962,7 @@ export function parseGaussianLog(content: string, onProgress?: (fraction: number
         // how far into its lines the scan is. Reporting every 2048 lines keeps
         // the callback (and its IPC) off the per-line path.
         if (onProgress && i - lastProgress >= 2048) {
-            onProgress(i / lineTotal);
+            onProgress(SPLIT_PROGRESS_SHARE + (1 - SPLIT_PROGRESS_SHARE) * (i / lineTotal));
             lastProgress = i;
         }
         const line = lines[i];
@@ -2760,7 +2835,7 @@ export function parseGaussianLog(content: string, onProgress?: (fraction: number
         // same system: `%mem`/`%nproc`, the checkpoint's base name and the
         // route card the job actually used. Read once, from the same text, so a
         // log's header never has to be parsed a second time by a save.
-        gjfMeta: gaussianLogHeaderOf(content),
+        gjfMeta: gaussianLogHeaderOf(content, lines),
         // A table is only taken from a job that asked to optimize (or from a
         // file that states no route at all), so a non-empty list is already the
         // answer — there is no file-level opt flag left to consult.
