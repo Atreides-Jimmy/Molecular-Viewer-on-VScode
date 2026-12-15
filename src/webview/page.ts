@@ -351,6 +351,11 @@ export async function renderViewerPage(extensionUri: vscode.Uri, options: Viewer
 
     const routesData = routes ? routes.map(r => ({
         raw: r.raw, hasOpt: r.hasOpt,
+        // A card the file printed more of than the reader keeps (a wrapper's
+        // own comment after the keywords, or a missing closing rule running
+        // into the job's archive dump). The keywords are complete; the text is
+        // not, and the panel says so. [2026-12-15 | Atreides-Jimmy]
+        truncated: !!r.truncated,
         keywords: r.keywords.map(k => ({ name: k.name, options: k.options }))
     })) : null;
 

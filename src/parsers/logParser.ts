@@ -284,6 +284,20 @@ export interface RouteSection {
     raw: string;             // route text joined into one line
     keywords: RouteKeyword[];
     hasOpt: boolean;         // the section requests an optimization
+    /**
+     * True when `raw` is only the beginning of the section the file prints.
+     *
+     * A route card is a handful of wrapped lines, but a wrapper that appends
+     * its own comment to the card can put a whole molecule specification
+     * inside it (XO writes `\\MV: from …\\0,1\O,x,y,z\…` after the route
+     * keywords, one fragment per atom), and a card whose closing rule is
+     * missing runs into the job's archive dump instead. Both are bounded by
+     * `MAX_ROUTE_TEXT` / `MAX_ROUTE_LINES`; the keywords are always read from
+     * the head of the card, so a clipped card still names the job's method,
+     * basis and keywords. A page can say the text continues in the file.
+     * [2026-12-15 | Atreides-Jimmy]
+     */
+    truncated?: boolean;
 }
 
 
@@ -292,21 +306,108 @@ export interface RouteSection {
  * Join route lines into a single string.  Handles Gaussian column-80 word
  * wrapping: if the previous line ends with an alphanumeric character and the
  * next line starts with one, they are joined without a space (mid-word wrap).
+ *
+ * The wrap test reads the character the previous line ENDS on and the one the
+ * next line STARTS with, so it never touches the accumulated text. It used to
+ * test `/\w$/.test(result)` — a regular expression anchored at the end of a
+ * string that grows once per line, which makes V8 flatten (and copy) the whole
+ * string on every iteration. A route card that ran past the end of a job's
+ * header therefore cost time quadratic in its length: the 110 000-line block
+ * one test log echoes after its last job took 155 s of a 205 s open, plus 48 s
+ * of garbage collection for the copies. Reading the two characters is O(1)
+ * per line and produces the identical string. [2026-12-15 | Atreides-Jimmy]
  */
-function joinRouteLines(lines: string[]): string {
+function joinRouteLines(lines: string[], maxChars?: number, maxLines?: number, from?: number): string {
     if (lines.length === 0) return '';
-    const trimmed = lines.map(l => l.trimStart());
-    let result = trimmed[0];
-    for (let i = 1; i < trimmed.length; i++) {
-        const cur = trimmed[i];
-        if (/\w$/.test(result) && /^\w/.test(cur)) {
-            result += cur;
-        } else {
-            result += ' ' + cur;
+    const first = from && from > 0 ? Math.min(from, lines.length) : 0;
+    const lineLimit = maxLines && maxLines > 0
+        ? Math.min(lines.length, first + maxLines)
+        : lines.length;
+    const charLimit = maxChars && maxChars > 0 ? maxChars : Infinity;
+    // A block long enough to be a wrapper's comment or an archive dump is cut
+    // at the separator those begin with (see MAX_PLAIN_CARD_LINES).
+    const longBlock = lineLimit - first > MAX_PLAIN_CARD_LINES;
+    const parts: string[] = [];
+    let length = 0;
+    let lastChar = '';
+    for (let i = first; i < lineLimit; i++) {
+        const raw = lines[i];
+        // `trimStart` without materializing a second copy of an all-blank line.
+        let start = 0;
+        while (start < raw.length && (raw.charCodeAt(start) === 32 || raw.charCodeAt(start) === 9)) start++;
+        const cur = start === 0 ? raw : raw.slice(start);
+        if (longBlock) {
+            const stop = cur.indexOf(ROUTE_TEXT_STOP);
+            if (stop >= 0) {
+                const head = cur.slice(0, stop);
+                if (head !== '') {
+                    const sep = lastChar !== '' && isWordChar(lastChar) && isWordChar(head.charAt(0)) ? '' : ' ';
+                    parts.push(sep + head);
+                }
+                break;
+            }
         }
+        const sep = lastChar !== '' && isWordChar(lastChar) && cur !== '' && isWordChar(cur.charAt(0)) ? '' : ' ';
+        const piece = sep + cur;
+        if (length + piece.length > charLimit) {
+            // The limit is a guard against a runaway card, not a wrap: whatever
+            // fits is kept and the caller marks the section truncated.
+            const room = charLimit - length;
+            if (room > 0) parts.push(piece.slice(0, room));
+            break;
+        }
+        parts.push(piece);
+        length += piece.length;
+        lastChar = cur !== '' ? cur.charAt(cur.length - 1) : ' ';
     }
-    return result.trim();
+    // The separator is prepended to each piece, so the join is a plain
+    // concatenation and the trailing `trim()` of the old form is not needed.
+    return parts.join('').trim();
 }
+
+/** `/\w/` without a regular expression: ASCII letters, digits and '_'. */
+function isWordChar(ch: string): boolean {
+    const c = ch.charCodeAt(0);
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+/**
+ * How much of a route card is kept as text, and how many of its lines are
+ * joined at all.
+ *
+ * A real card is 2–20 wrapped lines: even a long one — `opt freq SCRF=(SMD,
+ * Solvent=Water)`, a `%chk` restart card, a `genecp` job — stays under 1 000
+ * characters. The limits exist for the two shapes that are not cards: a
+ * wrapper that appends its own comment to the card (XO writes the whole
+ * molecule after the keywords, one line per few atoms) and a card whose
+ * closing rule is missing, which used to run into the job's archive dump. The
+ * keywords are read from the head of the card, so the method, the basis and
+ * the `opt` gate are unaffected by the clip; only the display text stops, and
+ * the section says so.
+ */
+const MAX_ROUTE_TEXT = 4000;
+const MAX_ROUTE_LINES = 64;
+
+/**
+ * The longest a route card can plausibly be, in wrapped lines.
+ *
+ * A card is written in 70-character columns, so sixteen lines is well over a
+ * thousand characters of keywords — more than any real job asks for. A block
+ * longer than this is not a card at all: it is the wrapper's own comment or
+ * the job's archive dump, which the card's missing closing rule let run into
+ * the route. Both of those begin at a `\\` separator (`…external_uxo.py"\\MV:
+ * from …`, `…uxo.py'\\ZDO\\C168H204N48O30\\…`), and a route card never states
+ * one, so a block this long is cut back to the separator and the card the file
+ * really printed is what the panel shows. A short card is never cut, which
+ * keeps a Windows path (`external="C:\opt\run.py"`) that happens to hold a
+ * backslash intact.
+ */
+const MAX_PLAIN_CARD_LINES = 16;
+
+/** The separator a route card never contains but an archive line and the XO
+ *  wrapper's own comment both start with. */
+const ROUTE_TEXT_STOP = '\\\\';
+
 
 /**
  * Structured parse of one route section, used both for the optimization gate
@@ -2032,7 +2133,16 @@ export function parseGaussianLog(content: string, onProgress?: (fraction: number
                         }
                         j++;
                     }
-                    const sec = parseRouteSection(joinRouteLines(lines.slice(routeStart, j).map(l => l.trim())));
+                    // The section is bounded before it is joined: a card is a
+                    // few wrapped lines, while a card whose closing rule is
+                    // missing runs into the job's archive dump — 110 000 lines
+                    // and 7.9 MB of atom coordinates and eigenvectors in one
+                    // real log. Only the head of such a block is a route, and
+                    // the keywords (which decide `hasOpt`, the scan panel and
+                    // the IRC directions) all sit in it. [2026-12-15]
+                    const span = Math.min(j - routeStart, MAX_ROUTE_LINES);
+                    const raw = joinRouteLines(lines, MAX_ROUTE_TEXT, span, routeStart);                    const sec = parseRouteSection(raw);
+                    if (j - routeStart > span || raw.length >= MAX_ROUTE_TEXT) sec.truncated = true;
                     routes.push(sec);
                     // Which kind of job the following tables belong to.
                     jobHasOpt = sec.hasOpt;

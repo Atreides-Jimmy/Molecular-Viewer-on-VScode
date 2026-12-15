@@ -16121,6 +16121,12 @@ function buildRoutePanel(){
     ROUTES.forEach(function(sec,si){
         if(multi)html+='<div class="rt-job">Job '+(si+1)+(sec.hasOpt?'<span class="rt-badge">opt</span>':'')+'</div>';
         html+='<div class="rt-raw">'+rtEsc(sec.raw)+'</div>';
+        // A card the file printed more of than the reader keeps: the wrapper
+        // appended its own comment (the whole molecule) to the card, or the
+        // closing rule was missing and the block ran into the job's archive
+        // dump. The keywords below are complete; the text is not, and saying so
+        // is better than letting the panel look like it lost the route.
+        if(sec.truncated)html+='<div class="rt-note">The card continues in the file - only its keywords are listed below.</div>';
         html+=sec.keywords.map(function(k){
             var opts=(k.options&&k.options.length>0)?'<span class="rt-kopts">= '+rtEsc(k.options.join(', '))+'</span>':'';
             return '<div class="rt-kw"><span class="rt-kname">'+rtEsc(k.name)+'</span>'+opts+'</div>';
