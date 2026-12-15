@@ -19,12 +19,13 @@ A clean, fully featured 3D molecular viewer and editor for VS Code / Trae — en
 - **Automatic bond detection** — When a file carries no connectivity, bonds and bond orders are inferred from coordinates using element-pair bond lengths and a valence/charge check, so groups such as nitro, ammonium and carboxylate are drawn correctly and formal charges are derived. Atoms outside their usual valence are reported. Bonds stated by GJF connect sections, MOL2 files, PDB `CONECT` records and PDB `SSBOND` disulfides are preserved — a disulfide is merged over the perceived bonds rather than replacing them — and connectivity is re-derived after atoms are moved.
 - **Molecular info panel** — The top-left corner shows the Hill formula, atom count, charge, electron count and spin multiplicity; crystal files add the full unit-cell composition. If the parser had to work around something in the file, an amber line names the issue instead of hiding it.
 - **Non-covalent interactions** — The **Interactions** mode lists H-bonds (H···A < 2.5 Å, D–H···A > 120°), halogen/chalcogen/pnictogen contacts, π–π stacking (parallel, parallel-displaced or T-shaped) and CH–π contacts, nearest first. Each type has its own checkbox, count and dashed guide; click a row to select both partners. Crystal searches include periodic images. Escape or View closes the mode.
-- **Two-row toolbar** — Editing tools occupy the first row; contact tools, selection tools and view/action controls the second. Each row scrolls horizontally on its own, so every button is reachable even in a narrow panel.
-- **Collapsible cards** — Every floating card can be hidden with **×** and leaves a named chip at its screen edge; clicking the chip restores the card at the same place and size. The layout narrows and stacks cards so they never cover one another or leave the viewport.
+- **Two-row toolbar** — Editing tools occupy the first row; contact tools, selection tools and view/action controls the second. Each row scrolls horizontally on its own, so every button is reachable even in a narrow panel. The last button of the second row is **Tutorial**.
+- **Tutorial card** — **Tutorial**, at the very end of the toolbar, opens one wide dialog that lists every mouse gesture, every key and every icon on the view's right edge, plus the Alt-drag coordinate editing: what each does and when it is available. It is the one place to look something up, and `Ctrl+Alt+H` (`Cmd+Alt+H` on macOS) opens it too.
+- **Collapsible cards** — Every floating card can be hidden with **×** and leaves a named chip at its screen edge; clicking the chip restores the card at the same place and size. The layout narrows and stacks cards so they never cover one another or leave the viewport. The cards that are dialogs of the right-edge icon column — **Reps**, **Surfaces/Eggs**, **Scale**, **View** and **Supercell bounds** — start folded, so a file opens on its structure rather than under a stack of cards; their icon is the way in.
 - **Mouse and touch** — Drag to rotate, scroll to zoom, middle/right-drag to pan with the grabbed point locked under the cursor, and hover an atom for its element and coordinates. Arrow keys rotate, Delete deletes the selection (or enters Delete Atom mode), and touch supports one-finger rotation and pinch zoom. See [Controls](#controls) for the full list.
-- **Auto Rotate** — In View mode, turn on **Auto Rotate** in the bottom-right panel to throw the view. A rotating drag keeps spinning in the direction and at the speed it was released with (only the last 120 ms count), and a held arrow key accelerates the spin. The next left press stops it; a right/middle press pans without stopping. It turns the camera only, never the coordinates.
-- **Center** — In View mode, press **C** (or **Center** in the bottom-right panel) and click an atom: the view then turns about that atom instead of the structure's centre. The cursor is a crosshair while picking; a click sets the pivot and a drag still rotates, told apart at 4 px, so a click never turns the structure and a drag never moves the pivot. The picked point holds its pixel while the structure turns around it. The pivot survives zoom, pan, restyle, edits and tool switches; **Reset** returns it to the centroid, and Reset View, a new molecule, a crystal bounds change or a comparison clears it. It is view-only — no coordinate is changed.
-- **Alt-drag edits the coordinates** — In View mode, hold **Alt** while dragging: left-drag rotates the structure and right/middle-drag translates it. The atoms move rather than the camera, so **Save As** writes the orientation you dragged to. One undo step per drag, and no bonds are re-derived because a rigid transform changes no distance. In Diff mode and on crystals the drag stays view-only.
+- **Auto Rotate** — In View mode, turn on **Auto Rotate** in the View card — the eye icon on the view's right edge opens it — to throw the view. A rotating drag keeps spinning in the direction and at the speed it was released with (only the last 120 ms count), and a held arrow key accelerates the spin. The next left press stops it; a right/middle press pans without stopping. It turns the camera only, never the coordinates.
+- **Center** — In View mode, press **C** (or **Center** in the View card) and click an atom: the view then turns about that atom instead of the structure's centre. The cursor is a crosshair while picking; a click sets the pivot and a drag still rotates, told apart at 4 px, so a click never turns the structure and a drag never moves the pivot. The picked point holds its pixel while the structure turns around it. The pivot survives zoom, pan, restyle, edits and tool switches; **Reset** returns it to the centroid, and Reset View, a new molecule, a crystal bounds change or a comparison clears it. It is view-only — no coordinate is changed.
+- **Alt-drag edits the coordinates** — In View mode, hold **Alt** while dragging: left-drag rotates the structure and right/middle-drag translates it. The atoms move rather than the camera, so **Save As** writes the orientation you dragged to. One undo step per drag, and no bonds are re-derived because a rigid transform changes no distance. In Diff mode and on crystals the drag stays view-only. There is no separate Coordinates card any more: the **Tutorial** card describes the gesture, and the Alt-drag writes the new coordinates into the structure itself.
 - **Orientation axes** — A gizmo at bottom-left shows Cartesian X/Y/Z axes for molecules and lattice a/b/c axes for crystals, following every rotation. **Reset View** restores the initial orientation.
 - **Remote-SSH** — Parsing and saving run on the remote host while the 3D view runs locally, so the extension works unchanged on a remote Linux server.
 - **VMD TCL scripts** — Opening a VMD script reproduces its representations, colours, selections and surfaces, plays the trajectory its `mol addfile` commands append, lists every Surf patch with its own show/hide checkbox (named after its egg when egg metadata is present), and includes multiple molecules whose views are kept when you switch between them. A **Reps** card lists every representation with its own show/hide, hover highlight, click-select and Solo, a colour-scale legend shows the numbers behind any scalar colouring, and nothing the script states is dropped in silence. See [VMD TCL scripts](#vmd-tcl-scripts).
@@ -90,7 +91,7 @@ A clean, fully featured 3D molecular viewer and editor for VS Code / Trae — en
 #### Crystal Structures
 
 - **Unit cell** — CIF, VASP, Cube, VESTA, ABACUS STRU, ABINIT, Quantum ESPRESSO, LAMMPS, CP2K, GROMACS and Extended XYZ files open with a wireframe cell (grid lines when the view spans several cells) and a/b/c edge labels.
-- **Supercell bounds** — Six inputs define the displayed region in fractional coordinates, with 2×2×2, 3×3×3 and 4×4×4 presets plus **Reset** (0–1) and **Align Origin**. The region is a cut-out of the crystal, not a deformation; atoms outside the range are simply not shown, and finite molecules are shown whole even across a boundary. The view keeps its centre and selection when bounds change, and a change that would exceed 30,000 atoms is refused with a message.
+- **Supercell bounds** — Six inputs define the displayed region in fractional coordinates, with 2×2×2, 3×3×3 and 4×4×4 presets plus **Reset** (0–1) and **Align Origin**. The region is a cut-out of the crystal, not a deformation; atoms outside the range are simply not shown, and finite molecules are shown whole even across a boundary. The view keeps its centre and selection when bounds change, and a change that would exceed 30,000 atoms is refused with a message. The card starts folded when a crystal opens, and the cube icon in the rail opens it — a molecule has no bounds, so the icon leaves with the cell.
 - **Atom identity and cell info** — Hovering shows Cartesian and fractional coordinates, the periodic image `cell (i,j,k)`, site label and occupancy. The info panel adds cell volume, Z and density plus a collapsible asymmetric-unit table; expanded images name their site and symmetry operation.
 - **Local edits** — Bond-length, angle, dihedral and Rotate Group edits are written back into the unit cell as fractional displacements of the base site, appear in every periodic copy and survive crystal export. Each site is edited once. Bonds drawn as stubs across a cell face cannot be edited — grow the supercell instead. The Atom type of Add Atom/Group wraps new sites into the cell, and the Bond Length dialog reports the shortest periodic image.
 - **Bonds and symmetry** — Bonds use a minimum-image search (27 images normally, more for narrow or skewed cells) and the same perception module as molecules, including aromatic orders, and are drawn as split stubs at cell faces. A CIF's own `_geom_bond` table is read with its symmetry codes and stated order, and unusable rows are reported. CIFs that state only a space-group name use a built-in table of all 230 groups (530 settings), the five 2002 e-glide spellings included; a file that states both a name and its own operations has the two compared — every setting the name leaves open is tried, so an origin choice the file did not spell out is not a contradiction — and a real disagreement is reported with each expansion's atom count, the file's operations staying in force, with a one-time switch to the name's only when the name pins the setting. Unreadable operations are reported as P1.
@@ -255,6 +256,7 @@ The list mirrors the extensions the viewer registers; drop any line you do not w
 | `Ctrl+Z` / `Cmd+Z` | Undo (ignored while a dialog or text field has focus) |
 | `Ctrl+Shift+Z` / `Cmd+Shift+Z` | Redo (ignored while a dialog or text field has focus) |
 | `Ctrl+Alt+V` / `Cmd+Alt+V` | Open the VMD command box on a `.tcl` script (the terminal icon on the view's right edge does the same) |
+| `Ctrl+Alt+H` / `Cmd+Alt+H` | Open the Tutorial card (the **Tutorial** button at the end of the toolbar does the same) |
 | `Ctrl+S` / `Cmd+S` | Save — re-writes the file this session last wrote, or opens Save As until there is one; a second press saves the dialog's format |
 | `Ctrl+A` / `Cmd+A` | Select every atom (both halves in Diff) |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy, cut and paste fragments using the viewer's clipboard |
@@ -267,6 +269,7 @@ The list mirrors the extensions the viewer registers; drop any line you do not w
 | Molecule label (click) | Open the list of molecules: file name, atom count, frame count, rep count and first warning of each |
 | Color by Beta | Toggle scalar colouring for PDB scalar files |
 | Auto Rotate | Toggle flick-to-spin in View mode |
+| Tutorial (toolbar, last button) | Open the card that lists every gesture, key and rail icon, and explains Alt-drag editing |
 | Projection (Perspective/Orthographic) | How the camera projects the structure; a script's `display projection` sets the starting value |
 | Depth cue | Fade the geometry farthest from the camera toward the background, as a script's `display depthcueing` asks |
 | PNG | Export the 3D view as a PNG (size and background) |
@@ -331,12 +334,13 @@ MPL-2.0 is a file-level copyleft license: the project may be used, modified and 
 - **自动键感知** — 文件没有显式连接关系时，按键长与元素对规格推断化学键与键级，并用价态/电荷检查正确处理硝基、铵离子、羧酸根等结构，同时推导形式电荷；价态异常的原子会被报告。GJF connect 段、MOL2 与 PDB 中写明的键（`CONECT` 与 `SSBOND` 二硫键，后者并入感知结果而不是取代它）会保留；移动原子后会重新判定连接性。
 - **分子信息面板** — 左上角显示 Hill 分子式、原子数、电荷、电子数与自旋多重度；晶体文件额外显示整个晶胞的组成。解析器若不得不绕开文件中的问题，会用琥珀色行说明，而不是静默隐藏。
 - **非共价相互作用** — **Interactions** 模式由近及远列出氢键（H···A < 2.5 Å，D–H···A > 120°）、卤键/硫族键/氮族键接触、π–π 堆积（平行、平行错位或 T 型）与 CH–π 接触。每类各有复选框、计数与虚线；点击一行会选中两端原子。晶体搜索包含周期像。Escape 或 View 关闭模式。
-- **两行工具栏** — 编辑工具在第一行，接触、选择与视图/操作工具在第二行；两行各自横向滚动，窄面板中也能点到每个按钮。
-- **可折叠卡片** — 每张浮动卡片都能用 **×** 收起，并在屏幕边缘留下一个带名字的标签；点击标签即可在原位置、原尺寸恢复。布局会自动收窄与堆叠卡片，使其不会互相遮挡或跑出窗口。
+- **两行工具栏** — 编辑工具在第一行，接触、选择与视图/操作工具在第二行；两行各自横向滚动，窄面板中也能点到每个按钮。第二行最后一个按钮是 **Tutorial**。
+- **教程卡片** — 工具栏最末端的 **Tutorial** 打开一张宽对话框，把每一种鼠标手势、每一个按键、视图右缘的每一个图标以及 Alt 拖拽编辑坐标的做法都列在一处：各自做什么、什么时候可用。查东西只看这一处即可，`Ctrl+Alt+H`（macOS 为 `Cmd+Alt+H`）也能打开它。
+- **可折叠卡片** — 每张浮动卡片都能用 **×** 收起，并在屏幕边缘留下一个带名字的标签；点击标签即可在原位置、原尺寸恢复。布局会自动收窄与堆叠卡片，使其不会互相遮挡或跑出窗口。视图右缘图标列的那些卡片——**Reps**、**Surfaces/Eggs**、**Scale**、**View** 与 **Supercell bounds**——打开文件时都是收起的，所以文件打开看到的是结构本身而不是一叠卡片；要打开它们就点对应的图标。
 - **鼠标与触摸** — 拖拽旋转、滚轮缩放、中/右键平移（抓取点始终锁定在光标下），悬停原子显示元素与坐标。方向键旋转，Delete 删除选区（无选区时进入删除原子模式），触摸支持单指旋转与双指捏合缩放。完整列表见 [操作与快捷键](#操作与快捷键)。
-- **自动旋转** — 在 View 模式右下角面板中开启 **Auto Rotate**，即可把视角「甩」出去：旋转拖拽松手后，视角按松手时的方向与速度继续自转（只统计最后 120 ms），按住方向键则会加速自转。下一次左键按下停止，右键/中键平移不会打断。它只旋转相机，不改动坐标。
-- **中心（Center）** — 在 View 模式下按 **C**（或点右下角面板的 **Center**），再点击一个原子，视图就绕这个原子而不是结构中心旋转。选取时鼠标为十字；单击设定支点，拖拽仍然旋转（以 4 px 区分，单击不会转动结构，拖拽不会改变支点），旋转过程中支点始终停在同一像素。支点会跨缩放、平移、显示样式、编辑与工具切换保留；**Reset** 把它恢复为质心，Reset View、切换分子、改变晶体范围或进入对比时清除。它只影响视图，不改动任何坐标。
-- **Alt 拖拽写入坐标** — 在 View 模式下按住 **Alt** 拖拽：左键旋转结构，右键/中键平移结构。移动的是原子而不是相机，因此 **另存为** 写出的就是拖到的朝向。每次拖拽一步 Undo，且刚体变换不改变距离，所以不会重推化学键。Diff 模式与晶体结构中仍保持纯视图拖拽。
+- **自动旋转** — 在 View 模式下于 View 卡片中开启 **Auto Rotate**（视图右缘的眼睛图标打开这张卡片），即可把视角「甩」出去：旋转拖拽松手后，视角按松手时的方向与速度继续自转（只统计最后 120 ms），按住方向键则会加速自转。下一次左键按下停止，右键/中键平移不会打断。它只旋转相机，不改动坐标。
+- **中心（Center）** — 在 View 模式下按 **C**（或点 View 卡片里的 **Center**），再点击一个原子，视图就绕这个原子而不是结构中心旋转。选取时鼠标为十字；单击设定支点，拖拽仍然旋转（以 4 px 区分，单击不会转动结构，拖拽不会改变支点），旋转过程中支点始终停在同一像素。支点会跨缩放、平移、显示样式、编辑与工具切换保留；**Reset** 把它恢复为质心，Reset View、切换分子、改变晶体范围或进入对比时清除。它只影响视图，不改动任何坐标。
+- **Alt 拖拽写入坐标** — 在 View 模式下按住 **Alt** 拖拽：左键旋转结构，右键/中键平移结构。移动的是原子而不是相机，因此 **另存为** 写出的就是拖到的朝向。每次拖拽一步 Undo，且刚体变换不改变距离，所以不会重推化学键。Diff 模式与晶体结构中仍保持纯视图拖拽。现在没有单独的 Coordinates 卡片：这个手势写在 **Tutorial** 卡片里，Alt 拖拽直接把新坐标写进结构本身。
 - **方向坐标轴** — 左下角显示分子的笛卡尔 X/Y/Z 轴或晶体的晶格 a/b/c 轴，并跟随视图旋转；**Reset View** 恢复初始朝向。
 - **远程 SSH** — 解析与保存运行在远程主机，3D 视图在本地渲染，因此在远程 Linux 服务器上编辑文件也能直接使用。
 - **VMD TCL 脚本** — 打开 VMD 脚本会复现它的表示、颜色、选择与曲面，播放 `mol addfile` 追加的轨迹，列出每片 Surf 曲面并各自附带显示/隐藏勾选框（有 egg 元数据时以蛋名命名），并支持多分子——切换分子时保留视角。**Reps** 卡片逐条列出每个表示并各自附带显示/隐藏、悬停高亮、点击选中与 Solo，标量配色图例给出颜色背后的数值，脚本写下的内容不会有一处被静默丢弃。详见 [VMD TCL 脚本](#vmd-tcl-脚本)。
@@ -402,7 +406,7 @@ MPL-2.0 is a file-level copyleft license: the project may be used, modified and 
 #### 晶体结构
 
 - **晶胞显示** — 打开 CIF、VASP、Cube、VESTA、ABACUS STRU、ABINIT、Quantum ESPRESSO、LAMMPS、CP2K、GROMACS 或 Extended XYZ 文件时，晶胞以线框显示（显示多个晶胞时内部晶面线更淡），原点相交的三条棱标注 a/b/c。
-- **超胞边界** — 6 个输入框以分数坐标定义显示区域，并提供 2×2×2、3×3×3、4×4×4 预设以及 **Reset**（0–1）与 **Align Origin**。显示区域是晶体的剖切，不是晶格的形变；范围之外的原子不显示，有限分子即使跨越边界也完整显示。修改边界时视图保持中心与选择不变；若显示原子数将超过 30,000，会拒绝修改并提示。
+- **超胞边界** — 6 个输入框以分数坐标定义显示区域，并提供 2×2×2、3×3×3、4×4×4 预设以及 **Reset**（0–1）与 **Align Origin**。显示区域是晶体的剖切，不是晶格的形变；范围之外的原子不显示，有限分子即使跨越边界也完整显示。修改边界时视图保持中心与选择不变；若显示原子数将超过 30,000，会拒绝修改并提示。晶体打开时这张卡片是收起的，点图标列里的立方体图标打开它；分子没有边界，因此该图标随晶胞一起消失。
 - **原子身份与晶胞信息** — 悬停原子可看到笛卡尔坐标、分数坐标、周期像 `cell (i,j,k)`、位点标签与占据率。信息面板额外显示晶胞体积、Z 与密度，以及可折叠的不对称单元表；展开的像会注明其位点与对称操作。
 - **晶体局部修改** — 键长、键角、二面角与绕轴旋转会以基础位点的分数位移写回晶胞，出现在每个周期副本中，并在导出 CIF/VESTA 后继续存在。同一基础位点只编辑一次。被画成跨晶面短桩的键不能编辑，应扩大超胞；Add Atom/Group 的 **Atom** 类型会把新位点 wrap 回晶胞，键长对话框会报告最短周期像。
 - **成键与对称性** — 晶体键使用最小镜像搜索（普通晶胞枚举 27 个像，窄或斜的晶胞会自动扩大），并采用与分子相同的感知模块（含芳香键级），跨晶面的键绘制为延伸到视图外的短分割键。CIF 自带的 `_geom_bond` 表会连同对称码与写明的键级一起读取，无法使用的行会被报告。只写空间群名的 CIF 使用内置的 230 个空间群（530 个设置）表，含 5 个 2002 年 e-glide 新写法；同时写了群名与自带操作的文件会把两者对照——名称未指定的设置会逐一尝试，因此文件没写明原点选择不算矛盾——真正不一致时给出两种展开各自的原子数，仍以文件自带操作为准，且只有名称已指定设置时才提供一次性切换到群名设置的按钮。无法读取的对称操作会按 P1 报告。
@@ -568,6 +572,7 @@ SMILES 支持有机子集以及分支、`%nn` 环闭合、芳香性、显式键�
 | `Ctrl+Z` / `Cmd+Z` | 撤销（对话框或文本输入框获得焦点时不触发） |
 | `Ctrl+Shift+Z` / `Cmd+Shift+Z` | 重做（对话框或文本输入框获得焦点时不触发） |
 | `Ctrl+Alt+V` / `Cmd+Alt+V` | 在 `.tcl` 脚本上打开 VMD 命令输入框（视图右侧的终端图标作用相同） |
+| `Ctrl+Alt+H` / `Cmd+Alt+H` | 打开教程卡片（工具栏最末端的 **Tutorial** 按钮作用相同） |
 | `Ctrl+S` / `Cmd+S` | 保存——重写本次会话写出的文件；尚无文件时打开另存为；对话框已打开时再按一次按当前格式保存 |
 | `Ctrl+A` / `Cmd+A` | 全选原子（Diff 模式下两侧全选） |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 使用查看器剪贴板复制、剪切、粘贴片段 |
@@ -580,6 +585,7 @@ SMILES 支持有机子集以及分支、`%nn` 环闭合、芳香性、显式键�
 | 分子标签（点击） | 打开分子列表：每个分子的文件名、原子数、帧数、表示数与首条警告 |
 | Color by Beta | 切换 PDB 标量文件的逐原子着色 |
 | Auto Rotate | 在 View 模式下切换甩动自转 |
+| Tutorial（工具栏最后一个按钮） | 打开列出全部手势、按键与图标列的卡片，并说明 Alt 拖拽编辑 |
 | Projection（Perspective/Orthographic） | 相机的投影方式；脚本中的 `display projection` 决定初始值 |
 | Depth cue | 把离相机最远的几何淡入背景，对应脚本的 `display depthcueing` |
 | PNG | 把 3D 视图导出为 PNG（可选尺寸与背景） |

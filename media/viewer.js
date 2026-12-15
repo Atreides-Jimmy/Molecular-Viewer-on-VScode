@@ -6386,12 +6386,16 @@ var currentMode='view';
 // it, and syncPanelChips() is the one place that turns the flags (plus the
 // mode and the loaded data) into display, so a panel and its chip can never
 // both be visible and neither can be lost.
-// `false` means "open". The rail's three dialogs — the representation list,
-// the surface list and the sphere & surface scale card — start folded, so a
-// file opens on the structure rather than under three cards; each icon opens
-// its own card and a second click folds it away. The mode-bound cards keep
-// their own defaults.
-var panelMinState={crystal:false,egg:true,rep:true,scale:true,view:false,bake:false,select:false,neigh:false,rotate:false,xrd:false,cav:false};
+// `false` means "open". Every card a reader opens for itself starts folded, so
+// a file opens on the structure rather than under a stack of cards: the
+// rail's dialogs — the representation list, the surface list, the sphere &
+// surface scale card, the View controls and the supercell bounds — each open
+// from their own icon and fold away on a second click. A card a *mode* owns
+// (selection, neighbours, interactions, rotate group) keeps its `false`: that
+// card is the mode's own panel and the mode is entered deliberately, one press
+// of a button that says so. Entering a mode re-opens its card, so a card
+// folded away in an earlier visit never hides the mode's controls on the next.
+var panelMinState={crystal:true,egg:true,rep:true,scale:true,view:true,select:false,neigh:false,rotate:false,xrd:false,cav:false};
 var selectedAtoms=[];
 var originalCoords=null;
 // The snapshot a measurement dialog pushed when it opened. Its Cancel and its
@@ -6850,8 +6854,11 @@ container.tabIndex=0;
 container.focus();
 
 if(CRY){
-    var crystalPanel=document.getElementById('crystal-panel');
-    if(crystalPanel)crystalPanel.style.display='block';
+    // The bounds card is a dialog of the rail now, and the rail's dialogs start
+    // folded (see panelMinState): the structure opens on its own, and the
+    // crystal icon opens the bounds in one click. The layout is still taken
+    // here, because the card exists and the rest of the column is measured
+    // against it, and syncPanelChips() has already run its first pass.
     layoutPanels();
     // One door for every way the bounds change: the six inputs, the N×N×N
     // presets, Reset and Align Origin all go through applyBoundary, so the size
@@ -7980,15 +7987,18 @@ function setMode(m){
     }
     var oldMode=currentMode;
     currentMode=m;
-    // Entering a mode opens its panels again: a chip folded away in an earlier
-    // visit belongs to that visit, not to this one.
-    if(m==='view'){panelMinState.view=false;panelMinState.bake=false}
+    // Entering a mode opens the card that belongs to that mode: a chip folded
+    // away in an earlier visit belongs to that visit, not to this one. The View
+    // card is the exception, and deliberately so: it is a dialog of the rail,
+    // opened by its icon, and View is the mode the reader is in most of the
+    // time — re-opening its card on every return would put a card over the
+    // picture for a mode the reader never left. A file opens with it folded (see
+    // panelMinState), and it stays exactly as the reader left it.
     if(m==='selectAtoms')panelMinState.select=false;
     if(m==='neighbours')panelMinState.neigh=false;
     if(m==='interactions')panelMinState.int=false;
     if(m==='rotateGroup')panelMinState.rotate=false;
     bakeHintShown=false;
-    updateBakeHint();
     var preserveSel=((oldMode==='selectAtoms'||oldMode==='boxSelect'||oldMode==='replaceAtom'||oldMode==='addH'||oldMode==='rotateGroup'||oldMode==='moveAtoms'||oldMode==='mmOpt'||oldMode==='neighbours'||oldMode==='interactions')&&(m==='selectAtoms'||m==='boxSelect'||m==='replaceAtom'||m==='addH'||m==='rotateGroup'||m==='moveAtoms'||m==='mmOpt'||m==='neighbours'||m==='interactions'));
     if(oldMode==='moveAtoms'&&m!=='moveAtoms')stopMoveSession();
     if(oldMode==='mmOpt'&&m!=='mmOpt')mmCancelRun();
@@ -8023,12 +8033,10 @@ function setMode(m){
     var ip2=document.getElementById('int-panel');
     if(ip2)ip2.style.display=(m==='interactions')?'block':'none';
     if(m==='interactions'&&oldMode!=='interactions')intStartSession();
-    var vp2=document.getElementById('view-panel');
-    if(vp2)vp2.style.display=(m==='view')?'block':'none';
-    // The Edit Coordinates card is the second half of the View-mode controls and
-    // shares its visibility, but it is its own box in layoutPanels().
-    var bp2=document.getElementById('bake-panel');
-    if(bp2)bp2.style.display=(m==='view')?'block':'none';
+    // The View card follows the mode and its own folded state, which
+    // syncPanelChips() below (through layoutPanels) is the one place to decide:
+    // it is a dialog of the rail now, so entering View does not force it open
+    // while the mode-bound cards above are still switched directly.
     var mp2=mmPanelEl();
     if(mp2){
         if(m==='mmOpt'){showMmPanel()}else if(mp2.classList.contains('show')){mp2.classList.remove('show')}
@@ -12081,7 +12089,6 @@ function startCrystalDiff(msg){
     if(!CRY||!right||!rightInv){
         diffBaseIndices=false;diffLabelAtoms=null;
         showCrystalDiffStatus({status:'incompatible'});
-        updateBakeHint();
         enterDiffRender();
         vdSyncPanel();
         layoutPanels();
@@ -12113,7 +12120,6 @@ function startCrystalDiff(msg){
         return;
     }
     showCrystalDiffStatus(res);
-    updateBakeHint();
     enterDiffRender();
     vdSyncPanel();
     layoutPanels();
@@ -12214,7 +12220,6 @@ function startDiff(msg){
         diffLabelRight.textContent='Diff: '+diffData.fileName+' (skeleton differs)';
         diffLabelRight.classList.add('show');
         modeInfoEl.textContent='Diff Mode (skeletons differ)';
-        updateBakeHint();
         enterDiffRender();
         // The displacement slider acts on one structure; a comparison shows
         // two, so it is switched off (the session itself survives — the left
@@ -13120,9 +13125,6 @@ function enterDiffRender(diffs,mapping){
     // The lattice plane is one cell's reading aid and has no side in a
     // comparison, so it leaves the picture with the second structure.
     hklRefresh();
-    // A comparison has two structures and two view states, so the panel stops
-    // advertising Alt coordinate editing for as long as it is up.
-    updateBakeHint();
     diffPivot=new THREE.Group();scene.add(diffPivot);
     diffMolGroup=new THREE.Group();diffPivot.add(diffMolGroup);
 
@@ -13194,7 +13196,6 @@ function exitDiff(){
     stopSpin();
     diffMode=false;
     diffResetOverlayState();
-    updateBakeHint();
     // Center is available again now that one structure owns the view.
     syncCenterControls();
     // One structure again: the displacement block takes its mode back.
@@ -17733,9 +17734,14 @@ function closeAnalysisPanelsForDiff(){
 }
 function syncPanelChips(){
     var st=panelMinState;
+    // The crystal card and the View card are dialogs of the rail now, like the
+    // representation list, the surface list and the scale card: their icon is
+    // the one door, so they carry no chip of their own. The flag still decides
+    // the card, and the icon reports it (`on`), which keeps the two ends of the
+    // pair — the × in the card and the icon — describing one state.
     var cp=document.getElementById('crystal-panel');
     if(cp)cp.style.display=(CRY&&!st.crystal)?'block':'none';
-    panelChip('crystal-reopen',!!CRY&&st.crystal);
+    updateCrystalButton();
     // The surface list only exists while the molecule draws patches: without
     // rows there is neither a panel nor an icon to open it from. The rail's
     // icon takes the place the folded-away chip used to hold, so it is
@@ -17775,10 +17781,7 @@ function syncPanelChips(){
     var inView=currentMode==='view';
     var vp=document.getElementById('view-panel');
     if(vp)vp.style.display=(inView&&!st.view)?'block':'none';
-    panelChip('view-reopen',inView&&st.view);
-    var bp=document.getElementById('bake-panel');
-    if(bp)bp.style.display=(inView&&!st.bake)?'block':'none';
-    panelChip('bake-reopen',inView&&st.bake);
+    updateViewButton();
     var sp=document.getElementById('select-panel');
     if(sp)sp.style.display=(currentMode==='selectAtoms'&&!st.select)?'block':'none';
     panelChip('select-reopen',currentMode==='selectAtoms'&&st.select);
@@ -17816,11 +17819,7 @@ function syncPanelChips(){
 (function(){
     function on(id,fn){var el=document.getElementById(id);if(el)el.addEventListener('click',fn)}
     on('crystal-close',function(){panelMinimize('crystal')});
-    on('crystal-reopen',function(){panelRestore('crystal')});
     on('view-close',function(){panelMinimize('view')});
-    on('view-reopen',function(){panelRestore('view')});
-    on('bake-close',function(){panelMinimize('bake')});
-    on('bake-reopen',function(){panelRestore('bake')});
     on('select-close',function(){panelMinimize('select')});
     on('select-reopen',function(){panelRestore('select')});
     on('neigh-close',function(){panelMinimize('neigh')});
@@ -17879,7 +17878,7 @@ function layoutPanels(){
         {id:'crystal-panel',pr:1,anc:'tr'},
         // The surface list shares the top-right corner with the supercell
         // panel and the Diff reopen button shares the bottom-right with the
-        // View cards; both used to be absent from this list, so a panel laid
+        // View card; both used to be absent from this list, so a panel laid
         // out over them covered them instead of giving way.
         {id:'egg-panel',pr:1,anc:'tr'},
         // The representation list shares the same top-right stack; it is a
@@ -17890,14 +17889,12 @@ function layoutPanels(){
         {id:'scale-panel',pr:1,anc:'tr'},
         {id:'diff-panel',pr:2,anc:'br'},
         {id:'diff-reopen',pr:2,anc:'br',chip:true},
-        {id:'crystal-reopen',pr:2,anc:'tr',chip:true},
         // The side tools are the top-right corner's own column: they are
         // placed first so the panels they open, and the chips that share the
         // corner, are laid out around them instead of over them.
         {id:'side-tools',pr:0,anc:'tr',fixed:true},
-        // Auto Rotate and Edit Coordinates are two cards, each with its own
-        // collision box, stacked bottom-up in that reading order.
-        {id:'bake-panel',pr:3,anc:'br'},
+        // The View card is the rail's fifth dialog: one card, one collision
+        // box, laid out bottom-up in the bottom-right corner it has always had.
         {id:'view-panel',pr:4,anc:'br'},
         {id:'select-panel',pr:3,anc:'bl'},
         {id:'neigh-panel',pr:3,anc:'bl'},
@@ -17920,8 +17917,6 @@ function layoutPanels(){
         // label is hidden then), so it takes the centre instead of the right
         // half's quarter.
         {id:'diff-label-right',pr:5,anc:'tc',pct:(diffViewMode==='overlay'?0.5:0.75)},
-        {id:'bake-reopen',pr:3,anc:'br',chip:true},
-        {id:'view-reopen',pr:4,anc:'br',chip:true},
         {id:'opt-panel',pr:7,anc:'tl'},
         {id:'freq-panel',pr:8,anc:'tl'},
         {id:'route-panel',pr:8,anc:'tl'},
@@ -25994,7 +25989,90 @@ function wireScaleButton(){
         syncScalePanel();
         layoutPanels();
     });
-})();function vmdCpkOnScreen(){
+})();
+// ===== The View card and the supercell bounds, as rail dialogs =====
+// Both were floating cards that a document opened for the reader whether or not
+// it was wanted: the View card whenever the file loaded, the bounds card
+// whenever the file was a crystal. They are dialogs now — the reader opens one
+// from the rail, the × in its head folds it away, and a freshly opened document
+// starts with both folded, exactly like the representation list, the surface
+// list and the scale card beside them on the same rail.
+//
+// The two keep the corners they always had (the View card bottom-right, the
+// bounds top-right) and their own entry in layoutPanels(), so nothing about the
+// collision layout changes: only who decides that the card is up.
+var viewBtnWired=false,crystalBtnWired=false;
+/** Whether the View card belongs on screen at all: it is a View-mode control. */
+function viewPanelAvailable(){
+    return currentMode==='view';
+}
+/** Put the View icon in step with the card it opens. */
+function updateViewButton(){
+    var btn=document.getElementById('view-btn');
+    if(!btn)return;
+    // The icon is a door to the controls of View mode, so it is offered in View
+    // mode. Outside it the card is not drawn either, and an icon that opened
+    // nothing would be a dead control on the rail.
+    var available=viewPanelAvailable();
+    btn.hidden=!available;
+    var open=available&&!panelMinState.view;
+    btn.classList.toggle('on',open);
+    btn.setAttribute('aria-expanded',open?'true':'false');
+    btn.title='View controls: auto rotate, drawing style, projection, depth cue, rotation center'+(open?'':' - click to open');
+}
+/** Open the View card, or fold it away when it is already open. */
+function toggleViewPanel(){
+    var panel=document.getElementById('view-panel');
+    if(!panel||!viewPanelAvailable())return;
+    // The flag is the state; the card is drawn from it by syncPanelChips(), so
+    // the click only has to say which way it goes. A card the reader never
+    // opened is folded (panelMinState.view), and the first click opens it.
+    panelMinState.view=!panelMinState.view;
+    syncPanelChips();
+    layoutPanels();
+}
+function wireViewButton(){
+    if(viewBtnWired)return;
+    var btn=document.getElementById('view-btn');
+    if(!btn)return;
+    viewBtnWired=true;
+    btn.addEventListener('click',function(){toggleViewPanel()});
+}
+/** Put the bounds icon in step with the card it opens. */
+function updateCrystalButton(){
+    var btn=document.getElementById('crystal-btn');
+    if(!btn)return;
+    // The bounds card only exists for a periodic cell: a molecule's rail keeps
+    // only the icons that can do something, the way the scale icon leaves when
+    // there is no CPK ball or Surf patch to size.
+    btn.hidden=!CRY;
+    var open=!!CRY&&!panelMinState.crystal;
+    btn.classList.toggle('on',open);
+    btn.setAttribute('aria-expanded',open?'true':'false');
+    btn.title='Supercell bounds: the a/b/c ranges, the N x N x N presets, lattice planes, disorder'+(open?'':' - click to open');
+}
+/** Open the bounds card, or fold it away when it is already open. */
+function toggleCrystalPanel(){
+    var panel=document.getElementById('crystal-panel');
+    if(!panel||!CRY)return;
+    // Same one state as the View card: the flag, drawn by syncPanelChips().
+    panelMinState.crystal=!panelMinState.crystal;
+    syncPanelChips();
+    layoutPanels();
+}
+function wireCrystalButton(){
+    if(crystalBtnWired)return;
+    var btn=document.getElementById('crystal-btn');
+    if(!btn)return;
+    crystalBtnWired=true;
+    btn.addEventListener('click',function(){toggleCrystalPanel()});
+}
+// Bound here rather than from the chip-wiring block above: the two flags are
+// declared just above, and binding before they exist would leave the guard
+// armed against a second call that could then double-bind the same icon.
+wireViewButton();
+wireCrystalButton();
+function vmdCpkOnScreen(){
     for(var i=0;i<MD.atoms.length;i++){
         var a=MD.atoms[i];
         // A ghost is drawn as its marker, which the slider does not size, and a
@@ -26395,27 +26473,6 @@ function endBakeSession(){
     needsRender=true;
     if(currentMode==='view')modeInfoEl.textContent=MODE_INFO.view;
 }
-// The panel states the feature where the mode it belongs to is switched on.
-function updateBakeHint(){
-    var hint=document.getElementById('vp-bake-hint');
-    if(!hint)return;
-    // CRY never changes within a session; only a comparison can come and go, and
-    // every path that enters or leaves one calls this.
-    var key=(diffMode||CRY)?('x:'+bakeUnavailableReason()):'y';
-    if(hint.__hpKey===key)return;
-    hint.__hpKey=key;
-    if(diffMode||CRY){
-        hint.textContent=bakeUnavailableReason()+'.';
-    }else{
-        hint.innerHTML='Hold <b>Alt</b> and drag: left rotates the structure, right/middle moves it. '+
-            'The atom coordinates change, so Save writes the new geometry.';
-    }
-    // The two hints are not the same height, and the card is laid out from its
-    // measured height: a swap without a re-layout left the column budget (and
-    // the cards below it) sized for the old text until something else moved.
-    layoutPanels();
-}
-updateBakeHint();
 
 // ===== Picking =====
 // One door for "which atom is under the cursor": every click — the selection,
@@ -27217,6 +27274,91 @@ function keyTargetSpaceActivated(t){
 }
 function modalOpen(){return !!(modalOverlay&&modalOverlay.classList.contains('show'))||!!(window.__MV_COMMAND_PORT__&&window.__MV_COMMAND_PORT__.isOpen&&window.__MV_COMMAND_PORT__.isOpen())}
 
+// ===== The tutorial =====
+// The toolbar's last button opens one card that says how the viewer is driven:
+// the mouse, the keys, the rail's icons and the cards they open. It is also
+// where the Alt-drag coordinate editing is described, because that feature used
+// to have a card of its own ("Edit Coordinates") that was open on every file
+// whether or not the reader wanted to see it. The card is gone and the words it
+// carried live here, where they are read once instead of taking up a corner of
+// every picture.
+//
+// The text is static, so it is built once as a string: no state to keep in
+// step, and nothing to rebuild when the card is opened again.
+function tutorialRow(keys,what){
+    return '<tr><td class="tut-k">'+keys+'</td><td>'+what+'</td></tr>';
+}
+function tutorialSection(title,rows){
+    return '<div class="tut-sec">'+title+'</div>'+
+        '<table class="tut-table"><tbody>'+rows+'</tbody></table>';
+}
+function tutorialHtml(){
+    var mod=KEY_MOD;
+    var mouse=
+        tutorialRow('Left-drag','Rotate around the molecule centre (or the pivot Center picked)')+
+        tutorialRow('Scroll','Zoom in and out')+
+        tutorialRow('Middle/right-drag','Pan; the point grabbed stays under the cursor. In Diff mode only the half grabbed moves, and the overlaid view moves as one')+
+        tutorialRow('Hover an atom','Element, coordinates, and for a crystal its fractional coordinates, image cell and site label')+
+        tutorialRow('Click','Pick the atom a mode asks for (bond length and angle, dihedral, anchor, delete, and so on)')+
+        tutorialRow('Alt + drag','Edit the coordinates directly: left rotates the structure, right/middle moves it (see Edit Coordinates below)');
+    var keys=
+        tutorialRow('Esc','One step back: cancel a dialog or a box select, close the powder pattern or the cavities, stop Center picking, leave the current tool for View, or clear the selection')+
+        tutorialRow('← → ↑ ↓','Rotate the view (with Auto Rotate on, a held key spins it up)')+
+        tutorialRow('C','Toggle Center picking: the next atom clicked becomes the point the view rotates about')+
+        tutorialRow(', / .','Previous / next frame of the trajectory on screen')+
+        tutorialRow('[ / ]','Previous / next molecule created by a VMD script; on a document with no molecule list they step one frame instead')+
+        tutorialRow('Space','Play or stop the frame sequence')+
+        tutorialRow('Home / End','First / last frame of the trajectory on screen')+
+        tutorialRow(mod+'+Z','Undo (ignored while a dialog or a text field has focus)')+
+        tutorialRow(mod+'+Shift+Z','Redo (the same)')+
+        tutorialRow(mod+'+S','Save: re-write the file this session last wrote, or open Save As until there is one. A second press saves the dialog\'s format')+
+        tutorialRow(mod+'+A','Select every atom (both halves in Diff)')+
+        tutorialRow(mod+'+C / '+mod+'+X / '+mod+'+V','Copy, cut and paste fragments using the viewer\'s own clipboard')+
+        tutorialRow('Delete','Delete the selection, or enter Delete Atom mode when nothing is selected')+
+        tutorialRow(mod+'+Alt+V','Open the VMD command box on a script (the terminal icon on the rail does the same)');
+    var rail=
+        tutorialRow('Terminal icon','VMD command box: one `mol` command at a time, with Tab completion. Offered on a visualization script only')+
+        tutorialRow('Two spheres, joined','Representations the script defines: show, hide, restyle or delete each one')+
+        tutorialRow('Ellipse','Surface patches the script draws, grouped by the molecule and representation they belong to')+
+        tutorialRow('Sphere and slider','Sphere and surface scale: a CPK ball size and a Surf probe size, as multipliers on what the script states. Offered only while that geometry is on screen')+
+        tutorialRow('Circular arrow','View controls: auto rotate, drawing style, projection, depth cue, thermal ellipsoids and the rotation centre')+
+        tutorialRow('Cube','Supercell bounds: the a/b/c ranges, the 2×2×2 to 4×4×4 presets, Align Origin, lattice planes (h k l), the disorder selector and the cell\'s reading aids (powder XRD, BVS, cavities, Edit Cell). Offered on a crystal only');
+    var cards=
+        '<div class="tut-note">The rail\'s cards start folded, so a file opens on its structure and nothing else. Click an icon to open its card; the × in the card\'s head folds it away again, and the icon stays lit while the card is up. A card that belongs to a tool (Select Atoms, Neighbours, Interactions, Rotate Group) opens with the tool and folds with it.</div>'+
+        '<div class="tut-note">Each icon is offered only where it can do something: the terminal icon needs a script, the surface and scale icons need patches or CPK spheres, the bounds icon needs a periodic cell.</div>';
+    var bake=
+        '<div class="tut-sec">Edit Coordinates (Alt + drag)</div>'+
+        '<div class="tut-note">Hold <b>Alt</b> and drag in the view: a left-drag rotates the structure about its centre and a right or middle drag moves it, both in the plane of the screen. The atom coordinates themselves change, so Save writes the new geometry — this is an edit, not a camera move, and one undo step puts it back.</div>'+
+        '<div class="tut-note">It is offered in View mode on a single molecular structure. It is not available in Diff mode, where two structures share the view, or on a crystal, where a periodic cell would have to keep its images consistent. Attempting it there says so in the status line.</div>';
+    return '<h3>Tutorial</h3>'+
+        '<div class="current-val">Every gesture, key and icon the viewer answers to.</div>'+
+        '<div class="tut-scroll">'+
+        tutorialSection('Mouse',mouse)+
+        tutorialSection('Keys',keys)+
+        tutorialSection('The rail on the right',rail)+
+        cards+
+        bake+
+        '</div>'+
+        '<div class="modal-btns"><button class="mbtn mbtn-cancel" id="tut-close">Close</button></div>';
+}
+function showTutorialModal(){
+    showModal(tutorialHtml(),null,true);
+    var close=document.getElementById('tut-close');
+    if(close)close.addEventListener('click',hideModal);
+}
+(function(){
+    var btn=document.getElementById('tut-btn');
+    if(btn){
+        btn.addEventListener('click',function(){showTutorialModal()});
+        // The tooltip names the key, and the key is only known once the platform
+        // has been asked (see IS_MAC above), so it is set here, after that.
+        btn.title='Tutorial: every mouse gesture, key and rail icon in one card ('+KEY_MOD+'+Alt+H)';
+    }
+    // A key for the card itself: Ctrl/Cmd+Alt+H is unused by the editor and by
+    // every panel, and H reads as Help. It is settled in the one keyboard door
+    // below, beside the command box's own shortcut.
+})();
+
 // ===== One action per physical press =====
 // A held key keeps producing keydowns: the platform repeats them (and some
 // platforms never mark those repeats), and the editor turns every one of them
@@ -27411,6 +27553,20 @@ document.addEventListener('keydown',function(e){
             else commandPort.open('mol ');
             return;
         }
+    }
+    // The tutorial's own key: Ctrl/Cmd+Alt+H is unused by the editor and by
+    // every panel, and H reads as Help. It is settled here beside the command
+    // box's shortcut, in front of the dialog guard below, so it also works
+    // while another dialog is open — the tutorial replaces it through
+    // showModal's own dismiss, exactly as the Save dialog does.
+    if((e.ctrlKey||e.metaKey)&&e.altKey&&!e.shiftKey&&
+        ((e.key||'').toLowerCase()==='h'||e.code==='KeyH')){
+        e.preventDefault();
+        e.stopPropagation();
+        // A held key does not open the card over and over.
+        if(!shortcutAct(press,e))return;
+        showTutorialModal();
+        return;
     }
     // The undo/redo key answers to `e.key` on a layout where the physical key
     // is elsewhere (AZERTY) and to `e.code` on one where the layout rewrites
