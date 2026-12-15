@@ -316,6 +316,29 @@ export interface RouteSection {
  * one test log echoes after its last job took 155 s of a 205 s open, plus 48 s
  * of garbage collection for the copies. Reading the two characters is O(1)
  * per line and produces the identical string. [2026-12-15 | Atreides-Jimmy]
+ *
+ * A wrap that lands INSIDE a quoted value carries no separator of its own: the
+ * value is printed verbatim, so `external="/share/home` + `/linshuo/…/uxo.py"`
+ * is one path, and the word-character test would have inserted a space between
+ * `/` and `l` — a path that no longer names the file the job ran
+ * (`external="/share/home /linshuo/…"`, which the saved input then inherits).
+ * Inside a quote the continuation is therefore appended as printed, and only
+ * the field's one-space left margin is dropped; a break that landed on a space
+ * of the value kept that space at the end of the previous line, so nothing is
+ * lost.
+ *
+ * The same holds for a break that lands right after a `=`: the 70th column can
+ * fall between `external=` and its quoted value (the reported card does), and
+ * `external=` + ` "…"` is not the token the job ran — it is a keyword whose
+ * value went to the next line, which is what a reader of the saved input sees
+ * as a keyword with no value.
+ *
+ * A break that lands ON a space of the value keeps it, because that space is
+ * the value's and not the field's padding: outside a quote a line's right
+ * margin is dropped (which is what the old per-line `trim()` did), but a line
+ * that opens or continues a quote keeps its trailing spaces, and the next
+ * line contributes only the one-space left margin. Outside those three places
+ * the rules above are unchanged.
  */
 function joinRouteLines(lines: string[], maxChars?: number, maxLines?: number, from?: number): string {
     if (lines.length === 0) return '';
@@ -330,24 +353,46 @@ function joinRouteLines(lines: string[], maxChars?: number, maxLines?: number, f
     const parts: string[] = [];
     let length = 0;
     let lastChar = '';
+    // The quote character the text joined so far ends inside, '' when outside
+    // one. Gaussian quotes an `external=` value with either kind of quote.
+    let quote = '';
     for (let i = first; i < lineLimit; i++) {
         const raw = lines[i];
         // `trimStart` without materializing a second copy of an all-blank line.
+        // Inside a quote only the field's one-space margin goes: a second space
+        // there belongs to the value.
         let start = 0;
-        while (start < raw.length && (raw.charCodeAt(start) === 32 || raw.charCodeAt(start) === 9)) start++;
-        const cur = start === 0 ? raw : raw.slice(start);
+        const margin = quote !== '' ? 1 : Infinity;
+        while (start < raw.length && start < margin
+            && (raw.charCodeAt(start) === 32 || raw.charCodeAt(start) === 9)) start++;
+        let cur = start === 0 ? raw : raw.slice(start);
+        // The right margin is dropped only when the line ends OUTSIDE a quote:
+        // a line that ends inside one ends in the value's own characters, and
+        // the spaces it prints there belong to the value (`external="a  b"`).
+        // A line that closes a quote and is then padded is padding again.
+        const endQuote = quoteAfter(quote, cur, lastChar);
+        if (endQuote === '') {
+            let end = cur.length;
+            while (end > 0 && (cur.charCodeAt(end - 1) === 32 || cur.charCodeAt(end - 1) === 9)) end--;
+            if (end !== cur.length) cur = cur.slice(0, end);
+        }
         if (longBlock) {
             const stop = cur.indexOf(ROUTE_TEXT_STOP);
             if (stop >= 0) {
                 const head = cur.slice(0, stop);
                 if (head !== '') {
-                    const sep = lastChar !== '' && isWordChar(lastChar) && isWordChar(head.charAt(0)) ? '' : ' ';
+                    const sep = quote !== '' || (lastChar !== '' && isWordChar(lastChar) && isWordChar(head.charAt(0)))
+                        ? '' : ' ';
                     parts.push(sep + head);
                 }
                 break;
             }
         }
-        const sep = lastChar !== '' && isWordChar(lastChar) && cur !== '' && isWordChar(cur.charAt(0)) ? '' : ' ';
+        // Inside a quote the value is verbatim, and a wrap that landed after a
+        // `=` is continued by the value itself: neither carries a space.
+        const sep = quote !== '' || lastChar === '='
+            ? ''
+            : (lastChar !== '' && isWordChar(lastChar) && cur !== '' && isWordChar(cur.charAt(0)) ? '' : ' ');
         const piece = sep + cur;
         if (length + piece.length > charLimit) {
             // The limit is a guard against a runaway card, not a wrap: whatever
@@ -358,7 +403,9 @@ function joinRouteLines(lines: string[], maxChars?: number, maxLines?: number, f
         }
         parts.push(piece);
         length += piece.length;
+        const before = lastChar;
         lastChar = cur !== '' ? cur.charAt(cur.length - 1) : ' ';
+        quote = quoteAfter(quote, cur, before);
     }
     // The separator is prepended to each piece, so the join is a plain
     // concatenation and the trailing `trim()` of the old form is not needed.
@@ -369,6 +416,32 @@ function joinRouteLines(lines: string[], maxChars?: number, maxLines?: number, f
 function isWordChar(ch: string): boolean {
     const c = ch.charCodeAt(0);
     return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+/**
+ * The quote a piece of route text leaves open: `quote` (`''`, `"` or `'`)
+ * advanced over `text`, where a quote character only closes the quote it
+ * matches. `prev` is the character the text ended on before this piece, so a
+ * quote that opens right after the `=` of a `key="value"` pair is seen even
+ * when the wrap fell between them.
+ *
+ * Only a quote that opens a value is tracked — the one that follows a `=`, as
+ * in `external="python3 …/run.py"`. Gaussian quotes nothing else in a route
+ * card, and a stray apostrophe elsewhere must not make the rest of the card
+ * look like one long quoted value (which would glue every following keyword to
+ * it). A path never holds an escaped quote, so no escaping is considered.
+ */
+function quoteAfter(quote: string, text: string, prev: string): string {
+    for (let i = 0; i < text.length; i++) {
+        const ch = text.charAt(i);
+        if (quote === '') {
+            const before = i > 0 ? text.charAt(i - 1) : prev;
+            if (before === '=' && (ch === '"' || ch === '\'')) quote = ch;
+        } else if (ch === quote) {
+            quote = '';
+        }
+    }
+    return quote;
 }
 
 /**
@@ -654,26 +727,57 @@ function inheritRouteCard(raw: string): string {
  * never left alone on a line: the reader folds a continuation token into the
  * previous keyword's options, and a line holding nothing else reads as a
  * dangling option.
+ *
+ * The breaks fall only BETWEEN tokens, never inside one: a quoted value
+ * (`external="/share/home/linshuo/…/external_uxo.py"`) and a parenthesised
+ * option list (`scrf=(smd,solvent=acetonitrile)`) are single tokens, and
+ * splitting a value at one of its own spaces writes `external=` at the end of
+ * one line and the path at the start of the next — a card that reads back as a
+ * keyword with no value, and that a user sees as an extra line break.
+ *
+ * A token wider than the field cannot be broken at all (a long quoted path is
+ * the ordinary case: 70 columns are simply not enough for it). Such a card is
+ * written on one line: Gaussian reads the route section as one field per line
+ * and accepts a line longer than 80 columns — an input written by hand
+ * routinely has one — so nothing is lost, whereas any wrap of it would have to
+ * cut the value in half.
  */
 function wrapRouteCard(card: string): string {
     const WIDTH = 70;
     if (card.length <= WIDTH) return card;
-    const words = card.split(' ');
+    // Quote- and paren-aware, so `external="a b"` stays one word.
+    const words = splitRouteTokens(card);
+    // A word wider than the field: no break can be placed without splitting it,
+    // so the card keeps one line rather than a value cut in two.
+    if (words.some(w => w.length > WIDTH)) return card;
     const out: string[] = [];
     let line = '';
+    // The quote the words consumed so far leave open: a break inside one would
+    // put half a value on each line.
+    let quote = '';
+    let prev = '';
     for (let i = 0; i < words.length; i++) {
         const w = words[i];
-        if (line === '') { line = w; continue; }
-        if (line.length + 1 + w.length <= WIDTH) { line += ' ' + w; continue; }
-        // A continuation token stays with what it continues.
-        if (w[0] === '=') { line += ' ' + w; continue; }
+        const nextQuote = quoteAfter(quote, w, prev);
+        prev = w.charAt(w.length - 1);
+        if (line === '') { line = w; quote = nextQuote; continue; }
+        if (line.length + 1 + w.length <= WIDTH) { line += ' ' + w; quote = nextQuote; continue; }
+        // A continuation token stays with what it continues, so does a value
+        // whose `key=` would otherwise end a line, and so does the rest of a
+        // quoted value.
+        if (w[0] === '=' || line.charAt(line.length - 1) === '=' || quote !== '') {
+            line += ' ' + w;
+            quote = nextQuote;
+            continue;
+        }
         out.push(line);
         line = w;
+        quote = nextQuote;
     }
     if (line !== '') out.push(line);
     // A card that cannot be broken without leaving a dangling '=' keeps one
     // long line: Gaussian reads it as one field, so nothing is lost.
-    return out.every(l => l[0] !== '=') ? out.join('\n') : card;
+    return out.every(l => l[0] !== '=' && l.charAt(l.length - 1) !== '=') ? out.join('\n') : card;
 }
 
 /** The key and value of a `%key=value` line, or null for anything else. */
@@ -750,11 +854,14 @@ export function gaussianLogHeaderOf(content: string, preSplitLines?: string[]): 
         const boxed = (i > 0 && DASH_RE.test(lines[i - 1].trim())) ||
             (i + 1 < lines.length && DASH_RE.test(lines[i + 1].trim()));
         if (!boxed) continue;
-        const cardLines: string[] = [tr];
+        const cardLines: string[] = [lines[i]];
         for (let j = i + 1; j < lines.length; j++) {
             const t2 = lines[j].trim();
             if (t2 === '' || DASH_RE.test(t2)) break;
-            cardLines.push(t2);
+            // The raw line, not its trim: a wrapped quoted value keeps the
+            // spaces it prints at the break, and `joinRouteLines` drops the
+            // field's own margins itself.
+            cardLines.push(lines[j]);
         }
         routeLine = inheritRouteCard(joinRouteLines(cardLines));
         break;
@@ -2141,7 +2248,8 @@ export function parseGaussianLog(content: string, onProgress?: (fraction: number
                     // the keywords (which decide `hasOpt`, the scan panel and
                     // the IRC directions) all sit in it. [2026-12-15]
                     const span = Math.min(j - routeStart, MAX_ROUTE_LINES);
-                    const raw = joinRouteLines(lines, MAX_ROUTE_TEXT, span, routeStart);                    const sec = parseRouteSection(raw);
+                    const raw = joinRouteLines(lines, MAX_ROUTE_TEXT, span, routeStart);
+                    const sec = parseRouteSection(raw);
                     if (j - routeStart > span || raw.length >= MAX_ROUTE_TEXT) sec.truncated = true;
                     routes.push(sec);
                     // Which kind of job the following tables belong to.
