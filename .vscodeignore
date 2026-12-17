@@ -20,3 +20,4 @@ media/icon.png
 .workbuddy/**
 ROADMAP.md
 *.vsix
+temp/**

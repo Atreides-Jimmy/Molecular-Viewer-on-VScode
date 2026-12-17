@@ -297,6 +297,45 @@ const OUTER_E: { [key: number]: number } = {
     85: 7, 86: 8
 };
 
+// ---------------------------------------------------------------------------
+// Open Babel-style bond order perception: element data and thresholds.
+//
+// These tables are physical constants used by the new default order pass
+// (Pauling electronegativity, covalent radii and maximum bond counts for the
+// elements that pass models). They are plain JSON values so the webview can
+// receive them with the rest of the module.
+// ---------------------------------------------------------------------------
+
+/** Pauling electronegativity, used by the final double/triple-bond pass. */
+const OB_ENEG: { [key: string]: number } = {
+    H: 2.20, B: 2.04, C: 2.55, N: 3.04, O: 3.44, F: 3.98,
+    Si: 1.90, P: 2.19, S: 2.58, Cl: 3.16, Br: 2.96, I: 2.66
+};
+
+/** Covalent radii in Angstrom, corrected by hybridization in the new pass. */
+const OB_COV_R: { [key: string]: number } = {
+    H: 0.31, B: 0.84, C: 0.76, N: 0.71, O: 0.66, F: 0.57,
+    Si: 1.11, P: 1.07, S: 1.05, Cl: 1.02, Br: 1.20, I: 1.39
+};
+
+/** Maximum number of bond-order units an atom may carry in the new pass. */
+const OB_MAX_BONDS: { [key: string]: number } = {
+    H: 1, B: 4, C: 4, N: 4, O: 2, F: 1,
+    Si: 6, P: 6, S: 6, Cl: 1, Br: 1, I: 1
+};
+
+/** Elements the Open Babel-style pass models; other elements fall back. */
+const OB_SUPPORTED: { [key: string]: number } = {
+    H: 1, B: 1, C: 1, N: 1, O: 1, F: 1,
+    Si: 1, P: 1, S: 1, Cl: 1, Br: 1, I: 1
+};
+
+/** Above this size the new pass hands the structure to the legacy backup. */
+const OB_MAX_ATOMS = 6000;
+
+/** Recursion budget for one Kekule augmenting-path search. */
+const OB_KEKULE_LIMIT = 10000;
+
 /** Structures above this many atoms skip the local relaxation sweep. */
 const MAX_RELAX_ATOMS = 20000;
 
@@ -2382,12 +2421,1507 @@ function bpGhostView(rawAtoms: Atom[]): Atom[] {
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// 11. Open Babel-style bond order assignment (new default)
+//
+// The old geometric/valence pipeline below is kept as bpLegacyPerceiveBonds
+// and is still used for unsupported elements, oversized components, explicit
+// legacy options and any failure of this pass. The code here only changes
+// bond orders on the connectivity the existing detector produced: it never
+// adds or removes an edge.
+// ---------------------------------------------------------------------------
+
+/** Integer key for an undirected bond, independent of the atom count. */
+function bpObKey(i: number, j: number): number {
+    return i < j ? i * 100000 + j : j * 100000 + i;
+}
+
+/** Current order of a pair, or 0 when the pair is not bonded. */
+function bpObGet(bondMap: Map<number, Map<number, number>>, i: number, j: number): number {
+    const nb = bondMap.get(i);
+    if (!nb) return 0;
+    const o = nb.get(j);
+    return o === undefined ? 0 : o;
+}
+
+/** Write an order to both directions of an existing bond. */
+function bpObSet(bondMap: Map<number, Map<number, number>>, i: number, j: number, o: number): void {
+    const ni = bondMap.get(i);
+    if (ni) ni.set(j, o);
+    const nj = bondMap.get(j);
+    if (nj) nj.set(i, o);
+}
+
+/** Bond angle in degrees at center, between neighbours a and b. */
+function bpObAngle(atoms: Atom[], center: number, a: number, b: number): number {
+    const c = atoms[center];
+    const p = atoms[a];
+    const q = atoms[b];
+    const v1x = p.x - c.x;
+    const v1y = p.y - c.y;
+    const v1z = p.z - c.z;
+    const v2x = q.x - c.x;
+    const v2y = q.y - c.y;
+    const v2z = q.z - c.z;
+    const l1 = Math.sqrt(v1x * v1x + v1y * v1y + v1z * v1z);
+    const l2 = Math.sqrt(v2x * v2x + v2y * v2y + v2z * v2z);
+    if (l1 < 1e-3 || l2 < 1e-3) return 0;
+    let cs = (v1x * v2x + v1y * v2y + v1z * v2z) / (l1 * l2);
+    if (cs > 1) cs = 1;
+    if (cs < -1) cs = -1;
+    return Math.acos(cs) * 57.29577951308232;
+}
+
+/** Average of all neighbour pair angles at one atom (Open Babel semantics). */
+function bpObAvgAngle(atoms: Atom[], i: number, adj: number[][]): number {
+    const nbrs = adj[i];
+    let total = 0;
+    let count = 0;
+    for (let a = 0; a < nbrs.length; a++) {
+        for (let b = a + 1; b < nbrs.length; b++) {
+            total += bpObAngle(atoms, i, nbrs[a], nbrs[b]);
+            count++;
+        }
+    }
+    return count > 0 ? total / count : 0;
+}
+
+/** Signed dihedral in degrees, matching Open Babel's CalcTorsionAngle. */
+function bpObTorsion(atoms: Atom[], a: number, b: number, c: number, d: number): number {
+    const pa = atoms[a];
+    const pb = atoms[b];
+    const pc = atoms[c];
+    const pd = atoms[d];
+    const b1x = pa.x - pb.x;
+    const b1y = pa.y - pb.y;
+    const b1z = pa.z - pb.z;
+    const b2x = pb.x - pc.x;
+    const b2y = pb.y - pc.y;
+    const b2z = pb.z - pc.z;
+    const b3x = pc.x - pd.x;
+    const b3y = pc.y - pd.y;
+    const b3z = pc.z - pd.z;
+    const rb2 = Math.sqrt(b2x * b2x + b2y * b2y + b2z * b2z);
+    const c23x = b2y * b3z - b2z * b3y;
+    const c23y = b2z * b3x - b2x * b3z;
+    const c23z = b2x * b3y - b2y * b3x;
+    const c12x = b1y * b2z - b1z * b2y;
+    const c12y = b1z * b2x - b1x * b2z;
+    const c12z = b1x * b2y - b1y * b2x;
+    const x = rb2 * b1x * c23x + rb2 * b1y * c23y + rb2 * b1z * c23z;
+    const y = c12x * c23x + c12y * c23y + c12z * c23z;
+    return -Math.atan2(x, y) * 57.29577951308232;
+}
+
+/** Whether a bond looks like it can carry a double bond (torsion test). */
+function bpObIsDoubleGeometry(atoms: Atom[], a: number, b: number, adj: number[][], hyb: number[]): boolean {
+    if (hyb[a] === 1 || adj[a].length > 3 || hyb[b] === 1 || adj[b].length > 3) return true;
+    for (let ia = 0; ia < adj[a].length; ia++) {
+        const na = adj[a][ia];
+        if (na === b) continue;
+        for (let ib = 0; ib < adj[b].length; ib++) {
+            const nb = adj[b][ib];
+            if (nb === a || nb === na) continue;
+            const t = Math.abs(bpObTorsion(atoms, na, a, b, nb));
+            if (t > 15 && t < 160) return false;
+        }
+    }
+    return true;
+}
+
+/** Whether an atom is incident to a bond with the given exact order. */
+function bpObHasOrder(i: number, order: number, adj: number[][], bondMap: Map<number, Map<number, number>>): boolean {
+    const nbrs = adj[i];
+    for (let k = 0; k < nbrs.length; k++) {
+        if (bpObGet(bondMap, i, nbrs[k]) === order) return true;
+    }
+    return false;
+}
+
+/** Whether an atom already has any non-single bond. */
+function bpObHasNonSingle(i: number, adj: number[][], bondMap: Map<number, Map<number, number>>): boolean {
+    const nbrs = adj[i];
+    for (let k = 0; k < nbrs.length; k++) {
+        if (bpObGet(bondMap, i, nbrs[k]) !== 1) return true;
+    }
+    return false;
+}
+
+/** Sum of current bond orders at one atom (Open Babel ExplicitValence). */
+function bpObValence(i: number, adj: number[][], bondMap: Map<number, Map<number, number>>): number {
+    let v = 0;
+    const nbrs = adj[i];
+    for (let k = 0; k < nbrs.length; k++) v += bpObGet(bondMap, i, nbrs[k]);
+    return v;
+}
+
+/**
+ * Iterative bridge search. Returns the bridge flags, ring-atom mask and the
+ * ring membership predicate used by the new pass. An edge is a ring edge
+ * exactly when it is not a bridge.
+ */
+function bpObBridges(n: number, edgeU: number[], edgeV: number[], adjE: number[][]): {
+    isBridge: Uint8Array;
+    ringAtoms: Uint8Array;
+    ringBonds: Uint8Array;
+} {
+    const m = edgeU.length;
+    const isBridge = new Uint8Array(m);
+    const disc = new Int32Array(n);
+    const low = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+        disc[i] = -1;
+        low[i] = 0;
+    }
+    const stackNode: number[] = [];
+    const stackEdge: number[] = [];
+    const stackNext: number[] = [];
+    let timer = 0;
+    for (let root = 0; root < n; root++) {
+        if (disc[root] !== -1) continue;
+        disc[root] = timer;
+        low[root] = timer;
+        timer++;
+        stackNode.push(root);
+        stackEdge.push(-1);
+        stackNext.push(0);
+        while (stackNode.length > 0) {
+            const top = stackNode.length - 1;
+            const u = stackNode[top];
+            if (stackNext[top] < adjE[u].length) {
+                const e = adjE[u][stackNext[top]];
+                stackNext[top]++;
+                if (e === stackEdge[top]) continue;
+                const v = edgeU[e] === u ? edgeV[e] : edgeU[e];
+                if (disc[v] === -1) {
+                    disc[v] = timer;
+                    low[v] = timer;
+                    timer++;
+                    stackNode.push(v);
+                    stackEdge.push(e);
+                    stackNext.push(0);
+                } else if (disc[v] < low[u]) {
+                    low[u] = disc[v];
+                }
+            } else {
+                stackNode.pop();
+                stackNext.pop();
+                const pe = stackEdge.pop() as number;
+                if (top > 0) {
+                    const p = stackNode[top - 1];
+                    if (low[u] < low[p]) low[p] = low[u];
+                    if (low[u] > disc[p]) isBridge[pe] = 1;
+                }
+            }
+        }
+    }
+    const ringAtoms = new Uint8Array(n);
+    const ringBonds = new Uint8Array(m);
+    for (let e = 0; e < m; e++) {
+        if (isBridge[e]) continue;
+        ringBonds[e] = 1;
+        ringAtoms[edgeU[e]] = 1;
+        ringAtoms[edgeV[e]] = 1;
+    }
+    return { isBridge: isBridge, ringAtoms: ringAtoms, ringBonds: ringBonds };
+}
+
+/** Canonical string key for a cycle, independent of start and direction. */
+function bpObCycleKey(path: number[]): string {
+    const L = path.length;
+    let best = '';
+    for (let dir = 0; dir < 2; dir++) {
+        for (let s = 0; s < L; s++) {
+            let key = '';
+            for (let k = 0; k < L; k++) {
+                const idx = dir === 0 ? (s + k) % L : (s - k + L * 2) % L;
+                key += (k === 0 ? '' : ',') + path[idx];
+            }
+            if (best === '' || key < best) best = key;
+        }
+    }
+    return best;
+}
+
+/**
+ * Small ring candidates (5 to 7 members): for every ring edge, the shortest
+ * cycle through that edge. This includes every small Open Babel SSSR ring
+ * our pass needs; extra cycles are harmless because Pass 5 only accepts planar
+ * sp2 rings and Kekulization falls back to letting Pass 6 decide ambiguous
+ * rings.
+ */
+function bpObSmallCycles(n: number, adjE: number[][], edgeU: number[], edgeV: number[], isBridge: Uint8Array): number[][] {
+    const out: number[][] = [];
+    const seen: { [key: string]: number } = {};
+    const parent = new Int32Array(n);
+    const parentEdge = new Int32Array(n);
+    const dist = new Int32Array(n);
+    const queue = new Int32Array(n);
+    for (let e = 0; e < edgeU.length; e++) {
+        if (isBridge[e]) continue;
+        const a0 = edgeU[e];
+        const b0 = edgeV[e];
+        for (let i = 0; i < n; i++) {
+            dist[i] = -1;
+            parent[i] = -1;
+            parentEdge[i] = -1;
+        }
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = a0;
+        dist[a0] = 0;
+        while (head < tail) {
+            const u = queue[head++];
+            if (dist[u] >= 6) continue;
+            const es = adjE[u];
+            for (let k = 0; k < es.length; k++) {
+                const e2 = es[k];
+                if (e2 === e) continue;
+                const v = edgeU[e2] === u ? edgeV[e2] : edgeU[e2];
+                if (dist[v] !== -1) continue;
+                dist[v] = dist[u] + 1;
+                parent[v] = u;
+                parentEdge[v] = e2;
+                if (v === b0) {
+                    head = tail;
+                    break;
+                }
+                queue[tail++] = v;
+            }
+        }
+        if (dist[b0] < 4 || dist[b0] > 6) continue;
+        const path: number[] = [];
+        let cur = b0;
+        while (cur !== -1) {
+            path.push(cur);
+            if (cur === a0) break;
+            cur = parent[cur];
+        }
+        if (path.length < 5 || path.length > 7) continue;
+        if (path[path.length - 1] !== a0) continue;
+        const key = bpObCycleKey(path);
+        if (seen[key]) continue;
+        seen[key] = 1;
+        out.push(path);
+    }
+    return out;
+}
+
+/**
+ * Passes 1 to 3 of the Open Babel order pipeline: estimate hybridization from
+ * average bond angles, flatten planar five/six rings to sp2, then anti-alias
+ * isolated sp/sp2 atoms.
+ */
+function bpObPass123(atoms: Atom[], adj: number[][], ringAtoms: Uint8Array, cycles: number[][]): number[] {
+    const n = atoms.length;
+    const hyb: number[] = new Array(n);
+    for (let i = 0; i < n; i++) hyb[i] = 0;
+    for (let i = 0; i < n; i++) {
+        const ang = bpObAvgAngle(atoms, i, adj);
+        if (ang > 155) hyb[i] = 1;
+        else if (ang > 115) hyb[i] = 2;
+        const el = bpNorm(atoms[i].element);
+        let hcount = 0;
+        for (let k = 0; k < adj[i].length; k++) {
+            if (bpNorm(atoms[adj[i][k]].element) === 'H') hcount++;
+        }
+        if (el === 'N' && hcount === 1 && adj[i].length === 2 && ang > 109.5) hyb[i] = 2;
+        else if (el === 'N' && adj[i].length === 2 && ringAtoms[i]) hyb[i] = 2;
+    }
+    for (let c = 0; c < cycles.length; c++) {
+        const ring = cycles[c];
+        const L = ring.length;
+        if (L === 5) {
+            let sum = 0;
+            for (let k = 0; k < 5; k++) {
+                sum += Math.abs(bpObTorsion(atoms, ring[k], ring[(k + 1) % 5], ring[(k + 2) % 5], ring[(k + 3) % 5]));
+            }
+            if (sum / 5 <= 7.5) {
+                for (let k = 0; k < 5; k++) {
+                    if (adj[ring[k]].length === 2) hyb[ring[k]] = 2;
+                }
+            }
+        } else if (L === 6) {
+            let sum = 0;
+            for (let k = 0; k < 6; k++) {
+                sum += Math.abs(bpObTorsion(atoms, ring[k], ring[(k + 1) % 6], ring[(k + 2) % 6], ring[(k + 3) % 6]));
+            }
+            if (sum / 6 <= 12) {
+                for (let k = 0; k < 6; k++) {
+                    const deg = adj[ring[k]].length;
+                    if (deg === 2 || deg === 3) hyb[ring[k]] = 2;
+                }
+            }
+        }
+    }
+    for (let i = 0; i < n; i++) {
+        if (hyb[i] !== 1 && hyb[i] !== 2) continue;
+        let open = false;
+        for (let k = 0; k < adj[i].length; k++) {
+            const b = adj[i][k];
+            if (hyb[b] < 3 || adj[b].length === 1) {
+                open = true;
+                break;
+            }
+        }
+        if (!open) {
+            if (hyb[i] === 2) hyb[i] = 3;
+            else if (hyb[i] === 1) hyb[i] = 2;
+        }
+    }
+    return hyb;
+}
+
+/**
+ * Pass 4: functional-group bond orders. These are independent predicates
+ * written from the chemistry of the groups, not a SMARTS engine. POC82 needs
+ * amide/ester carbonyls and the inline carbonyl rule; the other common groups
+ * are present for general organic structures.
+ */
+function bpObPass4(atoms: Atom[], adj: number[][], bondMap: Map<number, Map<number, number>>, hyb: number[], ringAtoms: Uint8Array, chg: number[], sixRing: Uint8Array): void {
+    const n = atoms.length;
+    const els: string[] = new Array(n);
+    for (let i = 0; i < n; i++) els[i] = bpNorm(atoms[i].element);
+    const dist = function (a: number, b: number): number {
+        return bpDist(atoms[a], atoms[b]);
+    };
+    // Amide, carboxylic acid, ester, thioamide and related C(=X)(N/O/S).
+    for (let c = 0; c < n; c++) {
+        if (els[c] !== 'C' || adj[c].length !== 3 || hyb[c] !== 2) continue;
+        let to = -1;
+        let ts = -1;
+        let otherHet = false;
+        for (let k = 0; k < adj[c].length; k++) {
+            const b = adj[c][k];
+            if (els[b] === 'O' && adj[b].length === 1 && to < 0) to = b;
+            else if (els[b] === 'S' && adj[b].length === 1 && ts < 0) ts = b;
+        }
+        for (let k = 0; k < adj[c].length; k++) {
+            const b = adj[c][k];
+            if (b === to || b === ts) continue;
+            if (els[b] === 'N' || els[b] === 'O' || els[b] === 'S' || els[b] === 'Se') otherHet = true;
+        }
+        if (to >= 0 && otherHet) bpObSet(bondMap, c, to, 2);
+        else if (ts >= 0 && otherHet) bpObSet(bondMap, c, ts, 2);
+    }
+    // Carbon dioxide / carbon disulphide-like C with two terminal O/S.
+    for (let c = 0; c < n; c++) {
+        if (els[c] !== 'C' || adj[c].length !== 2) continue;
+        let a = -1;
+        let b = -1;
+        for (let k = 0; k < adj[c].length; k++) {
+            const nb = adj[c][k];
+            if ((els[nb] === 'O' || els[nb] === 'S') && adj[nb].length === 1) {
+                if (a < 0) a = nb;
+                else b = nb;
+            }
+        }
+        if (a >= 0 && b >= 0) {
+            bpObSet(bondMap, c, a, 2);
+            bpObSet(bondMap, c, b, 2);
+        }
+    }
+    // Nitro group: N with two terminal oxygens.
+    for (let nn = 0; nn < n; nn++) {
+        if (els[nn] !== 'N' || adj[nn].length !== 3 || hyb[nn] !== 2) continue;
+        const ox: number[] = [];
+        for (let k = 0; k < adj[nn].length; k++) {
+            const b = adj[nn][k];
+            if (els[b] === 'O' && adj[b].length === 1) ox.push(b);
+        }
+        if (ox.length === 2) {
+            bpObSet(bondMap, nn, ox[0], 2);
+            bpObSet(bondMap, nn, ox[1], 2);
+        }
+    }
+    // Azide N-N-N: set both nitrogen-nitrogen bonds double.
+    for (let nm = 0; nm < n; nm++) {
+        if (els[nm] !== 'N' || adj[nm].length !== 2 || hyb[nm] !== 1) continue;
+        let n1 = -1;
+        let n2 = -1;
+        for (let k = 0; k < adj[nm].length; k++) {
+            if (els[adj[nm][k]] === 'N') {
+                if (n1 < 0) n1 = adj[nm][k];
+                else n2 = adj[nm][k];
+            }
+        }
+        if (n1 >= 0 && n2 >= 0 && (adj[n1].length === 1 || adj[n2].length === 1)) {
+            bpObSet(bondMap, nm, n1, 2);
+            bpObSet(bondMap, nm, n2, 2);
+        }
+    }
+    // Allene C=C=C: central sp carbon between two sp2 carbons.
+    for (let c = 0; c < n; c++) {
+        if (els[c] !== 'C' || adj[c].length !== 2 || hyb[c] !== 1) continue;
+        let c1 = -1;
+        let c2 = -1;
+        for (let k = 0; k < adj[c].length; k++) {
+            const b = adj[c][k];
+            if (els[b] === 'C' && hyb[b] === 2) {
+                if (c1 < 0) c1 = b;
+                else c2 = b;
+            }
+        }
+        if (c1 >= 0 && c2 >= 0) {
+            bpObSet(bondMap, c, c1, 2);
+            bpObSet(bondMap, c, c2, 2);
+        }
+    }
+    // Ene-one C=C=O (central sp carbon).
+    for (let c = 0; c < n; c++) {
+        if (els[c] !== 'C' || adj[c].length !== 2 || hyb[c] !== 1) continue;
+        let cc = -1;
+        let oo = -1;
+        for (let k = 0; k < adj[c].length; k++) {
+            const b = adj[c][k];
+            if (els[b] === 'C' && hyb[b] === 2) cc = b;
+            if (els[b] === 'O' && adj[b].length === 1) oo = b;
+        }
+        if (cc >= 0 && oo >= 0) {
+            bpObSet(bondMap, c, cc, 2);
+            bpObSet(bondMap, c, oo, 2);
+        }
+    }
+    // Isonitrile R-N=C: terminal sp carbon triple-bonded to sp nitrogen.
+    for (let c = 0; c < n; c++) {
+        if (els[c] !== 'C' || adj[c].length !== 1) continue;
+        const nn = adj[c][0];
+        if (els[nn] !== 'N' || adj[nn].length !== 2) continue;
+        if (!(hyb[nn] === 1 || bpObAvgAngle(atoms, nn, adj) > 150)) continue;
+        bpObSet(bondMap, c, nn, 3);
+    }
+    // Acyclic amidine/guanidine/schiff-base double bond: C not in a ring,
+    // sp2, bonded to an N with explicit H(s) and to another N. POC peaks are
+    // all cyclic and do not take this branch.
+    for (let c = 0; c < n; c++) {
+        if (els[c] !== 'C' || adj[c].length !== 3 || hyb[c] !== 2 || ringAtoms[c]) continue;
+        let carbonylLike = false;
+        for (let k = 0; k < adj[c].length; k++) {
+            const b = adj[c][k];
+            if ((els[b] === 'O' || els[b] === 'S') && adj[b].length === 1) carbonylLike = true;
+        }
+        if (carbonylLike) continue;
+        let pick = -1;
+        let nCount = 0;
+        let bestScore = 99;
+        let bestDist = 1000;
+        for (let k = 0; k < adj[c].length; k++) {
+            const b = adj[c][k];
+            if (els[b] !== 'N') continue;
+            nCount++;
+            if (ringAtoms[b]) continue;
+            let hc = 0;
+            for (let q = 0; q < adj[b].length; q++) {
+                if (els[adj[b][q]] === 'H') hc++;
+            }
+            let score = 9;
+            if (hc === 1 && adj[b].length === 2) score = 0;
+            else if (hc === 0 && adj[b].length === 2) score = 1;
+            else if (hc === 0 && adj[b].length === 3) score = 2;
+            else if (hc === 2) score = 3;
+            const d = dist(c, b);
+            if (score < bestScore || (score === bestScore && d < bestDist)) {
+                bestScore = score;
+                bestDist = d;
+                pick = b;
+            }
+        }
+        if (nCount >= 2 && pick >= 0 && bestScore <= 1) bpObSet(bondMap, c, pick, 2);
+    }
+    // Sulfones, sulfoxides, sulfur dioxide and phosphine oxides: terminal
+    // oxygens on a hypervalent S/P centre are double bonds.
+    for (let s = 0; s < n; s++) {
+        if (els[s] !== 'S' && els[s] !== 'P') continue;
+        let termO = 0;
+        for (let k = 0; k < adj[s].length; k++) {
+            const b = adj[s][k];
+            if (els[b] === 'O' && adj[b].length === 1) termO++;
+        }
+        if (termO === 0) continue;
+        if (els[s] === 'P' && adj[s].length < 3) continue;
+        if (els[s] === 'S' && adj[s].length === 2 && termO < 2) continue;
+        if (els[s] === 'S' && adj[s].length === 3 && termO === 1) {
+            if (ringAtoms[s]) continue;
+        } else if (els[s] === 'S' && termO < 2) {
+            continue;
+        }
+        for (let k = 0; k < adj[s].length; k++) {
+            const b = adj[s][k];
+            if (els[b] === 'O' && adj[b].length === 1) bpObSet(bondMap, s, b, 2);
+        }
+    }
+    // Inline I1: carbonyl C=O. Kept at Open Babel's 1.28 A window: in the
+    // POC82 data several long C=O bonds sit on aromatic rings where the
+    // benchmark truth also keeps the ring bonds at 1.5, and assigning the
+    // carbonyl there would suppress the whole ring.
+    for (let o = 0; o < n; o++) {
+        if (els[o] !== 'O' || adj[o].length !== 1) continue;
+        const c = adj[o][0];
+        if (els[c] !== 'C' || adj[c].length < 3) continue;
+        if (bpObHasOrder(o, 2, adj, bondMap)) continue;
+        const ang = bpObAvgAngle(atoms, c, adj);
+        if (ang > 115 && ang < 150 && dist(c, o) < 1.28) bpObSet(bondMap, c, o, 2);
+    }
+    // Inline I2: thione C=S.
+    for (let s = 0; s < n; s++) {
+        if (els[s] !== 'S' || adj[s].length !== 1) continue;
+        const c = adj[s][0];
+        if (els[c] !== 'C' || adj[c].length < 3) continue;
+        if (bpObHasOrder(s, 2, adj, bondMap)) continue;
+        const ang = bpObAvgAngle(atoms, c, adj);
+        if (ang > 115 && ang < 150 && dist(c, s) < 1.72) bpObSet(bondMap, c, s, 2);
+    }
+    // Inline I3: isocyanate/isothiocyanate O/S=C=N.
+    for (let a = 0; a < n; a++) {
+        if ((els[a] !== 'O' && els[a] !== 'S') || adj[a].length !== 1) continue;
+        const c = adj[a][0];
+        if (els[c] !== 'C' || adj[c].length !== 2) continue;
+        let nn = -1;
+        for (let k = 0; k < adj[c].length; k++) {
+            if (adj[c][k] !== a) nn = adj[c][k];
+        }
+        if (nn < 0 || els[nn] !== 'N' || adj[nn].length !== 2) continue;
+        const ang = bpObAvgAngle(atoms, c, adj);
+        const d1 = dist(a, c);
+        const d2 = dist(c, nn);
+        const ok1 = els[a] === 'O' ? d1 < 1.28 : d1 < 1.72;
+        if (ang > 150 && ok1 && d2 < 1.34) {
+            bpObSet(bondMap, a, c, 2);
+            bpObSet(bondMap, c, nn, 2);
+        }
+    }
+    // Inline I4: oxime C=N-O.
+    for (let nn = 0; nn < n; nn++) {
+        if (els[nn] !== 'N' || adj[nn].length !== 2) continue;
+        let oo = -1;
+        let cc = -1;
+        for (let k = 0; k < adj[nn].length; k++) {
+            const b = adj[nn][k];
+            if (els[b] === 'O' && adj[b].length === 2) oo = b;
+            if (els[b] === 'C' && adj[b].length >= 3) cc = b;
+        }
+        if (oo < 0 || cc < 0) continue;
+        if (bpObHasNonSingle(cc, adj, bondMap)) continue;
+        const ang = bpObAvgAngle(atoms, nn, adj);
+        if (ang > 110 && ang < 150 && dist(cc, nn) < 1.4) bpObSet(bondMap, cc, nn, 2);
+    }
+    // Inline I5: pyridine N-oxide / amine oxide. Charges are internal to this
+    // pass (the public formal-charge derivation below stays the extension's
+    // existing model); they let the aromaticity model treat N+ as 6 pi.
+    for (let o = 0; o < n; o++) {
+        if (els[o] !== 'O' || adj[o].length !== 1) continue;
+        const nn = adj[o][0];
+        if (els[nn] !== 'N' || adj[nn].length !== 3 || !sixRing[nn]) continue;
+        const ang = bpObAvgAngle(atoms, nn, adj);
+        if (ang > 110 && ang < 150 && dist(nn, o) < 1.35) {
+            chg[nn] = 1;
+            chg[o] = -1;
+        }
+    }
+}
+
+/**
+ * Open Babel's NeedsDoubleBond predicate, for the neutral atoms the new pass
+ * models. It answers whether an atom in an aromatic ring still needs one
+ * Kekule double bond.
+ */
+function bpObNeedsDouble(i: number, atoms: Atom[], adj: number[][], bondMap: Map<number, Map<number, number>>, arBondSet: Set<number>, arAtoms: Uint8Array, chg: number[]): boolean {
+    if (!arAtoms[i]) return false;
+    const el = bpNorm(atoms[i].element);
+    const charge = chg[i] || 0;
+    const nbrs = adj[i];
+    for (let k = 0; k < nbrs.length; k++) {
+        const b = nbrs[k];
+        const key = bpObKey(i, b);
+        if (arBondSet.has(key)) continue;
+        const o = bpObGet(bondMap, i, b);
+        if (o <= 1) continue;
+        if (o === 2) {
+            if (el === 'N' && charge === 0 && nbrs.length === 3) return true;
+            if (el === 'S' && charge === 0 && nbrs.length === 4 && bpObValence(i, adj, bondMap) < 6) return true;
+            return false;
+        }
+        return false;
+    }
+    const deg = nbrs.length;
+    if (el === 'C') {
+        if (deg === 3 && (charge === 1 || charge === -1)) return false;
+        return true;
+    }
+    if (el === 'B' || el === 'N' || el === 'P') {
+        if (charge === 0) {
+            if (deg === 3 || deg > 4) return false;
+        } else if (charge === -1) {
+            if (deg === 2) return false;
+        } else if (charge === 1) {
+            if (deg > 3) return false;
+        }
+        return true;
+    }
+    if (el === 'O' || el === 'S' || el === 'Se') {
+        if (charge === 0) {
+            if (deg === 2 || deg === 4 || deg > 5) return false;
+        } else if (charge === 1 || charge === -1) {
+            if (deg === 3 || deg === 5 || deg > 6) return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+/** Decrement the remaining-degree count of the neighbours of one atom. */
+function bpObKekuleUpdateDeg(ref: number, need: Uint8Array, degNeed: Int32Array, stack: number[], adj: number[][], arBondSet: Set<number>): void {
+    const nbrs = adj[ref];
+    for (let k = 0; k < nbrs.length; k++) {
+        const nb = nbrs[k];
+        if (!arBondSet.has(bpObKey(ref, nb))) continue;
+        if (!need[nb]) continue;
+        degNeed[nb]--;
+        if (degNeed[nb] === 1) stack.push(nb);
+    }
+}
+
+/** Alternating double/single path search used by the Kekule backtracker. */
+function bpObKekuleFindPath(start: number, isDouble: boolean, visited: Uint8Array, need: Uint8Array, kekuleSystem: Uint8Array, doubleSet: Set<number>, adj: number[][], arBondSet: Set<number>, path: number[], budget: { calls: number }): boolean {
+    budget.calls++;
+    if (budget.calls > OB_KEKULE_LIMIT) return false;
+    if (need[start]) return true;
+    visited[start] = 1;
+    const nbrs = adj[start];
+    for (let k = 0; k < nbrs.length; k++) {
+        const nb = nbrs[k];
+        const key = bpObKey(start, nb);
+        if (!arBondSet.has(key)) continue;
+        if (!kekuleSystem[nb]) continue;
+        if (doubleSet.has(key) === isDouble) {
+            if (visited[nb]) continue;
+            if (bpObKekuleFindPath(nb, !isDouble, visited, need, kekuleSystem, doubleSet, adj, arBondSet, path, budget)) {
+                path.push(nb);
+                return true;
+            }
+        }
+    }
+    visited[start] = 0;
+    return false;
+}
+
+/**
+ * Greedy matching plus augmenting-path backtracking, following Open Babel's
+ * OBKekulize semantics. It returns the bonds made double and the atoms still
+ * unmatched when the aromatic component has no valid Kekule form.
+ */
+function bpObKekuleMatch(n: number, atoms: Atom[], adj: number[][], bondMap: Map<number, Map<number, number>>, arBondSet: Set<number>, arAtoms: Uint8Array, chg: number[]): {
+    doubleSet: Set<number>;
+    unmatched: number[];
+} {
+    const need = new Uint8Array(n);
+    const degNeed = new Int32Array(n);
+    const needList: number[] = [];
+    for (let i = 0; i < n; i++) {
+        need[i] = bpObNeedsDouble(i, atoms, adj, bondMap, arBondSet, arAtoms, chg) ? 1 : 0;
+        if (need[i]) needList.push(i);
+    }
+    const initialNeed = new Uint8Array(n);
+    for (let i = 0; i < n; i++) initialNeed[i] = need[i];
+    for (let k = 0; k < needList.length; k++) {
+        const i = needList[k];
+        let d = 0;
+        const nbrs = adj[i];
+        for (let q = 0; q < nbrs.length; q++) {
+            if (arBondSet.has(bpObKey(i, nbrs[q])) && need[nbrs[q]]) d++;
+        }
+        degNeed[i] = d;
+    }
+    const stack: number[] = [];
+    for (let k = 0; k < needList.length; k++) {
+        if (degNeed[needList[k]] === 1) stack.push(needList[k]);
+    }
+    let remaining = needList.length;
+    const doubleSet = new Set<number>();
+    let finished = false;
+    while (true) {
+        while (stack.length > 0) {
+            const a = stack.pop() as number;
+            if (!need[a]) continue;
+            let b = -1;
+            const na = adj[a];
+            for (let k = 0; k < na.length; k++) {
+                const nb = na[k];
+                if (arBondSet.has(bpObKey(a, nb)) && need[nb]) {
+                    b = nb;
+                    break;
+                }
+            }
+            if (b < 0) continue;
+            doubleSet.add(bpObKey(a, b));
+            need[a] = 0;
+            need[b] = 0;
+            remaining -= 2;
+            bpObKekuleUpdateDeg(b, need, degNeed, stack, adj, arBondSet);
+        }
+        if (remaining === 0) {
+            finished = true;
+            break;
+        }
+        let pick = -1;
+        for (let i = 0; i < n; i++) {
+            if (need[i] && degNeed[i] === 2) {
+                pick = i;
+                break;
+            }
+        }
+        if (pick < 0) {
+            for (let i = 0; i < n; i++) {
+                if (need[i] && degNeed[i] > 2) {
+                    pick = i;
+                    break;
+                }
+            }
+        }
+        if (pick < 0) break;
+        let mate = -1;
+        const np = adj[pick];
+        for (let k = 0; k < np.length; k++) {
+            const nb = np[k];
+            if (arBondSet.has(bpObKey(pick, nb)) && need[nb]) {
+                mate = nb;
+                break;
+            }
+        }
+        if (mate < 0) break;
+        doubleSet.add(bpObKey(pick, mate));
+        need[pick] = 0;
+        need[mate] = 0;
+        remaining -= 2;
+        bpObKekuleUpdateDeg(pick, need, degNeed, stack, adj, arBondSet);
+        bpObKekuleUpdateDeg(mate, need, degNeed, stack, adj, arBondSet);
+    }
+    if (!finished && remaining > 0) {
+        const count = remaining;
+        const remList: number[] = [];
+        for (let i = 0; i < n; i++) if (need[i]) remList.push(i);
+        let handled = 0;
+        for (let r = 0; r < remList.length; r++) {
+            const idx = remList[r];
+            if (!need[idx]) continue;
+            handled++;
+            if (handled === count) break;
+            need[idx] = 0;
+            const visited = new Uint8Array(n);
+            const path: number[] = [];
+            const budget = { calls: 0 };
+            if (!bpObKekuleFindPath(idx, false, visited, need, initialNeed, doubleSet, adj, arBondSet, path, budget)) {
+                need[idx] = 1;
+                continue;
+            }
+            handled++;
+            path.push(idx);
+            need[path[0]] = 0;
+            for (let k = 0; k < path.length - 1; k++) {
+                const key = bpObKey(path[k], path[k + 1]);
+                if (k % 2 === 0) doubleSet.add(key);
+                else doubleSet.delete(key);
+            }
+        }
+        finished = true;
+        for (let i = 0; i < n; i++) {
+            if (need[i]) {
+                finished = false;
+                break;
+            }
+        }
+    }
+    const unmatched: number[] = [];
+    for (let i = 0; i < n; i++) if (need[i]) unmatched.push(i);
+    return { doubleSet: doubleSet, unmatched: unmatched };
+}
+
+/**
+ * Pass 5 plus Kekulization. A candidate ring is marked aromatic when every
+ * ring atom is sp2 and carries no existing double or triple bond. Rings that
+ * cannot be Kekulized (an odd number of atoms requiring a double bond, for
+ * example) are removed from the aromatic set and left to Pass 6, instead of
+ * leaving a partially kekulized ring.
+ */
+function bpObPass5Kekule(atoms: Atom[], adj: number[][], bondMap: Map<number, Map<number, number>>, hyb: number[], cycles: number[][], chg: number[]): void {
+    const n = atoms.length;
+    let active: number[][] = [];
+    for (let c = 0; c < cycles.length; c++) {
+        const ring = cycles[c];
+        const L = ring.length;
+        if (L < 5 || L > 7) continue;
+        let typed = false;
+        for (let k = 0; k < L; k++) {
+            const a = ring[k];
+            if (hyb[a] !== 2 || bpObHasOrder(a, 2, adj, bondMap) || bpObHasOrder(a, 3, adj, bondMap)) {
+                typed = true;
+                break;
+            }
+        }
+        if (!typed) active.push(ring);
+    }
+    if (active.length === 0) return;
+    let lastArBondSet: Set<number> = new Set<number>();
+    let lastDoubleSet: Set<number> = new Set<number>();
+    for (let round = 0; round < cycles.length + 2; round++) {
+        const arBondSet = new Set<number>();
+        const arAtoms = new Uint8Array(n);
+        for (let c = 0; c < active.length; c++) {
+            const ring = active[c];
+            const L = ring.length;
+            for (let k = 0; k < L; k++) {
+                const a = ring[k];
+                const b = ring[(k + 1) % L];
+                arBondSet.add(bpObKey(a, b));
+                arAtoms[a] = 1;
+                arAtoms[b] = 1;
+            }
+        }
+        lastArBondSet = arBondSet;
+        const match = bpObKekuleMatch(n, atoms, adj, bondMap, arBondSet, arAtoms, chg);
+        lastDoubleSet = match.doubleSet;
+        if (match.unmatched.length === 0) break;
+        const bad = new Uint8Array(n);
+        for (let k = 0; k < match.unmatched.length; k++) bad[match.unmatched[k]] = 1;
+        const next: number[][] = [];
+        for (let c = 0; c < active.length; c++) {
+            const ring = active[c];
+            let hit = false;
+            for (let k = 0; k < ring.length; k++) {
+                if (bad[ring[k]]) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) next.push(ring);
+        }
+        if (next.length === active.length) break;
+        active = next;
+        if (active.length === 0) {
+            lastArBondSet = new Set<number>();
+            lastDoubleSet = new Set<number>();
+            break;
+        }
+    }
+    lastArBondSet.forEach(function (key) {
+        const i = Math.floor(key / 100000);
+        const j = key % 100000;
+        bpObSet(bondMap, i, j, lastDoubleSet.has(key) ? 2 : 1);
+    });
+}
+
+/**
+ * Pass 6: assign remaining triple and double bonds in Open Babel's
+ * electronegativity/shortest-bond order, using the Kekule orders left by
+ * Pass 5 (not the final 1.5 aromatic view).
+ */
+function bpObPass6(atoms: Atom[], adj: number[][], bondMap: Map<number, Map<number, number>>, hyb: number[], ringAtoms: Uint8Array, chg: number[]): void {
+    const n = atoms.length;
+    const els: string[] = new Array(n);
+    for (let i = 0; i < n; i++) els[i] = bpNorm(atoms[i].element);
+    const order: number[] = [];
+    const keys: number[] = new Array(n);
+    for (let i = 0; i < n; i++) {
+        order.push(i);
+        let shortest = 100000;
+        for (let k = 0; k < adj[i].length; k++) {
+            const b = adj[i][k];
+            if (els[b] === 'H') continue;
+            const d = bpDist(atoms[i], atoms[b]);
+            if (d < shortest) shortest = d;
+        }
+        const en = OB_ENEG[els[i]];
+        keys[i] = (en === undefined ? 0 : en) * 1000000 + shortest;
+    }
+    order.sort(function (a, b) {
+        if (keys[a] !== keys[b]) return keys[a] - keys[b];
+        return a - b;
+    });
+    const maxb = function (el: string): number {
+        const v = OB_MAX_BONDS[el];
+        return v === undefined ? 6 : v;
+    };
+    const eneg = function (el: string): number {
+        const v = OB_ENEG[el];
+        return v === undefined ? 0 : v;
+    };
+    const corrRad = function (el: string, h: number): number {
+        const r = OB_COV_R[el];
+        const rad = r === undefined ? 1.6 : r;
+        if (h === 2) return rad * 0.95;
+        if (h === 1) return rad * 0.90;
+        return rad;
+    };
+    for (let oi = 0; oi < order.length; oi++) {
+        const a = order[oi];
+        const degA = adj[a].length;
+        const evA = bpObValence(a, adj, bondMap);
+        // Possible sp atom -> triple bond.
+        if ((hyb[a] === 1 || degA === 1) && evA + 2 <= maxb(els[a])) {
+            if (bpObHasNonSingle(a, adj, bondMap) || (els[a] === 'N' && evA + 2 > 3)) continue;
+            let maxEn = 0;
+            let shortest = 5000;
+            let c = -1;
+            for (let k = 0; k < adj[a].length; k++) {
+                const b = adj[a][k];
+                const evB = bpObValence(b, adj, bondMap);
+                const curEn = eneg(els[b]);
+                const bl = bpDist(atoms[a], atoms[b]);
+                if (!((hyb[b] === 1 || adj[b].length === 1) && evB + 2 <= maxb(els[b]))) continue;
+                if (!(curEn > maxEn || (Math.abs(curEn - maxEn) < 1e-6 && bl < shortest))) continue;
+                if (bpObHasNonSingle(b, adj, bondMap) || (els[b] === 'N' && evB + 2 > 3)) continue;
+                if (degA === 1 || adj[b].length === 1) {
+                    const testLength = corrRad(els[a], hyb[a]) + corrRad(els[b], hyb[b]);
+                    if (bl > 0.9 * testLength) continue;
+                }
+                shortest = bl;
+                maxEn = curEn;
+                c = b;
+            }
+            if (c >= 0) bpObSet(bondMap, a, c, 3);
+            continue;
+        }
+        // Possible sp2 atom -> double bond.
+        if ((hyb[a] === 2 || degA === 1) && evA + 1 <= maxb(els[a])) {
+            if (bpObHasNonSingle(a, adj, bondMap) || (els[a] === 'N' && evA + 1 > 3)) continue;
+            if (ringAtoms[a] && els[a] === 'S' && (chg[a] || 0) === 0) continue;
+            let maxEn = 0;
+            let shortest = 5000;
+            let c = -1;
+            for (let k = 0; k < adj[a].length; k++) {
+                const b = adj[a][k];
+                const evB = bpObValence(b, adj, bondMap);
+                const curEn = eneg(els[b]);
+                const bl = bpDist(atoms[a], atoms[b]);
+                if (!((hyb[b] === 2 || adj[b].length === 1) && evB + 1 <= maxb(els[b]))) continue;
+                if (!bpObIsDoubleGeometry(atoms, a, b, adj, hyb)) continue;
+                if (!(curEn > maxEn || Math.abs(curEn - maxEn) < 1e-6)) continue;
+                if (bpObHasNonSingle(b, adj, bondMap) || (els[b] === 'N' && evB + 1 > 3)) continue;
+                if (ringAtoms[b] && els[b] === 'S' && (chg[b] || 0) === 0) continue;
+                if (degA === 1 || adj[b].length === 1) {
+                    const testLength = corrRad(els[a], hyb[a]) + corrRad(els[b], hyb[b]);
+                    if (bl > 0.93 * testLength) continue;
+                }
+                const diff = shortest - bl;
+                const ringOk = (!ringAtoms[a] || c < 0 || !ringAtoms[c] || ringAtoms[b]) || (ringAtoms[a] && c >= 0 && !ringAtoms[c] && ringAtoms[b]);
+                if (diff > 0.1 || (diff > -0.01 && ringOk)) {
+                    shortest = bl;
+                    maxEn = curEn;
+                    c = b;
+                }
+            }
+            if (c >= 0) bpObSet(bondMap, a, c, 2);
+        }
+    }
+}
+
+/**
+ * Open Babel's aromaticity model: the number of pi electrons an atom may
+ * contribute to a ring. Returns -1 when the atom is not potentially aromatic,
+ * otherwise min*10 + max.
+ */
+function bpObAromModel(i: number, atoms: Atom[], adj: number[][], ringAtoms: Uint8Array, ringBondSet: Set<number>, bondMap: Map<number, Map<number, number>>, chg: number[]): number {
+    if (!ringAtoms[i]) return -1;
+    const el = bpNorm(atoms[i].element);
+    const charge = chg[i] || 0;
+    let val = 0;
+    for (let k = 0; k < adj[i].length; k++) val += bpObGet(bondMap, i, adj[i][k]);
+    const deg = adj[i].length;
+    let exoO = false;
+    let exoOther = false;
+    let exoOMinus = false;
+    for (let k = 0; k < adj[i].length; k++) {
+        const b = adj[i][k];
+        const key = bpObKey(i, b);
+        if (ringBondSet.has(key)) continue;
+        const be = bpNorm(atoms[b].element);
+        if (be === 'O' && (chg[b] || 0) === -1) exoOMinus = true;
+        if (bpObGet(bondMap, i, b) !== 2) continue;
+        if (be === 'O') exoO = true;
+        else if (be !== 'C' && be !== 'H') exoOther = true;
+    }
+    if (el === 'C') {
+        if (charge === 0 && val === 4 && deg === 3) {
+            if (exoO || exoOther) return 0;
+            return 11;
+        }
+        if (charge === 1 && val === 3) {
+            if (deg === 3) return 0;
+            if (deg === 2) return 11;
+        }
+        if (charge === -1 && val === 3) {
+            if (deg === 3) return 22;
+            if (deg === 2) return 11;
+        }
+        return -1;
+    }
+    if (el === 'N' || el === 'P' || el === 'As') {
+        if (charge === 0) {
+            if (val === 3) {
+                if (deg === 3) return 22;
+                if (deg === 2) return 11;
+            } else if (val === 5 && deg === 3) {
+                if (exoO) return 11;
+                if (exoOther) return 22;
+            }
+        } else if (charge === 1) {
+            if (val === 4 && deg === 3) return 11;
+        } else if (charge === -1) {
+            if (val === 2 && deg === 2) return 22;
+        }
+        return -1;
+    }
+    if (el === 'O' || el === 'Se') {
+        if (charge === 0 && val === 2 && deg === 2) return 22;
+        if (charge === 1 && val === 3 && deg === 2) return 11;
+        return -1;
+    }
+    if (el === 'S') {
+        if (charge === 0) {
+            if (val === 2 && deg === 2) return 22;
+            if (val === 4 && deg === 3 && exoO) return 22;
+        } else if (charge === 1 && val === 3) {
+            if (deg === 2) return 11;
+            if (deg === 3 && exoOMinus) return 22;
+        }
+        return -1;
+    }
+    if (el === 'B') {
+        if (charge === 0 && val === 3) {
+            if (deg === 2) return 11;
+            if (deg === 3) return 0;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+/**
+ * Common-valence conservation. After the geometric/aromatic passes, some
+ * atoms can still be left one bond-order unit below a normal neutral valence
+ * (for example a carbon at three bonds joined by a single bond to a nitrogen
+ * at two). This small repair step raises such a single bond to a double only
+ * when both endpoints then reach an allowed normal valence; it never creates
+ * an over-valent or still-under-valent atom and never touches charged
+ * centres. Aromatic rings are already Kekule-valid at this point, so their
+ * atoms are not under-valent and are left alone.
+ */
+function bpObConserveValence(atoms: Atom[], adj: number[][], bondMap: Map<number, Map<number, number>>, chg: number[]): number {
+    const n = atoms.length;
+    const minAllowed: { [key: string]: number } = { H: 1, B: 3, C: 4, N: 3, O: 2, F: 1, Si: 4, P: 3, S: 2, Cl: 1, Br: 1, I: 1 };
+    const maxAllowed: { [key: string]: number } = { H: 1, B: 3, C: 4, N: 3, O: 2, F: 1, Si: 4, P: 5, S: 6, Cl: 1, Br: 1, I: 1 };
+    const val: number[] = new Array(n);
+    const lo: number[] = new Array(n);
+    const hi: number[] = new Array(n);
+    for (let i = 0; i < n; i++) {
+        const el = bpNorm(atoms[i].element);
+        const loV = minAllowed[el];
+        const hiV = maxAllowed[el];
+        lo[i] = loV === undefined ? -1 : loV;
+        hi[i] = hiV === undefined ? -1 : hiV;
+        val[i] = bpObValence(i, adj, bondMap);
+    }
+    let changed = 0;
+    for (let round = 0; round < n + 2; round++) {
+        let did = false;
+        for (let i = 0; i < n; i++) {
+            if (lo[i] < 0 || (chg[i] || 0) !== 0 || val[i] !== lo[i] - 1) continue;
+            const nbrs = adj[i];
+            for (let k = 0; k < nbrs.length; k++) {
+                const j = nbrs[k];
+                if (j <= i) continue;
+                if (lo[j] < 0 || (chg[j] || 0) !== 0 || val[j] !== lo[j] - 1) continue;
+                if (bpObGet(bondMap, i, j) !== 1) continue;
+                if (val[i] + 1 < lo[i] || val[i] + 1 > hi[i] || val[j] + 1 < lo[j] || val[j] + 1 > hi[j]) continue;
+                bpObSet(bondMap, i, j, 2);
+                val[i]++;
+                val[j]++;
+                changed++;
+                did = true;
+                break;
+            }
+        }
+        if (!did) break;
+    }
+    return changed;
+}
+
+/** Peel potentially aromatic atoms that have fewer than two aromatic ring neighbours. */
+function bpObAromPropagate(vpa: Uint8Array, adj: number[][], ringBondSet: Set<number>): void {
+    const n = vpa.length;
+    for (let i = 0; i < n; i++) {
+        if (!vpa[i]) continue;
+        let atom = i;
+        while (atom >= 0) {
+            let count = 0;
+            let nextAtom = -1;
+            const nbrs = adj[atom];
+            for (let k = 0; k < nbrs.length; k++) {
+                const nb = nbrs[k];
+                if (ringBondSet.has(bpObKey(atom, nb)) && vpa[nb]) {
+                    count++;
+                    nextAtom = nb;
+                }
+            }
+            if (count >= 2) break;
+            vpa[atom] = 0;
+            atom = count === 1 ? nextAtom : -1;
+        }
+    }
+}
+
+/** Recursive Huckel cycle traversal from Open Babel's aromaticity typer. */
+function bpObAromTraverse(root: number, atom: number, prevKey: number, erMin: number, erMax: number, depth: number, vpa: Uint8Array, vmn: Int32Array, vmx: Int32Array, adj: number[][], ringBondSet: Set<number>, visit: Uint8Array, arSet: Set<number>): boolean {
+    if (atom === root) {
+        for (let e = erMin; e <= erMax; e++) {
+            if (e % 4 === 2 && e > 2) return true;
+        }
+        return false;
+    }
+    if (depth === 0 || !vpa[atom] || visit[atom]) return false;
+    depth--;
+    erMin += vmn[atom];
+    erMax += vmx[atom];
+    visit[atom] = 1;
+    let result = false;
+    const nbrs = adj[atom];
+    for (let k = 0; k < nbrs.length; k++) {
+        const nb = nbrs[k];
+        const key = bpObKey(atom, nb);
+        if (key === prevKey) continue;
+        if (!ringBondSet.has(key)) continue;
+        if (!vpa[nb]) continue;
+        if (bpObAromTraverse(root, nb, key, erMin, erMax, depth, vpa, vmn, vmx, adj, ringBondSet, visit, arSet)) {
+            arSet.add(key);
+            result = true;
+        }
+    }
+    visit[atom] = 0;
+    return result;
+}
+
+/**
+ * Final aromaticity flags (OBAromaticTyper). Every ring atom is tried as a
+ * root; this matched Open Babel's final MOL2 aromatic set on all POC82
+ * systems. The result is the set of bonds the output maps to order 1.5.
+ */
+function bpObAromaticFlags(n: number, atoms: Atom[], adj: number[][], ringAtoms: Uint8Array, ringBondSet: Set<number>, bondMap: Map<number, Map<number, number>>, chg: number[]): Set<number> {
+    const vpa = new Uint8Array(n);
+    const vmn = new Int32Array(n);
+    const vmx = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+        const code = bpObAromModel(i, atoms, adj, ringAtoms, ringBondSet, bondMap, chg);
+        if (code >= 0) {
+            vpa[i] = 1;
+            vmn[i] = Math.floor(code / 10);
+            vmx[i] = code % 10;
+        }
+    }
+    bpObAromPropagate(vpa, adj, ringBondSet);
+    const arSet = new Set<number>();
+    const visit = new Uint8Array(n);
+    for (let r = 0; r < n; r++) {
+        if (!vpa[r]) continue;
+        let skip = false;
+        const nr = adj[r];
+        for (let a = 0; a < nr.length && !skip; a++) {
+            const na = nr[a];
+            if (!ringBondSet.has(bpObKey(r, na)) || !vpa[na]) continue;
+            const nna = adj[na];
+            for (let b = 0; b < nna.length; b++) {
+                const nb = nna[b];
+                if (nb === r) continue;
+                if (!ringBondSet.has(bpObKey(na, nb)) || !vpa[nb]) continue;
+                for (let q = 0; q < nr.length; q++) {
+                    if (nr[q] === nb) {
+                        skip = true;
+                        break;
+                    }
+                }
+                if (skip) break;
+            }
+        }
+        if (skip) continue;
+        for (let k = 0; k < nr.length; k++) {
+            const nb = nr[k];
+            const key = bpObKey(r, nb);
+            if (!ringBondSet.has(key)) continue;
+            if (bpObAromTraverse(r, nb, key, vmn[r], vmx[r], 13, vpa, vmn, vmx, adj, ringBondSet, visit, arSet)) {
+                arSet.add(key);
+            }
+        }
+    }
+    return arSet;
+}
+
+/** Whether every non-ghost element is covered by the new order pass. */
+function bpObSupported(atoms: Atom[]): boolean {
+    for (let i = 0; i < atoms.length; i++) {
+        const el = bpNorm(atoms[i].element);
+        if (el === 'X') continue;
+        if (OB_SUPPORTED[el] !== 1) return false;
+    }
+    return true;
+}
+
+/**
+ * Run the full Open Babel-style order pipeline over the existing
+ * connectivity. Only bond orders are changed; the edge set is never edited.
+ * Returns false when the structure is unsupported or cannot be processed,
+ * leaving the caller to fall back to the legacy pipeline.
+ */
+function bpObAssignOrders(atoms: Atom[], bondMap: Map<number, Map<number, number>>): boolean {
+    const n = atoms.length;
+    if (n === 0) return true;
+    if (n > OB_MAX_ATOMS) return false;
+    if (!bpObSupported(atoms)) return false;
+    const adj: number[][] = new Array(n);
+    const adjE: number[][] = new Array(n);
+    for (let i = 0; i < n; i++) {
+        adj[i] = [];
+        adjE[i] = [];
+    }
+    const edgeU: number[] = [];
+    const edgeV: number[] = [];
+    for (let i = 0; i < n; i++) {
+        const nb = bondMap.get(i);
+        if (!nb) continue;
+        const js: number[] = [];
+        nb.forEach(function (o: number, j: number) {
+            if (j > i) js.push(j);
+        });
+        js.sort(function (a: number, b: number) {
+            return a - b;
+        });
+        for (let k = 0; k < js.length; k++) {
+            const j = js[k];
+            const e = edgeU.length;
+            edgeU.push(i);
+            edgeV.push(j);
+            adj[i].push(j);
+            adj[j].push(i);
+            adjE[i].push(e);
+            adjE[j].push(e);
+        }
+    }
+    for (let i = 0; i < n; i++) {
+        const nb = bondMap.get(i);
+        if (nb) {
+            nb.forEach(function (o: number, j: number) {
+                nb.set(j, 1);
+            });
+        }
+    }
+    if (edgeU.length === 0) return true;
+    const br = bpObBridges(n, edgeU, edgeV, adjE);
+    const ringBondSet = new Set<number>();
+    for (let e = 0; e < edgeU.length; e++) {
+        if (!br.isBridge[e]) ringBondSet.add(bpObKey(edgeU[e], edgeV[e]));
+    }
+    const cycles = bpObSmallCycles(n, adjE, edgeU, edgeV, br.isBridge);
+    const sixRing = new Uint8Array(n);
+    for (let c = 0; c < cycles.length; c++) {
+        const ring = cycles[c];
+        if (ring.length !== 6) continue;
+        for (let k = 0; k < ring.length; k++) sixRing[ring[k]] = 1;
+    }
+    const chg: number[] = new Array(n);
+    for (let i = 0; i < n; i++) chg[i] = 0;
+    const hyb = bpObPass123(atoms, adj, br.ringAtoms, cycles);
+    bpObPass4(atoms, adj, bondMap, hyb, br.ringAtoms, chg, sixRing);
+    bpObPass5Kekule(atoms, adj, bondMap, hyb, cycles, chg);
+    bpObPass6(atoms, adj, bondMap, hyb, br.ringAtoms, chg);
+    bpObConserveValence(atoms, adj, bondMap, chg);
+    const arSet = bpObAromaticFlags(n, atoms, adj, br.ringAtoms, ringBondSet, bondMap, chg);
+    for (let e = 0; e < edgeU.length; e++) {
+        const i = edgeU[e];
+        const j = edgeV[e];
+        const key = bpObKey(i, j);
+        let o: number;
+        if (arSet.has(key)) o = 1.5;
+        else o = Math.round(bpObGet(bondMap, i, j));
+        if (o !== 1 && o !== 1.5 && o !== 2 && o !== 3) return false;
+        bpObSet(bondMap, i, j, o);
+    }
+    return true;
+}
+
+/** Package the new pass's orders into the public PerceptionResult shape. */
+function bpObCollect(atoms: Atom[], bondMap: Map<number, Map<number, number>>, options: PerceptionOptions): PerceptionResult {
+    const n = atoms.length;
+    const diagnostics: PerceptionDiagnostics = {
+        offValence: [],
+        repairable: 0,
+        solved: 0,
+        approximate: 0,
+        declined: 0,
+        declinedByCombos: 0,
+        declinedByWork: 0,
+        rolledBack: 0,
+        restoredBonds: 0,
+        refinedBonds: 0,
+        relaxSkipped: false,
+        oversizeComponents: 0,
+        chargeKnown: typeof options.charge === 'number'
+    };
+    const wantExtras = options.extras === true;
+    const maxSolver = options.maxSolverAtoms === undefined ? MAX_SOLVER_ATOMS : options.maxSolverAtoms;
+    if (wantExtras) {
+        const comps = bpComponents(bondMap, n);
+        for (let c = 0; c < comps.length; c++) {
+            if (comps[c].length > maxSolver) {
+                diagnostics.oversizeComponents++;
+                continue;
+            }
+            if (bpHasViolation(bondMap, atoms, comps[c])) diagnostics.repairable++;
+        }
+    }
+    const bonds: Bond[] = [];
+    const charges: (number | null)[] = new Array(n);
+    for (let i = 0; i < n; i++) charges[i] = null;
+    const off = wantExtras ? new Set<number>() : null;
+    bondMap.forEach(function (neighbors: Map<number, number>, i: number) {
+        let valence = 0;
+        neighbors.forEach(function (order: number, j: number) {
+            valence += order;
+            if (i < j) bonds.push({ atom1: i, atom2: j, order: order });
+        });
+        const z = bpZOf(atoms[i].element);
+        if (off !== null && bpValenceGap(z, valence, bpCeiling(atoms[i].element)) > 1e-6) {
+            off.add(i);
+        }
+        charges[i] = bpAtomicCharge(z, valence, neighbors.size);
+    });
+    if (off !== null) {
+        off.forEach(function (i: number) {
+            diagnostics.offValence.push(i);
+        });
+        diagnostics.offValence.sort(function (a: number, b: number) {
+            return a - b;
+        });
+    }
+    bonds.sort(function (a: Bond, b: Bond) {
+        return a.atom1 - b.atom1 || a.atom2 - b.atom2;
+    });
+    return { bonds: bonds, charges: charges, diagnostics: diagnostics };
+}
+
 /**
  * Perceive bonds, orders and formal charges for a bare coordinate set.
  *
+ * The default path runs the Open Babel-style order pipeline over the existing
+ * connectivity. The old geometric/valence pipeline is retained as
+ * bpLegacyPerceiveBonds and is used when the caller asks for the legacy
+ * solver (solve: true), when a nonzero total charge is supplied (the new pass
+ * is neutral-valence based; the legacy solver is charge-aware), or for any
+ * connected component that contains an element the new pass does not model,
+ * is larger than the new pass's safety limit, or fails in the new pass.
+ * Unsupported components therefore fall back independently, which keeps a
+ * mixed metal/organic structure consistent between host and webview. Both
+ * paths share the ghost handling, the formal-charge derivation and the
+ * diagnostics shape.
+ */
+export function perceiveBonds(rawAtoms: Atom[], opts?: PerceptionOptions): PerceptionResult {
+    const options = opts || {};
+    if (options.solve === true) return bpLegacyPerceiveBonds(rawAtoms, opts);
+    const atoms = bpGhostView(rawAtoms);
+    const n = atoms.length;
+    const chargeGiven = typeof options.charge === 'number' && options.charge !== 0;
+    if (!chargeGiven && n > 0 && n <= OB_MAX_ATOMS && bpObSupported(atoms)) {
+        try {
+            const bondMap = bpConnectivity(atoms);
+            if (bpObAssignOrders(atoms, bondMap)) {
+                return bpObCollect(atoms, bondMap, options);
+            }
+        } catch (e) {
+            // Fall through to the component path below; a failure affecting
+            // only one component should not force the whole structure back to
+            // the legacy pipeline.
+        }
+    }
+    // Component-level fallback. Supported components still use the new pass;
+    // unsupported or oversized ones use the legacy backup. This is what keeps
+    // host and webview consistent when a structure mixes components (for
+    // example, an organic ligand with a metal ion or a large protein chain).
+    const allMap = bpConnectivity(atoms);
+    const comps = bpComponents(allMap, n);
+    const outMap: Map<number, Map<number, number>> = new Map();
+    allMap.forEach(function (nb: Map<number, number>, i: number) {
+        if (nb.size === 0) return;
+        const cp = new Map<number, number>();
+        nb.forEach(function (o: number, j: number) {
+            cp.set(j, o);
+        });
+        outMap.set(i, cp);
+    });
+    const localOf: number[] = new Array(n);
+    for (let i = 0; i < n; i++) localOf[i] = -1;
+    for (let c = 0; c < comps.length; c++) {
+        const comp = comps[c];
+        const subAtoms: Atom[] = new Array(comp.length);
+        for (let k = 0; k < comp.length; k++) {
+            subAtoms[k] = atoms[comp[k]];
+            localOf[comp[k]] = k;
+        }
+        const localMap: Map<number, Map<number, number>> = new Map();
+        for (let k = 0; k < comp.length; k++) {
+            const gi = comp[k];
+            const nb = allMap.get(gi);
+            if (!nb) continue;
+            const lm = new Map<number, number>();
+            nb.forEach(function (o: number, gj: number) {
+                const lj = localOf[gj];
+                if (lj >= 0) lm.set(lj, o);
+            });
+            if (lm.size > 0) localMap.set(k, lm);
+        }
+        let done = false;
+        if (!(chargeGiven && comp.length === n) && comp.length <= OB_MAX_ATOMS && bpObSupported(subAtoms)) {
+            try {
+                if (bpObAssignOrders(subAtoms, localMap)) {
+                    localMap.forEach(function (nb: Map<number, number>, li: number) {
+                        nb.forEach(function (o: number, lj: number) {
+                            if (li < lj) {
+                                const gi = comp[li];
+                                const gj = comp[lj];
+                                if (!outMap.has(gi)) outMap.set(gi, new Map<number, number>());
+                                if (!outMap.has(gj)) outMap.set(gj, new Map<number, number>());
+                                bpObSet(outMap, gi, gj, o);
+                            }
+                        });
+                    });
+                    done = true;
+                }
+            } catch (e) {
+                done = false;
+            }
+        }
+        if (!done) {
+            for (let k = 0; k < comp.length; k++) outMap.delete(comp[k]);
+            const subOpt = (comp.length === n && typeof options.charge === 'number') ? { charge: options.charge } : undefined;
+            const leg = bpLegacyPerceiveBonds(subAtoms, subOpt);
+            for (let b = 0; b < leg.bonds.length; b++) {
+                const lb = leg.bonds[b];
+                const gi = comp[lb.atom1];
+                const gj = comp[lb.atom2];
+                if (gi === undefined || gj === undefined) continue;
+                if (!outMap.has(gi)) outMap.set(gi, new Map<number, number>());
+                if (!outMap.has(gj)) outMap.set(gj, new Map<number, number>());
+                bpObSet(outMap, gi, gj, lb.order);
+            }
+        }
+        for (let k = 0; k < comp.length; k++) localOf[comp[k]] = -1;
+    }
+    return bpObCollect(atoms, outMap, options);
+}
+
+/**
+ * Legacy backup: the geometric/valence order pipeline used before the
+ * Open Babel-style pass became the default.
+ *
  * The geometric check runs first — the element-pair length table, the order
- * snap, and the local relaxation — and is what runs by default; its result
- * stands untouched unless the valence check is asked for. That check is
+ * snap, and the local relaxation — and its result stands untouched unless the
+ * valence check is asked for. That check is
  * offered only the connected components that still hold an atom off its
  * allowed valence, and only a solution that passes every check replaces what
  * the geometry produced.
@@ -2401,7 +3935,7 @@ function bpGhostView(rawAtoms: Atom[]): Atom[] {
  * pass, so it ends up with no bond and every other atom's bonds are exactly
  * what they would be without it (see `bpGhostView`).
  */
-export function perceiveBonds(rawAtoms: Atom[], opts?: PerceptionOptions): PerceptionResult {
+function bpLegacyPerceiveBonds(rawAtoms: Atom[], opts?: PerceptionOptions): PerceptionResult {
     const atoms = bpGhostView(rawAtoms);
     const options = opts || {};
     const n = atoms.length;
@@ -2628,6 +4162,13 @@ const MODULE_FUNCTIONS: Array<(...args: never[]) => unknown> = [
     bpSupportedOrder, bpSpecDev, bpRefineValences,
     bpComponents, bpHasViolation, bpSolveComponent,
     bpGhostView,
+    bpObKey, bpObGet, bpObSet, bpObAngle, bpObAvgAngle, bpObTorsion,
+    bpObIsDoubleGeometry, bpObHasOrder, bpObHasNonSingle, bpObValence,
+    bpObBridges, bpObCycleKey, bpObSmallCycles, bpObPass123, bpObPass4,
+    bpObNeedsDouble, bpObKekuleUpdateDeg, bpObKekuleFindPath, bpObKekuleMatch,
+    bpObPass5Kekule, bpObPass6, bpObAromModel, bpObAromPropagate,
+    bpObAromTraverse, bpObAromaticFlags, bpObConserveValence, bpObSupported, bpObAssignOrders,
+    bpObCollect, bpLegacyPerceiveBonds,
     perceiveBonds
 ];
 
@@ -2635,7 +4176,9 @@ const MODULE_FUNCTIONS: Array<(...args: never[]) => unknown> = [
 const MODULE_CONSTANTS: string[] = [
     'COV_R', 'PAIR_CUT', 'SPECS', 'CEIL', 'TERMINAL', 'Z_OF', 'METALS', 'VALENCE',
     'FALLBACK_VALENCE', 'OUTER_E', 'MAX_RELAX_ATOMS', 'MAX_SOLVER_ATOMS',
-    'MAX_COMBOS', 'MAX_COMBO_WORK', 'MAX_SHED_BONDS', 'MIN_BOND_DISTANCE'
+    'MAX_COMBOS', 'MAX_COMBO_WORK', 'MAX_SHED_BONDS', 'MIN_BOND_DISTANCE',
+    'OB_ENEG', 'OB_COV_R', 'OB_MAX_BONDS', 'OB_SUPPORTED', 'OB_MAX_ATOMS',
+    'OB_KEKULE_LIMIT'
 ];
 
 /**
@@ -2697,6 +4240,12 @@ export const BOND_PERCEPTION_SOURCE: string = (function buildSource(): string {
     parts.push('var MAX_COMBO_WORK=' + MAX_COMBO_WORK + ';');
     parts.push('var MAX_SHED_BONDS=' + MAX_SHED_BONDS + ';');
     parts.push('var MIN_BOND_DISTANCE=' + MIN_BOND_DISTANCE + ';');
+    parts.push('var OB_ENEG=' + JSON.stringify(OB_ENEG) + ';');
+    parts.push('var OB_COV_R=' + JSON.stringify(OB_COV_R) + ';');
+    parts.push('var OB_MAX_BONDS=' + JSON.stringify(OB_MAX_BONDS) + ';');
+    parts.push('var OB_SUPPORTED=' + JSON.stringify(OB_SUPPORTED) + ';');
+    parts.push('var OB_MAX_ATOMS=' + OB_MAX_ATOMS + ';');
+    parts.push('var OB_KEKULE_LIMIT=' + OB_KEKULE_LIMIT + ';');
     // Every name the emitted functions reference has to be declared in the
     // same scope: the constants emitted above or one of the functions in
     // MODULE_FUNCTIONS. A missing entry would become a free variable in the
@@ -2768,5 +4317,22 @@ export const __internals = {
     aromaticRing: bpAromaticRing,
     atomicCharge: bpAtomicCharge,
     specDev: bpSpecDev,
-    specList: bpSpecList
+    specList: bpSpecList,
+    legacyPerceiveBonds: bpLegacyPerceiveBonds,
+    obAssignOrders: bpObAssignOrders,
+    obAromaticFlags: bpObAromaticFlags,
+    obPass5Kekule: bpObPass5Kekule,
+    obBridges: bpObBridges,
+    obSmallCycles: bpObSmallCycles,
+    obPass123: bpObPass123,
+    obPass4: bpObPass4,
+    obPass6: bpObPass6,
+    obKekuleMatch: bpObKekuleMatch,
+    obAromModel: bpObAromModel,
+    obAromPropagate: bpObAromPropagate,
+    obAromTraverse: bpObAromTraverse,
+    obConserveValence: bpObConserveValence,
+    obKey: bpObKey,
+    obGet: bpObGet,
+    obSet: bpObSet
 };
