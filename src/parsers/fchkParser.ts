@@ -1,4 +1,4 @@
-import { Atom, CavitySphere, SolventCavity } from '../types';
+import { Atom, CavitySphere, SolventCavity, OrbitalLevels } from '../types';
 import { elementFromZ } from '../tools/periodicTable';
 import { LogChargeSet, LogEnergy, scrfModelOf } from './logParser';
 
@@ -133,6 +133,25 @@ export interface FchkResult {
     cavity?: SolventCavity;
     /** What the reader had to work around, in the file's own terms. */
     warnings: string[];
+}
+
+/**
+ * The level diagram's view of a checkpoint's orbitals.
+ *
+ * Energies and occupations only: the diagram never needs the coefficient
+ * block, so a document built from a checkpoint carries this beside the
+ * orbitals the surfaces read.
+ */
+export function orbitalLevelsOf(orbitals: FchkOrbitals): OrbitalLevels {
+    return {
+        spins: orbitals.spins.map(s => ({
+            label: s.label,
+            energies: s.energies,
+            occupations: s.occupations,
+            occupied: s.occupied
+        })),
+        closedShell: orbitals.spins.length < 2
+    };
 }
 
 export interface FchkReadOptions {

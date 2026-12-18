@@ -1571,19 +1571,43 @@ function findRings(mol: Mol): number[][] {
 interface RingMaps {
     ring_edge: { [key: string]: number };
     ring_size: number[];
+    /**
+     * The size of the smallest ring that contains both bonds center-nb1 and
+     * center-nb2, for every adjacent pair of bonds in a ring, keyed
+     * "center|min|max". `ring_edge` remembers one ring per bond, so in a fused
+     * or cage system (cubane) two bonds at one atom can be claimed by
+     * different entries of the same face; the pair test then fell back to the
+     * elemental angle (109.5° at a cubane corner whose real angle is 90°),
+     * the angle constraints fought the bond constraints and the relaxation
+     * never converged.
+     */
+    ring_pair: { [key: string]: number };
 }
 
 /**
  * 构建环查询表:
  *   ring_edge["min|max"] = 环索引 (取最小的那个)
  *   ring_size[i]         = 环 i 的原子数
+ *   ring_pair["c|min|max"] = 同时包含 c-nb1 与 c-nb2 的最小环的原子数
  */
 function buildRingMaps(mol: Mol, rings: number[][]): RingMaps {
     void mol;
     const ringEdge: { [key: string]: number } = {};
+    const ringPair: { [key: string]: number } = {};
     const ringSize: number[] = [];
     for (let r = 0; r < rings.length; r++) {
         ringSize.push(rings[r].length);
+        const ring = rings[r];
+        const count = ring.length;
+        for (let i = 0; i < count; i++) {
+            const center = ring[i];
+            const prev = ring[(i + count - 1) % count];
+            const next = ring[(i + 1) % count];
+            const key = center + '|' + Math.min(prev, next) + '|' + Math.max(prev, next);
+            if (ringPair[key] === undefined || count < ringPair[key]) {
+                ringPair[key] = count;
+            }
+        }
     }
     // 按环从小到大处理, 使小环优先占据 ring_edge
     const order: number[] = [];
@@ -1604,7 +1628,7 @@ function buildRingMaps(mol: Mol, rings: number[][]): RingMaps {
             }
         }
     }
-    return { ring_edge: ringEdge, ring_size: ringSize };
+    return { ring_edge: ringEdge, ring_size: ringSize, ring_pair: ringPair };
 }
 
 /** ring_edge / targets 的键: 两端索引较小者在前, 形如 "a|b"。 */
@@ -1703,9 +1727,28 @@ function ringAngleFor(size: number, planarLike: boolean): number | null {
 
 /**
  * 原子 center 上 nb1-center-nb2 的理论键角 (度)。
+ *
+ * `ringPair` 先于单键的 ring_edge 检查: 它回答"这两个键是否在同一个环里",
+ * 而 ring_edge 每根键只记一个环, 稠合/笼状体系里同一个面的两根键可能被记到
+ * 不同的环索引上, 于是本该用环角 (如立方烷的 90°) 的一对键落回元素角
+ * (sp3 的 109.47°), 与键长约束互相拉扯、松弛不收敛。
  */
 function bondAngleAt(mol: Mol, center: number, nb1: number, nb2: number,
-                     ringEdge: { [key: string]: number }, ringSize: number[], hybrid: number): number {
+                     ringEdge: { [key: string]: number }, ringSize: number[], hybrid: number,
+                     ringPair?: { [key: string]: number }): number {
+    if (ringPair) {
+        const pairSize = ringPair[center + '|' + Math.min(nb1, nb2) + '|' + Math.max(nb1, nb2)];
+        if (pairSize !== undefined) {
+            let planarLike = mol.atoms[center].aromatic;
+            if (!planarLike) {
+                planarLike = hybrid === SP2;
+            }
+            const angle = ringAngleFor(pairSize, planarLike);
+            if (angle !== null) {
+                return angle;
+            }
+        }
+    }
     const r1 = ringEdge[ringKey(center, nb1)] === undefined ? -1 : ringEdge[ringKey(center, nb1)];
     const r2 = ringEdge[ringKey(center, nb2)] === undefined ? -1 : ringEdge[ringKey(center, nb2)];
     if (r1 >= 0 && r1 === r2 && r1 < ringSize.length) {
@@ -2135,6 +2178,8 @@ interface PlacementCtx {
     /** 环查询表: 供 1-3 理想距离用 (环内角与开链角不同)。 */
     ringEdge: { [key: string]: number };
     ringSize: number[];
+    /** 同一中心上一对键共享的最小环 (见 RingMaps.ring_pair)。 */
+    ringPair: { [key: string]: number };
     /** 每个原子的杂化类型 (SP3/SP2/SP)。 */
     hybrid: number[];
 }
@@ -2186,7 +2231,8 @@ function placementEnergy(ctx: PlacementCtx, pos: Vec3, curr: number, newIndex: n
         if (elements[newIndex] !== 'H' && !(newTerminal && mol.adj[sib].length === 1)) {
             continue;
         }
-        const angle = bondAngleAt(mol, curr, newIndex, sib, ctx.ringEdge, ctx.ringSize, ctx.hybrid[curr]);
+        const angle = bondAngleAt(mol, curr, newIndex, sib, ctx.ringEdge, ctx.ringSize, ctx.hybrid[curr],
+                                  ctx.ringPair);
         const lSib = bondLength(elements[curr], elements[sib], bond.order);
         const cosv = Math.cos(angle * Math.PI / 180.0);
         const target13 = Math.sqrt(lNew * lNew + lSib * lSib - 2.0 * lNew * lSib * cosv);
@@ -2309,6 +2355,7 @@ function overlapsPlaced(ctx: PlacementCtx, pos: Vec3, index: number, coords: Vec
  */
 function generateCoordinates(mol: Mol, targets: { [key: number]: { [key: string]: number } },
                              ringEdge: { [key: string]: number }, ringSize: number[],
+                             ringPair: { [key: string]: number },
                              opts: SmilesOptions): Vec3[] {
     const n = mol.atoms.length;
     const ctx: PlacementCtx = {
@@ -2318,6 +2365,7 @@ function generateCoordinates(mol: Mol, targets: { [key: number]: { [key: string]
         grid: new SpatialGrid(5.0),
         ringEdge: ringEdge,
         ringSize: ringSize,
+        ringPair: ringPair,
         hybrid: [],
     };
     for (let i = 0; i < n; i++) {
@@ -2510,7 +2558,8 @@ function generateCoordinates(mol: Mol, targets: { [key: number]: { [key: string]
                 continue;
             }
 
-            const angle = bondAngleAt(mol, anchor, index, ref1, ringEdge, ringSize, hybridization[anchor]);
+            const angle = bondAngleAt(mol, anchor, index, ref1, ringEdge, ringSize, hybridization[anchor],
+                                      ctx.ringPair);
             const ref2Coord: Vec3 | null = ref2 >= 0 ? coords[ref2] : null;
 
             let target: number | null = null;
@@ -2605,7 +2654,8 @@ function bondOrderOf(mol: Mol, a: number, b: number): number {
  * [i, j, 0, 刚度, 1, 中心原子] (直线型中心的实时目标)。
  */
 function buildConstraints(mol: Mol, targets: { [key: number]: { [key: string]: number } },
-                          ringEdge: { [key: string]: number }, ringSize: number[]): number[][] {
+                          ringEdge: { [key: string]: number }, ringSize: number[],
+                          ringPair: { [key: string]: number }): number[][] {
     void targets;
     const elements: string[] = [];
     for (let i = 0; i < mol.atoms.length; i++) {
@@ -2646,15 +2696,39 @@ function buildConstraints(mol: Mol, targets: { [key: number]: { [key: string]: n
         if (linear) {
             stiffness = 1.0;
         }
+        // 笼状中心: 重原子邻居两两同环, 且只有一个氢。重原子的角度由笼决定
+        // (立方烷的 C-C-C 是 90°), 氢必须朝笼外、C-C-H 实际约 125°, 对它
+        // 卡 sp3 的 109.47° 只会把氢压进碳里 (旧输出 C-H 0.75-0.90 Å 正是
+        // 这条约束与键长约束对峙的结果)。氢的方向由键长、非键接触与后面的
+        // 定向修复负责。
+        const heavyNb: number[] = [];
+        for (let t = 0; t < degree; t++) {
+            if (elements[neighbors[t]] !== 'H') {
+                heavyNb.push(neighbors[t]);
+            }
+        }
+        let cageCentre = heavyNb.length >= 3 && (degree - heavyNb.length) === 1;
+        for (let x = 0; x < heavyNb.length && cageCentre; x++) {
+            for (let y = x + 1; y < heavyNb.length && cageCentre; y++) {
+                const pair = ringPair[c + '|' + Math.min(heavyNb[x], heavyNb[y]) + '|' +
+                                     Math.max(heavyNb[x], heavyNb[y])];
+                if (pair === undefined) {
+                    cageCentre = false;
+                }
+            }
+        }
         for (let x = 0; x < degree; x++) {
             const a = neighbors[x];
             for (let y = x + 1; y < degree; y++) {
                 const b = neighbors[y];
+                if (cageCentre && (elements[a] === 'H' || elements[b] === 'H')) {
+                    continue;
+                }
                 if (linear) {
                     constraints.push([a, b, 0.0, stiffness, 1, c]);
                     continue;
                 }
-                const angle = bondAngleAt(mol, c, a, b, ringEdge, ringSize, hybridization[c]);
+                const angle = bondAngleAt(mol, c, a, b, ringEdge, ringSize, hybridization[c], ringPair);
                 const la = bondLength(elements[c], elements[a], bondOrderOf(mol, c, a));
                 const lb = bondLength(elements[c], elements[b], bondOrderOf(mol, c, b));
                 const cosv = Math.cos(angle * Math.PI / 180.0);
@@ -2895,6 +2969,93 @@ function separationDirection(i: number, j: number): Vec3 {
     let h = (i * 73856093) ^ (j * 19349663);
     h = h < 0 ? -h : h;
     return SEPARATION_DIRECTIONS[h % SEPARATION_DIRECTIONS.length];
+}
+
+/**
+ * 把"单氢中心"的氢摆回重原子决定的朝外方向。
+ *
+ * 一个原子连着至少两个重原子和唯一一个氢时, 氢的理想方向由这些重原子唯一
+ * 确定: 沿它们单位向量之和的反方向。笼状多环 (立方烷的每个碳都是这种中心)
+ * 的氢必须朝笼外, 而生成坐标是在一个尚未合拢的笼上开始的 —— 松弛把笼收拢
+ * 之后, 原来的氢可能指向笼内, 非键接触把它压向碳球、键长约束再拉回来, 两者
+ * 对峙的平衡就是 C-H 0.75-0.90 Å 且松弛始终不收敛。这里只修明显不在位的氢
+ * (键长被压短, 或方向偏出朝外轴太多), 长度取标准键长, 只动氢的坐标; 记为
+ * 1-3 距离约束的钉住项追加进 pinned, 收尾松弛既拆开新方向带来的接触, 也不会
+ * 把修好的氢再绕轴卷回去 (金刚烷上见过这种回卷)。
+ */
+function repairSingleHydrogens(mol: Mol, coords: Vec3[], pinned?: number[][]): number {
+    const n = mol.atoms.length;
+    let fixed = 0;
+    for (let i = 0; i < n; i++) {
+        if (mol.atoms[i].element !== 'H') {
+            continue;
+        }
+        const adjH = mol.adj[i] || [];
+        if (adjH.length !== 1) {
+            continue;
+        }
+        const bondH = mol.bonds[adjH[0]];
+        const parent = bondH.b === i ? bondH.a : bondH.b;
+        if (mol.atoms[parent].element === 'H') {
+            continue;
+        }
+        const heavy: number[] = [];
+        const listP = mol.adj[parent];
+        for (let t = 0; t < listP.length; t++) {
+            const b = mol.bonds[listP[t]];
+            const other = b.b === parent ? b.a : b.b;
+            if (other !== i && mol.atoms[other].element !== 'H') {
+                heavy.push(other);
+            }
+        }
+        if (heavy.length < 2) {
+            continue;
+        }
+        let sx = 0.0;
+        let sy = 0.0;
+        let sz = 0.0;
+        const c = coords[parent];
+        for (let t = 0; t < heavy.length; t++) {
+            const p = coords[heavy[t]];
+            const dx = p[0] - c[0];
+            const dy = p[1] - c[1];
+            const dz = p[2] - c[2];
+            const l = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (l < 1e-9) {
+                continue;
+            }
+            sx += dx / l;
+            sy += dy / l;
+            sz += dz / l;
+        }
+        const ln = Math.sqrt(sx * sx + sy * sy + sz * sz);
+        if (ln < 1e-6) {
+            continue;                      // 直线型中心: 没有唯一的朝外方向
+        }
+        const length = bondLength(mol.atoms[parent].element, 'H', 1);
+        const p = coords[i];
+        const curX = p[0] - c[0];
+        const curY = p[1] - c[1];
+        const curZ = p[2] - c[2];
+        const curD = Math.sqrt(curX * curX + curY * curY + curZ * curZ);
+        const facing = (curX * -sx + curY * -sy + curZ * -sz) / (ln * Math.max(curD, 1e-9));
+        if (curD < 0.92 * length || facing < 0.5) {
+            p[0] = c[0] - sx / ln * length;
+            p[1] = c[1] - sy / ln * length;
+            p[2] = c[2] - sz / ln * length;
+            fixed += 1;
+            if (pinned) {
+                for (let t = 0; t < heavy.length; t++) {
+                    const q = coords[heavy[t]];
+                    const dx = p[0] - q[0];
+                    const dy = p[1] - q[1];
+                    const dz = p[2] - q[2];
+                    pinned.push([i, heavy[t], Math.sqrt(dx * dx + dy * dy + dz * dz), 0.45]);
+                }
+            }
+        }
+    }
+    return fixed;
 }
 
 /**
@@ -3467,8 +3628,9 @@ function centerCoordinates(coords: Vec3[]): void {
 // =====================================================================
 
 /**
- * 四面体中心的取向符号。
- * +1 表示其余三个按逆时针排列 (对应 @@), -1 表示顺时针 (@), 0 表示无法判别。
+ * 四面体中心的取向符号 (OpenSMILES 3.9: 从第一个配体看向中心)。
+ * +1 表示其余三个按逆时针排列 —— 规范中该方向写作 @; -1 表示顺时针 (@@);
+ * 0 表示无法判别。旧代码把 +1 当成 @@, 于是每个手性中心都生成对映异构体。
  */
 function chiralParity(coords: Vec3[], center: number, order: number[]): number {
     const c = coords[center];
@@ -3620,7 +3782,8 @@ function fixChirality(mol: Mol, coords: Vec3[], opts: SmilesOptions): number {
         if (order === null) {
             continue;
         }
-        const want = mark === '@@' ? 1 : -1;
+        // 从第一个配体看向中心, 其余三个逆时针 = @ (parity +1), 顺时针 = @@ (-1)。
+        const want = mark === '@' ? 1 : -1;
         if (chiralParity(coords, center, order) === want) {
             continue;
         }
@@ -3807,11 +3970,11 @@ export function analyzeSmiles(smiles: unknown, options?: Partial<SmilesOptions>)
     }
 
     const targets = buildTorsionTargets(mol, rings, ringEdge);
-    const coords = generateCoordinates(mol, targets, ringEdge, ringSize, opts);
+    const coords = generateCoordinates(mol, targets, ringEdge, ringSize, maps.ring_pair, opts);
 
     let iterations = 0;
     if (opts.optimize && coords.length > 1) {
-        const constraints = buildConstraints(mol, targets, ringEdge, ringSize);
+        const constraints = buildConstraints(mol, targets, ringEdge, ringSize, maps.ring_pair);
         const planarRings = buildPlanarRings(mol, rings);
         const sp2Centers = buildSp2Centers(mol, planarRings);
         const exclusions = buildExclusions(mol);
@@ -3830,6 +3993,15 @@ export function analyzeSmiles(smiles: unknown, options?: Partial<SmilesOptions>)
         iterations += relax(mol, coords, constraints, planarRings, sp2Centers,
                             excluded, tight, relief);
         enforceDihedralTargets(mol, coords, targets, ringEdge);
+        // 笼合拢之后, 被压进碳球 (或翻向笼内) 的氢摆回重原子决定的朝外方向;
+        // 只动氢, 再用一轮短松弛拆开新方向可能带来的接触。
+        if (repairSingleHydrogens(mol, coords, constraints) > 0) {
+            const settle = makeOptions(opts);
+            settle.relax_iterations = 300;
+            iterations += relax(mol, coords, constraints, planarRings, sp2Centers,
+                                excluded, tight, settle);
+            enforceDihedralTargets(mol, coords, targets, ringEdge);
+        }
         if (opts.stereo) {
             const stereoOpts = makeOptions(opts);
             stereoOpts.relax_iterations = 60;

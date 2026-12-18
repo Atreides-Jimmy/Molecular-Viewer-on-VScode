@@ -1,19 +1,5 @@
-import { Atom, Bond, MolecularData, OptStep, NormalMode, SolventCavity, OrbitalLevels, OrbitalSpinLevels, ScanPoint, ScanResult, IrcResult, IrcPoint, IrcRun, IrcDirection, LogPathways } from '../types';
-
-const ATOMIC_NUMBER_MAP: { [key: number]: string } = {
-    1: 'H', 2: 'He', 3: 'Li', 4: 'Be', 5: 'B', 6: 'C', 7: 'N', 8: 'O', 9: 'F', 10: 'Ne',
-    11: 'Na', 12: 'Mg', 13: 'Al', 14: 'Si', 15: 'P', 16: 'S', 17: 'Cl', 18: 'Ar', 19: 'K', 20: 'Ca',
-    21: 'Sc', 22: 'Ti', 23: 'V', 24: 'Cr', 25: 'Mn', 26: 'Fe', 27: 'Co', 28: 'Ni', 29: 'Cu', 30: 'Zn',
-    31: 'Ga', 32: 'Ge', 33: 'As', 34: 'Se', 35: 'Br', 36: 'Kr', 37: 'Rb', 38: 'Sr', 39: 'Y', 40: 'Zr',
-    41: 'Nb', 42: 'Mo', 43: 'Tc', 44: 'Ru', 45: 'Rh', 46: 'Pd', 47: 'Ag', 48: 'Cd', 49: 'In', 50: 'Sn',
-    51: 'Sb', 52: 'Te', 53: 'I', 54: 'Xe', 55: 'Cs', 56: 'Ba', 57: 'La', 58: 'Ce', 59: 'Pr', 60: 'Nd',
-    61: 'Pm', 62: 'Sm', 63: 'Eu', 64: 'Gd', 65: 'Tb', 66: 'Dy', 67: 'Ho', 68: 'Er', 69: 'Tm', 70: 'Yb',
-    71: 'Lu', 72: 'Hf', 73: 'Ta', 74: 'W', 75: 'Re', 76: 'Os', 77: 'Ir', 78: 'Pt', 79: 'Au', 80: 'Hg',
-    81: 'Tl', 82: 'Pb', 83: 'Bi', 84: 'Po', 85: 'At', 86: 'Rn', 87: 'Fr', 88: 'Ra', 89: 'Ac', 90: 'Th',
-    91: 'Pa', 92: 'U', 93: 'Np', 94: 'Pu', 95: 'Am', 96: 'Cm', 97: 'Bk', 98: 'Cf', 99: 'Es', 100: 'Fm',
-    101: 'Md', 102: 'No', 103: 'Lr', 104: 'Rf', 105: 'Db', 106: 'Sg', 107: 'Bh', 108: 'Hs', 109: 'Mt', 110: 'Ds',
-    111: 'Rg', 112: 'Cn', 113: 'Nh', 114: 'Fl', 115: 'Mc', 116: 'Lv', 117: 'Ts', 118: 'Og'
-};
+import { Atom, Bond, MolecularData, OptStep, NormalMode, SolventCavity, OrbitalLevels, OrbitalSpinLevels, ScanPoint, ScanResult, IrcResult, IrcPoint, IrcRun, IrcDirection, LogPathways, GjfMeta } from '../types';
+import { elementFromZ } from '../tools/periodicTable';
 
 export interface LogFrame {
     atoms: Atom[];
@@ -59,6 +45,13 @@ export interface LogFrame {
 export interface GaussianLogResult {
     frames: LogFrame[];
     title: string;
+    /**
+     * The Gaussian header the file echoes — Link 0, route card, title card and
+     * the charge/multiplicity line — so a save can write an input for the same
+     * system instead of a fixed default one. Absent for a file that states no
+     * header, and for every result whose format is not Gaussian.
+     */
+    gjfMeta?: GjfMeta;
     optSteps?: OptStep[];
     normalModes?: NormalMode[];
     routes?: RouteSection[];
@@ -179,6 +172,73 @@ export interface LogSummary {
  */
 const MAX_DASHED_HEADER_LINES = 24;
 
+/**
+ * How many identical consecutive lines a log may state before the rest of that
+ * run is treated as an external program's flood and jumped over.
+ *
+ * Gaussian's own output never repeats one line anywhere near this often: the
+ * longest runs a real log prints are the hundred-odd progress lines an
+ * external optimiser echoes (`- 317 / 317 files to be finished.`) and the tens
+ * of identical eigenvalue rows a symmetric SCF prints. An `external=` job
+ * hands the calculation to another program and copies its stdout into the log,
+ * and a writer stuck on one step then prints the same line thousands of times
+ * — one real XO log ends in 2 225 copies of a single progress line. Every
+ * reader here keys on a line's TEXT, so the copies after the first say nothing
+ * new while each one costs an array slot and a pass iteration.
+ */
+export const MAX_IDENTICAL_LINE_RUN = 1000;
+
+/** How much of a log parse's progress the line scan covers (the single pass
+ *  below covers the rest), so a flood-heavy file does not sit at 0 %. */
+const SPLIT_PROGRESS_SHARE = 0.5;
+
+/**
+ * Split a log into lines exactly as `content.split(/\r?\n/)` does, but jump
+ * over a run of identical consecutive lines once it passes
+ * MAX_IDENTICAL_LINE_RUN.
+ *
+ * The scan is one pass over the content. A line equal to the previous one is
+ * recognized without being materialized (same length plus `startsWith`), and
+ * once the run passes the threshold the rest of it is not added to the array
+ * at all; the first line that differs — the end of the flood — resumes normal
+ * reading, so whatever follows it (an `SCF Done`, the next orientation, the
+ * job's summary) is still read. A normal log keeps every line: the split
+ * contract is unchanged (a CRLF loses its CR, a lone CR stays inside the line,
+ * a trailing newline yields the final empty line). Lines inside a run share
+ * one string object; the readers never mutate a line, so the sharing is safe.
+ */
+export function splitLogLines(content: string, onProgress?: (fraction: number) => void): string[] {
+    const lines: string[] = [];
+    const total = content.length || 1;
+    let pos = 0;
+    let prevLine = '';
+    let runLength = 0;
+    let sinceReport = 0;
+    for (;;) {
+        if (onProgress && ++sinceReport >= 2048) {
+            sinceReport = 0;
+            onProgress(Math.min(1, pos / total));
+        }
+        const nl = content.indexOf('\n', pos);
+        const end = nl < 0 ? content.length : nl;
+        // `split(/\r?\n/)` strips the CR of a CRLF pair but keeps a lone CR
+        // inside the line (and a CR at EOF), so the strip needs a newline.
+        const textEnd = nl >= 0 && end > pos && content.charCodeAt(end - 1) === 13 ? end - 1 : end;
+        if (runLength > 0 && textEnd - pos === prevLine.length && content.startsWith(prevLine, pos)) {
+            runLength++;
+            if (runLength <= MAX_IDENTICAL_LINE_RUN) lines.push(prevLine);
+        } else {
+            const text = content.slice(pos, textEnd);
+            runLength = 1;
+            prevLine = text;
+            lines.push(text);
+        }
+        if (nl < 0) break;
+        pos = nl + 1;
+    }
+    return lines;
+}
+
 function skipDashedLines(lines: string[], startIdx: number, count: number): number {
     let i = startIdx;
     let skipped = 0;
@@ -224,6 +284,20 @@ export interface RouteSection {
     raw: string;             // route text joined into one line
     keywords: RouteKeyword[];
     hasOpt: boolean;         // the section requests an optimization
+    /**
+     * True when `raw` is only the beginning of the section the file prints.
+     *
+     * A route card is a handful of wrapped lines, but a wrapper that appends
+     * its own comment to the card can put a whole molecule specification
+     * inside it (XO writes `\\MV: from …\\0,1\O,x,y,z\…` after the route
+     * keywords, one fragment per atom), and a card whose closing rule is
+     * missing runs into the job's archive dump instead. Both are bounded by
+     * `MAX_ROUTE_TEXT` / `MAX_ROUTE_LINES`; the keywords are always read from
+     * the head of the card, so a clipped card still names the job's method,
+     * basis and keywords. A page can say the text continues in the file.
+     * [2026-12-15 | Atreides-Jimmy]
+     */
+    truncated?: boolean;
 }
 
 
@@ -232,21 +306,181 @@ export interface RouteSection {
  * Join route lines into a single string.  Handles Gaussian column-80 word
  * wrapping: if the previous line ends with an alphanumeric character and the
  * next line starts with one, they are joined without a space (mid-word wrap).
+ *
+ * The wrap test reads the character the previous line ENDS on and the one the
+ * next line STARTS with, so it never touches the accumulated text. It used to
+ * test `/\w$/.test(result)` — a regular expression anchored at the end of a
+ * string that grows once per line, which makes V8 flatten (and copy) the whole
+ * string on every iteration. A route card that ran past the end of a job's
+ * header therefore cost time quadratic in its length: the 110 000-line block
+ * one test log echoes after its last job took 155 s of a 205 s open, plus 48 s
+ * of garbage collection for the copies. Reading the two characters is O(1)
+ * per line and produces the identical string. [2026-12-15 | Atreides-Jimmy]
+ *
+ * A wrap that lands INSIDE a quoted value carries no separator of its own: the
+ * value is printed verbatim, so `external="/share/home` + `/linshuo/…/uxo.py"`
+ * is one path, and the word-character test would have inserted a space between
+ * `/` and `l` — a path that no longer names the file the job ran
+ * (`external="/share/home /linshuo/…"`, which the saved input then inherits).
+ * Inside a quote the continuation is therefore appended as printed, and only
+ * the field's one-space left margin is dropped; a break that landed on a space
+ * of the value kept that space at the end of the previous line, so nothing is
+ * lost.
+ *
+ * The same holds for a break that lands right after a `=`: the 70th column can
+ * fall between `external=` and its quoted value (the reported card does), and
+ * `external=` + ` "…"` is not the token the job ran — it is a keyword whose
+ * value went to the next line, which is what a reader of the saved input sees
+ * as a keyword with no value.
+ *
+ * A break that lands ON a space of the value keeps it, because that space is
+ * the value's and not the field's padding: outside a quote a line's right
+ * margin is dropped (which is what the old per-line `trim()` did), but a line
+ * that opens or continues a quote keeps its trailing spaces, and the next
+ * line contributes only the one-space left margin. Outside those three places
+ * the rules above are unchanged.
  */
-function joinRouteLines(lines: string[]): string {
+function joinRouteLines(lines: string[], maxChars?: number, maxLines?: number, from?: number): string {
     if (lines.length === 0) return '';
-    const trimmed = lines.map(l => l.trimStart());
-    let result = trimmed[0];
-    for (let i = 1; i < trimmed.length; i++) {
-        const cur = trimmed[i];
-        if (/\w$/.test(result) && /^\w/.test(cur)) {
-            result += cur;
-        } else {
-            result += ' ' + cur;
+    const first = from && from > 0 ? Math.min(from, lines.length) : 0;
+    const lineLimit = maxLines && maxLines > 0
+        ? Math.min(lines.length, first + maxLines)
+        : lines.length;
+    const charLimit = maxChars && maxChars > 0 ? maxChars : Infinity;
+    // A block long enough to be a wrapper's comment or an archive dump is cut
+    // at the separator those begin with (see MAX_PLAIN_CARD_LINES).
+    const longBlock = lineLimit - first > MAX_PLAIN_CARD_LINES;
+    const parts: string[] = [];
+    let length = 0;
+    let lastChar = '';
+    // The quote character the text joined so far ends inside, '' when outside
+    // one. Gaussian quotes an `external=` value with either kind of quote.
+    let quote = '';
+    for (let i = first; i < lineLimit; i++) {
+        const raw = lines[i];
+        // `trimStart` without materializing a second copy of an all-blank line.
+        // Inside a quote only the field's one-space margin goes: a second space
+        // there belongs to the value.
+        let start = 0;
+        const margin = quote !== '' ? 1 : Infinity;
+        while (start < raw.length && start < margin
+            && (raw.charCodeAt(start) === 32 || raw.charCodeAt(start) === 9)) start++;
+        let cur = start === 0 ? raw : raw.slice(start);
+        // The right margin is dropped only when the line ends OUTSIDE a quote:
+        // a line that ends inside one ends in the value's own characters, and
+        // the spaces it prints there belong to the value (`external="a  b"`).
+        // A line that closes a quote and is then padded is padding again.
+        const endQuote = quoteAfter(quote, cur, lastChar);
+        if (endQuote === '') {
+            let end = cur.length;
+            while (end > 0 && (cur.charCodeAt(end - 1) === 32 || cur.charCodeAt(end - 1) === 9)) end--;
+            if (end !== cur.length) cur = cur.slice(0, end);
+        }
+        if (longBlock) {
+            const stop = cur.indexOf(ROUTE_TEXT_STOP);
+            if (stop >= 0) {
+                const head = cur.slice(0, stop);
+                if (head !== '') {
+                    const sep = quote !== '' || (lastChar !== '' && isWordChar(lastChar) && isWordChar(head.charAt(0)))
+                        ? '' : ' ';
+                    parts.push(sep + head);
+                }
+                break;
+            }
+        }
+        // Inside a quote the value is verbatim, and a wrap that landed after a
+        // `=` is continued by the value itself: neither carries a space.
+        const sep = quote !== '' || lastChar === '='
+            ? ''
+            : (lastChar !== '' && isWordChar(lastChar) && cur !== '' && isWordChar(cur.charAt(0)) ? '' : ' ');
+        const piece = sep + cur;
+        if (length + piece.length > charLimit) {
+            // The limit is a guard against a runaway card, not a wrap: whatever
+            // fits is kept and the caller marks the section truncated.
+            const room = charLimit - length;
+            if (room > 0) parts.push(piece.slice(0, room));
+            break;
+        }
+        parts.push(piece);
+        length += piece.length;
+        const before = lastChar;
+        lastChar = cur !== '' ? cur.charAt(cur.length - 1) : ' ';
+        quote = quoteAfter(quote, cur, before);
+    }
+    // The separator is prepended to each piece, so the join is a plain
+    // concatenation and the trailing `trim()` of the old form is not needed.
+    return parts.join('').trim();
+}
+
+/** `/\w/` without a regular expression: ASCII letters, digits and '_'. */
+function isWordChar(ch: string): boolean {
+    const c = ch.charCodeAt(0);
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+/**
+ * The quote a piece of route text leaves open: `quote` (`''`, `"` or `'`)
+ * advanced over `text`, where a quote character only closes the quote it
+ * matches. `prev` is the character the text ended on before this piece, so a
+ * quote that opens right after the `=` of a `key="value"` pair is seen even
+ * when the wrap fell between them.
+ *
+ * Only a quote that opens a value is tracked — the one that follows a `=`, as
+ * in `external="python3 …/run.py"`. Gaussian quotes nothing else in a route
+ * card, and a stray apostrophe elsewhere must not make the rest of the card
+ * look like one long quoted value (which would glue every following keyword to
+ * it). A path never holds an escaped quote, so no escaping is considered.
+ */
+function quoteAfter(quote: string, text: string, prev: string): string {
+    for (let i = 0; i < text.length; i++) {
+        const ch = text.charAt(i);
+        if (quote === '') {
+            const before = i > 0 ? text.charAt(i - 1) : prev;
+            if (before === '=' && (ch === '"' || ch === '\'')) quote = ch;
+        } else if (ch === quote) {
+            quote = '';
         }
     }
-    return result.trim();
+    return quote;
 }
+
+/**
+ * How much of a route card is kept as text, and how many of its lines are
+ * joined at all.
+ *
+ * A real card is 2–20 wrapped lines: even a long one — `opt freq SCRF=(SMD,
+ * Solvent=Water)`, a `%chk` restart card, a `genecp` job — stays under 1 000
+ * characters. The limits exist for the two shapes that are not cards: a
+ * wrapper that appends its own comment to the card (XO writes the whole
+ * molecule after the keywords, one line per few atoms) and a card whose
+ * closing rule is missing, which used to run into the job's archive dump. The
+ * keywords are read from the head of the card, so the method, the basis and
+ * the `opt` gate are unaffected by the clip; only the display text stops, and
+ * the section says so.
+ */
+const MAX_ROUTE_TEXT = 4000;
+const MAX_ROUTE_LINES = 64;
+
+/**
+ * The longest a route card can plausibly be, in wrapped lines.
+ *
+ * A card is written in 70-character columns, so sixteen lines is well over a
+ * thousand characters of keywords — more than any real job asks for. A block
+ * longer than this is not a card at all: it is the wrapper's own comment or
+ * the job's archive dump, which the card's missing closing rule let run into
+ * the route. Both of those begin at a `\\` separator (`…external_uxo.py"\\MV:
+ * from …`, `…uxo.py'\\ZDO\\C168H204N48O30\\…`), and a route card never states
+ * one, so a block this long is cut back to the separator and the card the file
+ * really printed is what the panel shows. A short card is never cut, which
+ * keeps a Windows path (`external="C:\opt\run.py"`) that happens to hold a
+ * backslash intact.
+ */
+const MAX_PLAIN_CARD_LINES = 16;
+
+/** The separator a route card never contains but an archive line and the XO
+ *  wrapper's own comment both start with. */
+const ROUTE_TEXT_STOP = '\\\\';
+
 
 /**
  * Structured parse of one route section, used both for the optimization gate
@@ -257,10 +491,7 @@ function joinRouteLines(lines: string[]): string {
  * folded into the preceding keyword's options. Full-width characters are
  * normalized for parsing; the raw text is kept for display.
  */
-function parseRouteSection(routeText: string): RouteSection {
-    const r = routeText
-        .replace(/（/g, '(').replace(/）/g, ')')
-        .replace(/＝/g, '=').replace(/，/g, ',');
+function splitRouteTokens(r: string): string[] {
     // Top-level tokens: whitespace splits only outside parens/quotes
     const tokens: string[] = [];
     let cur = '';
@@ -276,6 +507,14 @@ function parseRouteSection(routeText: string): RouteSection {
         cur += ch;
     }
     if (cur !== '') tokens.push(cur);
+    return tokens;
+}
+
+function parseRouteSection(routeText: string): RouteSection {
+    const r = routeText
+        .replace(/（/g, '(').replace(/）/g, ')')
+        .replace(/＝/g, '=').replace(/，/g, ',');
+    const tokens = splitRouteTokens(r);
     // Split tokens into keyword entries. The '=' separating a keyword from
     // its value is the first '=' OUTSIDE parentheses/quotes — iop(5/17=17)
     // is a bare-paren keyword, not 'iop(5/17' = '17)'.
@@ -339,6 +578,352 @@ function parseRouteSection(routeText: string): RouteSection {
             k.options.some(o => o.toLowerCase() === 'calcall');
     });
     return { raw: routeText.replace(/\s+/g, ' ').trim(), keywords, hasOpt };
+}
+
+// ===== The Gaussian header a log echoes =====
+//
+// A Gaussian log opens with the input it was given, printed back: the Link 0
+// commands (`%nproc`, `%mem`, `%chk`, …) above a dashed rule, the route card
+// between two rules, then the title and the coordinates. Every one of those is
+// a statement about the job that ran — how many processors it asked for, how
+// much memory, which checkpoint it wrote, which method and basis and options —
+// and a save that writes an input for the same system should start from them
+// instead of from a fixed `# B3LYP/6-31G(d)` with invented resources.
+//
+// The echo is not an input file, though, and three things follow from that:
+//
+//   * `%chk` names a checkpoint on the machine that ran the job — a scratch
+//     path, a job-private name. Writing it into a new input makes Gaussian
+//     overwrite a file this user does not own, or fail to open a path that does
+//     not exist here. It is therefore kept (`origin` says where it came from)
+//     but the save dialog names it, and a save reuses only the file's BASE name
+//     beside the new input.
+//   * a job that CONTINUED from a checkpoint (`geom=allcheck`, `guess=read`,
+//     `%oldchk`) states neither its method/basis nor its coordinates in the
+//     route card, because the checkpoint held them. Inheriting those keywords
+//     would write an input that starts by looking for a checkpoint this save
+//     does not produce, so the inherited card keeps what describes the *system*
+//     and drops the restart plumbing — the saved input runs the same method on
+//     the geometry the page drew, from scratch.
+//   * the route card of a continued job names no basis at all
+//     (`#P Geom=AllCheck Guess=TCheck … RwB97XD/GenECP Freq` is the second job
+//     of an `opt freq` run and takes everything from the first job's
+//     checkpoint). There is nothing to inherit there but the method, so a card
+//     with no basis falls back to the same default basis a fresh save uses and
+//     says nothing false about it.
+
+/** Link 0 keys that name a scratch/checkpoint file the new machine will not have. */
+const LINK0_PATH_KEYS = ['chk', 'oldchk', 'rwf', 'oldmatrix', 'newmatrix'];
+
+/**
+ * Route keywords that state how a job CONTINUED from a checkpoint rather than
+ * what it computed.
+ *
+ * Inheriting them would write an input that asks for a checkpoint this save
+ * does not create, so the saved job could not start. `nproc`/`mem` are not
+ * among them (they are Link 0), and neither is `noeigentest` or `nosymm`: those
+ * state what to compute.
+ */
+const RESTART_KEYWORDS = ['genchk', 'checkbasissect'];
+
+/**
+ * Whether a whole route token is restart plumbing (`geom=allcheck`, `genchk`).
+ *
+ * Only the *restart* directions count. `geom=connectivity` and `geom=connect`
+ * state that the connect section describes the geometry's bonding — the
+ * ordinary spelling of an input this viewer writes — so dropping them would
+ * change what Gaussian does with the section written beneath. `scrf=check`
+ * reads an old checkpoint; `scrf=(smd,solvent=…)` is a request, and is kept.
+ */
+function isRestartToken(token: string): boolean {
+    const t = token.toLowerCase();
+    if (RESTART_KEYWORDS.indexOf(t) >= 0) return true;
+    const eq = t.indexOf('=');
+    if (eq <= 0) return false;
+    const name = t.slice(0, eq).toLowerCase();
+    const value = t.slice(eq + 1).replace(/[()\s]/g, '');
+    if (name === 'geom') {
+        const parts = value.split(',').filter(s => s !== '');
+        return parts.some(p => p === 'allcheck' || p === 'check');
+    }
+    if (name === 'guess') {
+        const parts = value.split(',').filter(s => s !== '');
+        return parts.some(p => p === 'read' || p.indexOf('tcheck') >= 0);
+    }
+    if (name === 'scrf') {
+        const parts = value.split(',').filter(s => s !== '');
+        return parts.some(p => p === 'check');
+    }
+    return false;
+}
+
+/**
+ * A card as an input card: its own `#`/`#p` marker in front, the restart
+ * plumbing gone, wrapped the way Gaussian wraps one.
+ *
+ * Returns an empty string when what is left names no method/basis pair. That
+ * is the second job of a continued run (`#P Geom=AllCheck Guess=TCheck … Freq`,
+ * which takes the whole model from the first job's checkpoint): there is
+ * nothing of the *system* in it, so the caller falls back to the default card
+ * rather than writing `# opt freq` with no method at all.
+ */
+/**
+ * Whether a route token states the model chemistry — a method with its basis
+ * (`B3LYP/6-31G**`, `wB97XD/GenECP`) or a semi-empirical method, which needs
+ * no basis at all (`PM6`, `PM7`, `AM1`, `MNDO`, `HF` with an implied basis).
+ *
+ * This is the test for "does this card say what to compute". It is not a
+ * `'/'` test: `#p PM7 force nosymm geom=connectivity` is a complete Gaussian
+ * input, and rejecting it because no token carries a slash would have replaced
+ * a real route card with a made-up `B3LYP/6-31G(d)`.
+ */
+function statesModelChemistry(tokens: string[]): boolean {
+    const SEMI_EMPIRICAL = ['pm3', 'pm3mm', 'pm6', 'pm7', 'pdg', 'am1', 'mndo', 'indo',
+        'cndo', 'zindo', 'rm1', 'am1d', 'minido3'];
+    for (const t of tokens) {
+        if (t.indexOf('/') > 0) return true;
+        const lower = t.toLowerCase();
+        if (SEMI_EMPIRICAL.indexOf(lower) >= 0) return true;
+        // A method keyword that carries an option list (`HF/...` never reaches
+        // here; a bare `HF` does, and so does `MP2`): every one of them runs
+        // with a basis Gaussian picks, so the card is complete without a slash.
+        if (/^(hf|mp\d|b3lyp|b97d|pw91|pbe|pbe0|blyp|bp86|m06|m062x|wb97xd|wb97x|b3pw91|cbs|g\d|ccsd.*|cisd|qcids?.*)$/i.test(lower)) return true;
+    }
+    return false;
+}
+
+function inheritRouteCard(raw: string): string {
+    const r = raw.replace(/[（]/g, '(').replace(/[）]/g, ')')
+        .replace(/＝/g, '=').replace(/，/g, ',').trim();
+    // The print level is the `#` plus, optionally, ONE letter that is followed
+    // by whitespace or the end of the card. That is what separates `#p B3LYP/…`
+    // (a print level) from `#B3LYP/…` and `#PBE0/def2SVP` (the method starts at
+    // once) — reading a bare letter as the print level produced `#B 3LYP/…`,
+    // which no Gaussian accepts.
+    const markerMatch = r.match(/^#(?:[nptNPT](?=\s|$))?/);
+    if (!markerMatch) return '';
+    const marker = markerMatch[0];
+    const rest = r.slice(marker.length).trim();
+    if (rest === '') return '';
+
+    const kept = splitRouteTokens(rest).filter(t => !isRestartToken(t));
+    if (kept.length === 0) return '';
+    // A card that names no model chemistry states nothing this input can run —
+    // it is the second job of a continued run, which takes the whole model
+    // (method, basis, geometry) from the first job's checkpoint.
+    if (!statesModelChemistry(kept)) return '';
+    return wrapRouteCard(marker + ' ' + kept.join(' '));
+}
+
+/**
+ * Break a route card the way Gaussian prints one.
+ *
+ * Gaussian writes the route in an 80-column field between two rules and wraps
+ * at 70; a continuation line starts at column 1 and may split a word
+ * (`… geom=conne` / `ct`). Breaking on a space where one is available keeps the
+ * card readable and still parses back to the same token list, because the
+ * reader joins a wrapped card at line boundaries anyway. A token that begins
+ * with '=' (the `… opt` / `=(calcall) freq` split Gaussian itself writes) is
+ * never left alone on a line: the reader folds a continuation token into the
+ * previous keyword's options, and a line holding nothing else reads as a
+ * dangling option.
+ *
+ * The breaks fall only BETWEEN tokens, never inside one: a quoted value
+ * (`external="/share/home/linshuo/…/external_uxo.py"`) and a parenthesised
+ * option list (`scrf=(smd,solvent=acetonitrile)`) are single tokens, and
+ * splitting a value at one of its own spaces writes `external=` at the end of
+ * one line and the path at the start of the next — a card that reads back as a
+ * keyword with no value, and that a user sees as an extra line break.
+ *
+ * A token wider than the field cannot be broken at all (a long quoted path is
+ * the ordinary case: 70 columns are simply not enough for it). Such a card is
+ * written on one line: Gaussian reads the route section as one field per line
+ * and accepts a line longer than 80 columns — an input written by hand
+ * routinely has one — so nothing is lost, whereas any wrap of it would have to
+ * cut the value in half.
+ */
+function wrapRouteCard(card: string): string {
+    const WIDTH = 70;
+    if (card.length <= WIDTH) return card;
+    // Quote- and paren-aware, so `external="a b"` stays one word.
+    const words = splitRouteTokens(card);
+    // A word wider than the field: no break can be placed without splitting it,
+    // so the card keeps one line rather than a value cut in two.
+    if (words.some(w => w.length > WIDTH)) return card;
+    const out: string[] = [];
+    let line = '';
+    // The quote the words consumed so far leave open: a break inside one would
+    // put half a value on each line.
+    let quote = '';
+    let prev = '';
+    for (let i = 0; i < words.length; i++) {
+        const w = words[i];
+        const nextQuote = quoteAfter(quote, w, prev);
+        prev = w.charAt(w.length - 1);
+        if (line === '') { line = w; quote = nextQuote; continue; }
+        if (line.length + 1 + w.length <= WIDTH) { line += ' ' + w; quote = nextQuote; continue; }
+        // A continuation token stays with what it continues, so does a value
+        // whose `key=` would otherwise end a line, and so does the rest of a
+        // quoted value.
+        if (w[0] === '=' || line.charAt(line.length - 1) === '=' || quote !== '') {
+            line += ' ' + w;
+            quote = nextQuote;
+            continue;
+        }
+        out.push(line);
+        line = w;
+        quote = nextQuote;
+    }
+    if (line !== '') out.push(line);
+    // A card that cannot be broken without leaving a dangling '=' keeps one
+    // long line: Gaussian reads it as one field, so nothing is lost.
+    return out.every(l => l[0] !== '=' && l.charAt(l.length - 1) !== '=') ? out.join('\n') : card;
+}
+
+/** The key and value of a `%key=value` line, or null for anything else. */
+function link0Value(line: string): { key: string; value: string } | null {
+    const m = line.trim().match(/^%\s*([A-Za-z][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) return null;
+    return { key: m[1].toLowerCase(), value: m[2].trim() };
+}
+
+/** The file name a scratch path ends in (`…/Gau-1.chk` → `Gau-1.chk`). */
+export function scratchBaseName(value: string): string {
+    const v = value.trim().replace(/^"(.*)"$/, '$1');
+    if (v === '') return '';
+    const cut = Math.max(v.lastIndexOf('/'), v.lastIndexOf('\\'));
+    return cut >= 0 ? v.slice(cut + 1) : v;
+}
+
+/**
+ * The header a Gaussian log echoes, ready to be written above a saved input.
+ *
+ * Returns `undefined` when the file states no header worth inheriting (no Link
+ * 0 line and no route card), which leaves the caller on its own default. A file
+ * that is not a Gaussian log at all never reaches here: the caller checks the
+ * format first.
+ *
+ * The Link 0 section is read from the whole echo, not from its first block: a
+ * hand-edited input may put `%mem` and `%nproc` on either side of a blank line,
+ * and Gaussian prints them in the order it was given them. A later job's own
+ * `%chk`/`%oldchk` belongs to a structure the page is not showing and is not
+ * taken — the first job is the one drawn, so it is the one a save continues.
+ */
+export function gaussianLogHeaderOf(content: string, preSplitLines?: string[]): GjfMeta | undefined {
+    // A reader that already split the file (parseGaussianLog) hands its lines
+    // in, so a flood-heavy log is not scanned and split a second time for a
+    // header that sits in the first 400 lines.
+    const lines = preSplitLines || splitLogLines(content);
+    // The echo sits inside the first few hundred lines: Gaussian's banner, the
+    // copyright block, then the header. The window stops a 300 MB log from
+    // being walked again for a handful of lines.
+    const limit = Math.min(lines.length, 400);
+
+    const link0Lines: string[] = [];
+    let routeLine = '';
+
+    // --- Link 0: every `%…` line above the first route card ---
+    for (let i = 0; i < limit; i++) {
+        const tr = lines[i].trim();
+        if (tr === '') continue;
+        // The dashes and the route card close the section.
+        if (ROUTE_START_RE.test(tr) || DASH_RE.test(tr)) {
+            if (link0Lines.length > 0) break;
+            continue;
+        }
+        if (tr[0] !== '%') {
+            // Gaussian prints prose beside a command inside the section —
+            // `Will use up to 16 processors via shared memory.` follows
+            // `%nproc=16`, and a hand-edited input may put the two apart. Only
+            // the `%key=value` shape is a command, so any other line is passed
+            // over while the section is still open.
+            continue;
+        }
+        // Only a real command is taken: `%` starts nothing else in the header.
+        if (link0Value(tr) === null) continue;
+        link0Lines.push(tr);
+    }
+
+    // --- The route card: a `#…` line inside a dashed box ---
+    for (let i = 0; i < limit; i++) {
+        const tr = lines[i].trim();
+        if (!ROUTE_START_RE.test(tr)) continue;
+        // The shape test alone would also match an IRC banner
+        // (`# OF POINTS ALONG THE PATH = 1`); a real card is boxed above or
+        // below by a rule.
+        const boxed = (i > 0 && DASH_RE.test(lines[i - 1].trim())) ||
+            (i + 1 < lines.length && DASH_RE.test(lines[i + 1].trim()));
+        if (!boxed) continue;
+        const cardLines: string[] = [lines[i]];
+        for (let j = i + 1; j < lines.length; j++) {
+            const t2 = lines[j].trim();
+            if (t2 === '' || DASH_RE.test(t2)) break;
+            // The raw line, not its trim: a wrapped quoted value keeps the
+            // spaces it prints at the break, and `joinRouteLines` drops the
+            // field's own margins itself.
+            cardLines.push(lines[j]);
+        }
+        routeLine = inheritRouteCard(joinRouteLines(cardLines));
+        break;
+    }
+
+    // --- The title card, anchored on `Symbolic Z-matrix:` the way the reader
+    // that names the file is, so the two cannot disagree about which line is
+    // the title.
+    const titleLines: string[] = [];
+    for (let i = 0; i < limit; i++) {
+        if (lines[i].indexOf('Symbolic Z-matrix') < 0) continue;
+        let k = i - 1;
+        while (k >= 0 && lines[k].trim() === '') k--;
+        if (k < 0 || !DASH_RE.test(lines[k].trim())) break;
+        const end = k - 1;
+        let start = end;
+        for (let guard = 0; guard < 4 && start >= 0; guard++) {
+            const t = lines[start].trim();
+            if (t === '' || DASH_RE.test(t)) break;
+            start--;
+        }
+        for (let j = start + 1; j <= end; j++) {
+            const t = lines[j].trim();
+            if (t !== '') titleLines.push(t);
+        }
+        break;
+    }
+
+    // --- The charge and multiplicity the job was run at ---
+    let chargeMultLine = '';
+    for (let i = 0; i < limit; i++) {
+        if (lines[i].indexOf('Charge') < 0 || lines[i].indexOf('Multiplicity') < 0) continue;
+        const cm = lines[i].match(CHARGE_MULT_RE);
+        if (cm) { chargeMultLine = cm[1] + ' ' + cm[2]; break; }
+    }
+
+    // Nothing an input can start from.
+    if (routeLine === '' && link0Lines.length === 0) return undefined;
+
+    // A `%chk`/`%oldchk` value is a scratch path on the machine that ran the
+    // job. It travels as its base name — the save dialog says where it came
+    // from, and the input it writes never names a directory this machine may
+    // not have. `%mem`/`%nproc` are numbers and pass through as printed.
+    const portable: string[] = [];
+    for (const l of link0Lines) {
+        const kv = link0Value(l);
+        if (kv && LINK0_PATH_KEYS.indexOf(kv.key) >= 0) {
+            const base = scratchBaseName(kv.value);
+            if (base !== '') portable.push('%' + kv.key + '=' + base);
+            continue;
+        }
+        portable.push(l.trim());
+    }
+
+    return {
+        link0Lines: portable,
+        routeLine,
+        titleLines,
+        chargeMultLine,
+        afterConnectContent: '',
+        origin: 'log'
+    };
 }
 
 /**
@@ -1484,7 +2069,12 @@ function orderIrcFrames(
 }
 
 export function parseGaussianLog(content: string, onProgress?: (fraction: number) => void): GaussianLogResult {
-    const lines = content.split(/\r?\n/);
+    // The line scan is where an `external=` flood is jumped (see
+    // `splitLogLines`), so it is the first half of the reported progress; the
+    // single pass below starts from what the scan kept.
+    const lines = onProgress
+        ? splitLogLines(content, fraction => onProgress(fraction * SPLIT_PROGRESS_SHARE))
+        : splitLogLines(content);
     const lineTotal = lines.length || 1;
     let lastProgress = 0;
     const frames: LogFrame[] = [];
@@ -1580,7 +2170,7 @@ export function parseGaussianLog(content: string, onProgress?: (fraction: number
         // how far into its lines the scan is. Reporting every 2048 lines keeps
         // the callback (and its IPC) off the per-line path.
         if (onProgress && i - lastProgress >= 2048) {
-            onProgress(i / lineTotal);
+            onProgress(SPLIT_PROGRESS_SHARE + (1 - SPLIT_PROGRESS_SHARE) * (i / lineTotal));
             lastProgress = i;
         }
         const line = lines[i];
@@ -1650,7 +2240,17 @@ export function parseGaussianLog(content: string, onProgress?: (fraction: number
                         }
                         j++;
                     }
-                    const sec = parseRouteSection(joinRouteLines(lines.slice(routeStart, j).map(l => l.trim())));
+                    // The section is bounded before it is joined: a card is a
+                    // few wrapped lines, while a card whose closing rule is
+                    // missing runs into the job's archive dump — 110 000 lines
+                    // and 7.9 MB of atom coordinates and eigenvectors in one
+                    // real log. Only the head of such a block is a route, and
+                    // the keywords (which decide `hasOpt`, the scan panel and
+                    // the IRC directions) all sit in it. [2026-12-15]
+                    const span = Math.min(j - routeStart, MAX_ROUTE_LINES);
+                    const raw = joinRouteLines(lines, MAX_ROUTE_TEXT, span, routeStart);
+                    const sec = parseRouteSection(raw);
+                    if (j - routeStart > span || raw.length >= MAX_ROUTE_TEXT) sec.truncated = true;
                     routes.push(sec);
                     // Which kind of job the following tables belong to.
                     jobHasOpt = sec.hasOpt;
@@ -1732,7 +2332,7 @@ export function parseGaussianLog(content: string, onProgress?: (fraction: number
                 if (parts.length >= 6) {
                     const atomicNum = parseInt(parts[1], 10);
                     if (isNaN(atomicNum)) { i++; continue; }
-                    const element = ATOMIC_NUMBER_MAP[atomicNum] || 'X';
+                    const element = elementFromZ(atomicNum) || 'X';
                     const x = parseFloat(parts[3]);
                     const y = parseFloat(parts[4]);
                     const z = parseFloat(parts[5]);
@@ -2449,6 +3049,11 @@ export function parseGaussianLog(content: string, onProgress?: (fraction: number
     return {
         frames,
         title,
+        // The header the job was run with, so Save As writes an input for the
+        // same system: `%mem`/`%nproc`, the checkpoint's base name and the
+        // route card the job actually used. Read once, from the same text, so a
+        // log's header never has to be parsed a second time by a save.
+        gjfMeta: gaussianLogHeaderOf(content, lines),
         // A table is only taken from a job that asked to optimize (or from a
         // file that states no route at all), so a non-empty list is already the
         // answer — there is no file-level opt flag left to consult.

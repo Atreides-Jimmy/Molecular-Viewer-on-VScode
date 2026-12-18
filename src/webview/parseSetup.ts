@@ -299,11 +299,21 @@ export async function scanLammpsChain(
     return chain;
 }
 
-/** A directive value without surrounding quotes or a trailing comment. */
+/**
+ * A directive value without its surrounding quoting or a trailing comment.
+ *
+ * Quotes are the spelling LAMMPS, CP2K and ABINIT use for a path with a space;
+ * braces are Tcl's (`source {C:\vmd\colors.tcl}`), and they are stripped here
+ * too because a Tcl `source` reads its file name through this same function.
+ * A braced Tcl word is taken whole up to its closing brace, so a path
+ * containing a `#` survives — inside braces nothing is a comment.
+ */
 export function directiveValue(rest: string): string {
     const value = rest.trim();
     const quoted = /^(['"])(.*?)\1/.exec(value);
     if (quoted) return quoted[2].trim();
+    const braced = /^\{([\s\S]*)\}\s*$/.exec(value);
+    if (braced) return braced[1].trim();
     const cut = value.search(/[#!]/);
     return (cut >= 0 ? value.slice(0, cut) : value).trim();
 }
@@ -461,6 +471,106 @@ export function abinitIncludeName(line: string): string | undefined {
     return directiveValue(match[1]);
 }
 
+/**
+ * Tcl's `source` file name: `source colors.tcl`, `source {C:\vmd\colors.tcl}`,
+ * `source "colors.tcl"`. A command substitution (`source [file join …]`) is not
+ * evaluated by this reader and is left as written so the caller can report it.
+ */
+export function tclSourceName(command: string): string | undefined {
+    const match = /^\s*source\s+([\s\S]+)$/i.exec(command);
+    if (!match) return undefined;
+    return directiveValue(match[1]);
+}
+
+/**
+ * Expand a Tcl script's `source` chain, so a script that keeps its colours,
+ * materials or representations in a second file is read whole.
+ *
+ * This is the same mechanism the LAMMPS, CP2K and ABINIT readers use, applied
+ * to Tcl: a `source` line is replaced by the text of the file it names, resolved
+ * relative to the main script first and to the file that named it second, with
+ * a depth cap of 8 and a cycle guard. A file that cannot be found or read is a
+ * warning and the line is dropped — the rest of the script still describes the
+ * picture — which is exactly the project's rule for an include that does not
+ * resolve.
+ *
+ * `source` is a *command* in Tcl, not a directive: it may sit inside a `if`
+ * block, and the reference renderer would only execute the branch that runs.
+ * This reader does not interpret Tcl control flow, so the expansion is textual
+ * and unconditional; a `source` inside a control block is still reported by the
+ * caller's own control-block note, so a branch that was never read is not
+ * silently presented as read.
+ */
+export async function expandTclSources(
+    mainUri: vscode.Uri,
+    mainText: string,
+    mainDir: vscode.Uri
+): Promise<IncludeExpansion> {
+    const warnings: string[] = [];
+    const dirs: vscode.Uri[] = [];
+    const visiting = new Set<string>();
+    addIncludeDir(dirs, mainUri);
+
+    const expand = async (fileUri: vscode.Uri, content: string, depth: number): Promise<string> => {
+        const key = fileUri.fsPath.toLowerCase();
+        if (visiting.has(key)) {
+            warnings.push('the Tcl source "' + path.basename(fileUri.fsPath) +
+                '" forms a cycle: stopped there');
+            return '';
+        }
+        visiting.add(key);
+        if (depth > 8) {
+            visiting.delete(key);
+            warnings.push('the Tcl source chain is deeper than 8 files: stopped at ' +
+                path.basename(fileUri.fsPath));
+            return content;
+        }
+        const fromDir = vscode.Uri.file(path.dirname(fileUri.fsPath));
+        const out: string[] = [];
+        for (const line of content.split(/\r?\n/)) {
+            // Only a whole-line `source` is expanded. A `source` after a `;` or
+            // inside a braced block is left to the parser, which reads commands
+            // (not lines) and will report it there — splicing text into the
+            // middle of a command would break the braced-word grouping the
+            // command splitter depends on.
+            const wantedRaw = tclSourceName(line);
+            if (wantedRaw === undefined) { out.push(line); continue; }
+            if (wantedRaw === '') { out.push(''); continue; }
+            // A path this reader cannot resolve as written (`$env(...)`,
+            // `[file join …]`) is reported instead of being searched for
+            // literally, exactly as the other include readers do.
+            if (/\$|\[/.test(wantedRaw)) {
+                warnings.push('the Tcl source "' + wantedRaw +
+                    '" holds a variable or command substitution that is not evaluated: ' +
+                    'its contents were not read');
+                out.push('');
+                continue;
+            }
+            const target = await resolveReferencedUri(mainDir, fromDir, wantedRaw);
+            if (!target) {
+                warnings.push('the Tcl source "' + wantedRaw + '" could not be found');
+                out.push('');
+                continue;
+            }
+            let includeText: string;
+            try {
+                includeText = decodeText(await vscode.workspace.fs.readFile(target));
+            } catch {
+                warnings.push('the Tcl source "' + wantedRaw + '" could not be read');
+                out.push('');
+                continue;
+            }
+            addIncludeDir(dirs, target);
+            out.push(await expand(target, includeText, depth + 1));
+        }
+        visiting.delete(key);
+        return out.join('\n');
+    };
+
+    const text = await expand(mainUri, mainText, 0);
+    return { text, dirs, warnings };
+}
+
 /** Splice ABINIT `include` files into one text, with the same cycle guards. */
 export async function expandAbinitInput(
     mainUri: vscode.Uri,
@@ -599,9 +709,23 @@ export async function buildParseOptions(
     // by its own name or its first header line.
     const lammpsNamed = /^(dump|data)\b/i.test(fileName) ||
         /^ITEM:\s*TIMESTEP/m.test(text.slice(0, 4096));
-    const noCompanion = /\.(log|out|xyz|extxyz|trj|gro|pdb|ent|mol|mol2|cif|vasp|poscar|contcar|vesta|cube|gjf|gjf03|gjf09|gjf16|com|mop|mopac|fchk|fch|tcl|md_dump|xdatcar|outcar|pwi|pwo|abo|molden|coord|xml)$/i.test(lowerName) ||
+    const noCompanion = /\.(log|out|xyz|extxyz|trj|gro|pdb|ent|mol|mol2|cif|vasp|poscar|contcar|vesta|cube|gjf|gjf03|gjf09|gjf16|com|mop|mopac|fchk|fch|md_dump|xdatcar|outcar|pwi|pwo|abo|molden|coord|xml)$/i.test(lowerName) ||
         /^(POSCAR|CONTCAR|OUTCAR|XDATCAR|STRU|MD_dump)$/i.test(fileName);
     if (noCompanion && !lammpsNamed && !coordArray && !lowerName.endsWith('.npy')) return undefined;
+    // A `.tcl` script is a display recipe whose own `source` chain decides what
+    // is drawn: a script that keeps its colours in `colors.tcl` lost every one
+    // of them, because the reader only ever saw the file it was handed. It goes
+    // through the same include machinery the other formats use, so the depth
+    // cap, the cycle guard and the "could not be found" warning are shared
+    // rather than re-implemented here.
+    if (/\.tcl$/i.test(lowerName)) {
+        const expanded = await expandTclSources(uri, text, dir);
+        return {
+            options: {},
+            warnings: expanded.warnings,
+            text: expanded.text
+        };
+    }
     const lammpsLog = /^LAMMPS\s*\(/im.test(text);
     // A `.lammps`/`.lmp` file that is neither data nor a dump is the job's
     // input even when it holds only one command (a lone `include`).

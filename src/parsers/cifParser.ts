@@ -808,6 +808,17 @@ interface CifRawAtom {
     occupancy?: number;
     disorderGroup?: string;
     uAniso?: AnisoTensor;
+    /**
+     * The topology a residue-aware selection needs, when the file states it:
+     * `_atom_site_label_comp_id` (the residue name), `_atom_site_label_seq_id`
+     * (its number), `_atom_site_label_asym_id` (the chain) and
+     * `_atom_site_label_alt_id`. A CIF written from a PDB carries the whole set;
+     * a small-molecule deposition usually carries none of it and leaves these
+     * undefined.
+     */
+    resName?: string;
+    resSeq?: number;
+    chain?: string;
 }
 
 interface CifExpansion {
@@ -883,6 +894,13 @@ function expandCifSites(rawAtoms: CifRawAtom[], parsedSymOps: SymOp[], lattice: 
                 // The file's own name for the site this image came from; empty
                 // labels stay undefined so a file without labels adds nothing.
                 siteLabel: raw.label || undefined,
+                // The site's topology, carried onto every image it placed: a
+                // selection names the residue, not the symmetry operation, so
+                // every image of `ALA 42 A` answers the same `resname ALA`.
+                atomName: raw.label || undefined,
+                resName: raw.resName,
+                resSeq: raw.resSeq,
+                chain: raw.chain,
                 // Where this image came from and which operation placed it —
                 // the two numbers a tooltip needs to say "site O1, op #7".
                 asymIdx: asymAtoms.length,
@@ -906,7 +924,10 @@ function expandCifSites(rawAtoms: CifRawAtom[], parsedSymOps: SymOp[], lattice: 
             occupancy: raw.occupancy,
             symmetryOps: hitOps,
             disorderGroup: raw.disorderGroup,
-            uAniso: raw.uAniso
+            uAniso: raw.uAniso,
+            resName: raw.resName,
+            resSeq: raw.resSeq,
+            chain: raw.chain
         });
     }
 
@@ -1504,6 +1525,13 @@ export function parseCif(content: string): MolecularData {
     const zCol = columnOf(atomLoop, [axis + 'z']);
     const occCol = columnOf(atomLoop, ['_atom_site_occupancy']);
     const disorderCol = columnOf(atomLoop, ['_atom_site_disorder_group']);
+    // The residue columns a macromolecular CIF states beside the site label.
+    // `label_*` is the CIF 1.1 spelling; `auth_*` is the PDB-compatible one
+    // some depositions write instead. `label_*` is preferred because it is the
+    // one a mmCIF deposition is required to state.
+    const compCol = columnOf(atomLoop, ['_atom_site_label_comp_id', '_atom_site_auth_comp_id']);
+    const seqCol = columnOf(atomLoop, ['_atom_site_label_seq_id', '_atom_site_auth_seq_id']);
+    const asymCol = columnOf(atomLoop, ['_atom_site_label_asym_id', '_atom_site_auth_asym_id']);
 
     const aniso = readAnisoTable(data, lattice);
     warnings.push(...aniso.warnings);
@@ -1565,10 +1593,24 @@ export function parseCif(content: string): MolecularData {
         // The join is by site label, the dictionary's own key. A site whose
         // label is empty cannot be named by the aniso table and keeps none.
         const uAniso = label.trim() !== '' ? aniso.byLabel[label.trim()] : undefined;
+        // The residue a `resname`/`resid`/`chain` selection reads. `?` and `.`
+        // are CIF's two spellings of "no value" and stay undefined, so a
+        // residue column that is present but empty cannot make `resid 0` or
+        // `resname ?` match anything.
+        const compRaw = compCol >= 0 ? (row[compCol] || '').trim() : '';
+        const resName = compRaw !== '' && !isMissingValue(compRaw) ? compRaw : undefined;
+        const seqRaw = seqCol >= 0 ? (row[seqCol] || '').trim() : '';
+        let resSeq: number | undefined;
+        if (seqRaw !== '' && !isMissingValue(seqRaw)) {
+            const n = parseInt(seqRaw, 10);
+            if (isFinite(n)) resSeq = n;
+        }
+        const asymRaw = asymCol >= 0 ? (row[asymCol] || '').trim() : '';
+        const chain = asymRaw !== '' && !isMissingValue(asymRaw) ? asymRaw : undefined;
         rawAtoms.push({
             element, label, frac,
             occupancy: occupancy === null ? undefined : occupancy,
-            disorderGroup, uAniso
+            disorderGroup, uAniso, resName, resSeq, chain
         });
     }
     if (skipped > 0) {
@@ -1630,7 +1672,17 @@ export function parseCif(content: string): MolecularData {
         occupancy: at.occupancy,
         baseIdx: at.index,
         cellI: 0, cellJ: 0, cellK: 0,
-        uAniso: at.uAniso
+        uAniso: at.uAniso,
+        // The site's topology travels onto the displayed cell too: a selection
+        // is resolved against `data.atoms`, and a CIF whose residue columns were
+        // only kept on the asymmetric unit would answer `resname ALA` with
+        // nothing on screen.
+        atomName: at.atomName,
+        resName: at.resName,
+        resSeq: at.resSeq,
+        chain: at.chain,
+        segName: at.segName,
+        siteLabel: at.siteLabel
     }));
 
     // The file's bond table is read last: it needs the expanded cell (to name

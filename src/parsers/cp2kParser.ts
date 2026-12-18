@@ -252,17 +252,53 @@ function cellMultiples(sections: Cp2kSection[]): [number, number, number] {
     return [at(0), at(1), at(2)];
 }
 
-function isPeriodic(sections: Cp2kSection[]): boolean {
+/**
+ * The periodic directions one `PERIODIC` value states, in x, y, z order.
+ *
+ * CP2K spells the same setting three ways: the letters (`XYZ`, `XY` for a slab,
+ * `NONE`), a bitmask (1 = X, 2 = Y, 4 = Z) and the logical `.TRUE.`/`.FALSE.`.
+ * `null` means the value named no direction at all and is ignored rather than
+ * guessed at.
+ */
+function periodicAxesOf(value: string): boolean[] | null {
+    const text = (value || '').trim().toUpperCase();
+    if (text === '') return null;
+    if (/^(\.?TRUE\.?|T)$/.test(text)) return [true, true, true];
+    if (/^(\.?FALSE\.?|F|NONE)$/.test(text)) return [false, false, false];
+    if (/^\d+$/.test(text)) {
+        const bits = parseInt(text, 10);
+        return [(bits & 1) !== 0, (bits & 2) !== 0, (bits & 4) !== 0];
+    }
+    const x = /X/.test(text), y = /Y/.test(text), z = /Z/.test(text);
+    if (!x && !y && !z) return null;
+    return [x, y, z];
+}
+
+/**
+ * The periodic directions the input's &CELL states; `null` when it states none
+ * (CP2K's default is all three).
+ */
+function periodicAxes(sections: Cp2kSection[]): boolean[] | null {
     const cell = lastSection(sections, 'CELL');
-    if (!cell) return false;
+    if (!cell) return null;
     const periodic = sectionKey(cell, 'PERIODIC');
-    if (!periodic || periodic.length === 0) return true;
-    const text = periodic.join(' ').toUpperCase();
-    if (/NONE/.test(text)) return false;
-    // CP2K also spells the periodic directions as a bitmask (1 = X, 2 = Y,
-    // 4 = Z). Any non-zero value is a periodic cell.
-    if (/^\d+$/.test(text.trim())) return parseInt(text.trim(), 10) !== 0;
-    return /X|Y|Z/.test(text);
+    if (!periodic || periodic.length === 0) return null;
+    return periodicAxesOf(periodic.join(' '));
+}
+
+/**
+ * The warning a partially periodic cell produces, in the same words the extxyz
+ * reader uses: this viewer's crystal model is three-dimensional (it wraps atoms
+ * into the cell and searches periodic images along all three vectors), so a
+ * slab or a polymer stated as periodic in one or two directions is drawn as the
+ * molecule it is rather than given bonds and a density the file never claimed.
+ */
+function partialPeriodicityWarning(axes: boolean[]): string {
+    const directions = ['x', 'y', 'z'].filter((_, i) => axes[i]).join(', ');
+    return 'PERIODIC ' + axes.map(v => (v ? 'T' : 'F')).join(' ') +
+        ': only the ' + directions + ' direction' + (directions.indexOf(',') >= 0 ? 's are' : ' is') +
+        ' periodic, and this viewer draws a full 3D cell. The cell is not applied and the atoms ' +
+        'are shown as written, without periodic bonds';
 }
 
 function coordSites(section: Cp2kSection): Site[] {
@@ -398,7 +434,15 @@ export function parseCp2kInput(content: string, options?: Cp2kParseOptions): Mol
     const lattice = baseLattice && repeated
         ? baseLattice.map((row, i) => row.map(v => v * multiples[i]))
         : baseLattice;
-    const periodic = lattice !== null && isPeriodic(sections);
+    // Only a cell periodic along every axis is a cell this viewer can draw: its
+    // crystal model wraps atoms into the cell and searches images along all
+    // three vectors. A slab or a polymer (`PERIODIC XY`, `XZ`, `YZ`) is treated
+    // exactly as the extxyz reader treats partial pbc - as the molecule it is,
+    // with a warning naming the directions that were dropped.
+    const statedAxes = periodicAxes(sections);
+    const fullPeriodic = !statedAxes || statedAxes.every(v => v);
+    const partialAxes = !!statedAxes && statedAxes.some(v => v);
+    const periodic = lattice !== null && fullPeriodic;
     if (sites.length === 0) {
         return {
             atoms: [], bonds: [], title, hasExplicitBonds: false,
@@ -418,10 +462,12 @@ export function parseCp2kInput(content: string, options?: Cp2kParseOptions): Mol
         return withElectronicState(buildPeriodicStructure(lattice, placed, title, warnings), statedCharge, statedMultiplicity);
     }
     if (baseLattice && !periodic) {
-        // PERIODIC NONE: the ABC box is a bounding box, not a cell. SCALED
-        // coordinates are fractions of that box, so they still need converting
-        // before the molecule is drawn without a lattice. The repetition is
-        // part of the periodic machinery, so the box is the one stated.
+        if (partialAxes && statedAxes) warnings.push(partialPeriodicityWarning(statedAxes));
+        // PERIODIC NONE (or a partially periodic cell): the ABC box is a
+        // bounding box, not a cell. SCALED coordinates are fractions of that
+        // box, so they still need converting before the molecule is drawn
+        // without a lattice. The repetition is part of the periodic machinery,
+        // so the box is the one stated.
         const molecular = sites.map(s => s.frac
             ? { element: s.element, label: s.label, ghost: s.ghost, cart: fracToCart(s.frac, baseLattice) }
             : s);
@@ -506,7 +552,8 @@ function parseCp2kOutputGeometry(content: string): Cp2kOutGeometry {
     const lines = content.split(/\r?\n/);
     const warnings: string[] = [];
     let lattice: number[][] | null = null;
-    let periodic = true;
+    /** The periodic directions the run printed, or null when it printed none (all three). */
+    let statedAxes: boolean[] | null = null;
     /** Every complete a/b/c group with the line it ended on. */
     const cells: { line: number; lattice: number[][] }[] = [];
     /** The header line of every coordinate table, in file order. */
@@ -537,8 +584,19 @@ function parseCp2kOutputGeometry(content: string): Cp2kOutGeometry {
             continue;
         }
         const per = /CELL\|\s*Periodicity\s+(\S+)/i.exec(line);
-        if (per && /NONE/i.test(per[1])) periodic = false;
+        if (per) {
+            // The last statement wins: a run echoes its cell (and its
+            // periodicity) once per printed step, and the geometry shown is
+            // the last one.
+            const axes = periodicAxesOf(per[1]);
+            if (axes) statedAxes = axes;
+        }
     }
+    // As in the input reader, only a cell periodic along every axis is a cell
+    // this viewer can draw; a partially periodic one is a molecule with a note.
+    const fullPeriodic = !statedAxes || statedAxes.every(v => v);
+    const partialAxes = !!statedAxes && statedAxes.some(v => v) && !fullPeriodic;
+    const periodic = fullPeriodic;
 
     // The last coordinate table is the geometry the run finished with.
     let sites: Site[] = [];
@@ -583,9 +641,12 @@ function parseCp2kOutputGeometry(content: string): Cp2kOutGeometry {
 
     if (!lattice) warnings.push('the CP2K output states no cell vectors: the structure is read as a molecule');
     if (sites.length === 0) warnings.push('the CP2K output states no coordinate table: no structure to show');
+    if (partialAxes && statedAxes && lattice) warnings.push(partialPeriodicityWarning(statedAxes));
     if (!periodic && lattice) {
-        // A `PERIODIC NONE` run's cell is a box around the molecule; keeping it
-        // would turn a water molecule into a 20 A crystal, so it is dropped.
+        // A `PERIODIC NONE` run's cell is a box around the molecule, and a
+        // partially periodic one (a slab) is not a 3D cell this viewer draws.
+        // Keeping either would turn the structure into a crystal, so both are
+        // dropped and the structure is read as the molecule it is.
         lattice = null;
     } else if (lattice && !isUsableLattice(lattice)) {
         warnings.push('the CP2K output cell vectors are degenerate: the structure is read as a molecule');

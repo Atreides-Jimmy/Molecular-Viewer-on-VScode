@@ -1,4 +1,5 @@
 import { Atom, Bond, NormalMode, OptStep, OptThresholds } from '../types';
+import { normalizeElementSymbol } from '../tools/periodicTable';
 import { RouteKeyword, RouteSection } from './logParser';
 
 /**
@@ -37,24 +38,16 @@ const BOHR_TO_ANGSTROM = 0.529177249;
 /** Every element ORCA can print in a coordinate block. Used to tell a real atom
  *  row from a column-header row in the A.U. block, whose header starts with
  *  `NO` / `LB` / `FRAG` — tokens that would otherwise parse as symbols (`NO` is
- *  nobelium, `Y` is yttrium). */
-const ELEMENT_SYMBOLS = (
-    'H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn ' +
-    'Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce ' +
-    'Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn ' +
-    'Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl ' +
-    'Mc Lv Ts Og'
-).split(' ');
-const ELEMENT_SET: { [sym: string]: true } = {};
-for (const s of ELEMENT_SYMBOLS) ELEMENT_SET[s] = true;
+ *  nobelium, `Y` is yttrium). The symbol list itself lives in the shared
+ *  periodic table; this wrapper only keeps ORCA's own narrow spelling rule. */
+const ELEMENT_TOKEN_RE = /^[A-Za-z]{1,3}$/;
 
 /** `O`, `cl`, `CL`, `H` → `O`, `Cl`, `Cl`, `H`; anything that is not an element
  *  symbol → null. Case is folded because ORCA's own output is capitalized but
  *  hand-written and third-party writers are not always. */
 function normalizeElement(raw: string): string | null {
-    if (!/^[A-Za-z]{1,3}$/.test(raw)) return null;
-    const sym = raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase();
-    return ELEMENT_SET[sym] ? sym : null;
+    if (!ELEMENT_TOKEN_RE.test(raw)) return null;
+    return normalizeElementSymbol(raw) || null;
 }
 
 /** A pure dashed separator (`-----`, ORCA's 26-to-80 character underlines). */
