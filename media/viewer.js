@@ -6486,42 +6486,18 @@ function recomputeMovedBonds(selOverride){
         return selArr;
     }
 
-    // Cheap check first. A move only changes the distances from the moved atoms
-    // outward, so only the bonds touching them can have changed geometry — and
-    // a bond whose current order is still the one its own length supports
-    // cannot come out different. If every such bond is still supported and no
-    // new contact has appeared, there is nothing to re-derive and the component
-    // walk is skipped altogether; that is what keeps a small drag cheap on a
-    // large structure, while a drag that really changes the chemistry still
-    // falls through to the full re-derivation below.
-    var adjOf={};
-    for(var ab=0;ab<MD.bonds.length;ab++){
-        var abo=MD.bonds[ab];
-        (adjOf[abo.atom1]||(adjOf[abo.atom1]={}))[abo.atom2]=abo.order;
-        (adjOf[abo.atom2]||(adjOf[abo.atom2]={}))[abo.atom1]=abo.order;
-    }
-    var stable=true;
-    for(si=0;si<selList.length&&stable;si++){
-        var s0=selList[si];
-        var nb0=adjOf[s0];
-        if(!nb0)continue;
-        var a0=atoms[s0];
-        if(!a0)continue;
-        for(var j0 in nb0){
-            var jj=+j0;
-            var aj=atoms[jj];
-            if(!aj)continue;
-            var dx0=a0.x-aj.x,dy0=a0.y-aj.y,dz0=a0.z-aj.z;
-            var d0=Math.sqrt(dx0*dx0+dy0*dy0+dz0*dz0);
-            if(BP.supportedOrder(a0.element,aj.element,d0)!==nb0[j0]){stable=false;break}
-        }
-    }
-
+    // A move changes more than bond lengths: angles, torsions and ring
+    // planarity feed the bond-order pass (hybridization, aromaticity and
+    // Kekulization), so a bond whose length alone still supports its current
+    // order can still change order after a rotation or a small displacement.
+    // The old length-only "stable" shortcut therefore cannot be used here;
+    // whenever the selected atoms moved, the affected components are re-derived
+    // below. The spatial sweep still exists to find new contacts and grow the
+    // seed set.
     // Seeds: the moved atoms plus every atom that has just come within bonding
     // range of one. The sweep is the same spatial hash and the same per-element
     // search radii the detector uses, so a contact dragged onto a previously
     // unrelated atom is still found.
-    var newContact=false;
     var inA={};
     for(si=0;si<selList.length;si++)inA[selList[si]]=true;
     var CELL=3;
@@ -6546,17 +6522,9 @@ function recomputeMovedBonds(selOverride){
             for(var q=0;q<gb.length;q++){var j=gb[q];if(j===s)continue;
                 var ddx=atoms[s].x-atoms[j].x,ddy=atoms[s].y-atoms[j].y,ddz=atoms[s].z-atoms[j].z;
                 if(Math.sqrt(ddx*ddx+ddy*ddy+ddz*ddz)<=BP.pairCutoff(atoms[s].element,atoms[j].element)){
-                    inA[j]=1;
-                    // a pair that had no bond and is now inside the cutoff is a
-                    // bond that has to be considered
-                    if(!(adjOf[s]&&adjOf[s][j]))newContact=true}}
+                    inA[j]=1}}
         }
     }
-
-    // Nothing moved a bond off the order its own length supports, and nothing
-    // new came into range: the re-derivation below would reproduce exactly what
-    // is already there. This is the common outcome of a small adjustment.
-    if(stable&&!newContact)return [];
 
     // Grow the seeds to whole components along the current bond graph.
     var adj={};

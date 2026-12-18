@@ -7,4 +7,5 @@ test/
 .workbuddy
 .DS_Store
 ROADMAP.md
+temp/
 ABSTRACT.md
